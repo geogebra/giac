@@ -3105,6 +3105,11 @@ namespace giac {
     }
     return undef;
   }
+  // ascsort set nonreal, an element's evalf is no real float (a complex, a NaN, undef, a name in a matrix); the
+  // order has no place for it (stock sorted it as 0: median([1+i,2+i,3+i]) was 0.0, quartile1([1,2,3,4,5,6.0+i]) 1.0)
+  static gen ascsort_nonreal_err(const char * f){
+    return gensizeerr(string(f)+gettext(": the data must be real numbers"));
+  }
   gen _median(const gen & g,GIAC_CONTEXT){
     if ( g.type==_STRNG && g.subtype==-1) return  g;
     vecteur v(gen2vecteur(g));
@@ -3115,13 +3120,21 @@ namespace giac {
 	islesscomplexthanf_sort(v.begin(),v.end());
 	return v[int(std::ceil(v.size()/2.0))-1]; // v[(v.size()-1)/4];
       }
-      matrice mt=mtran(ascsort(mtran(vecteur(1,v)),true));
+      bool nonreal;
+      matrice mt=ascsort(mtran(vecteur(1,v)),true,nonreal);
+      if (nonreal)
+	return ascsort_nonreal_err("median");
+      mt=mtran(mt);
       if ( (calc_mode(contextptr)==1 || abs_calc_mode(contextptr)==38) && !v.empty() && !(v.size()%2))
 	return (mt[v.size()/2][0]+mt[v.size()/2-1][0])/2;
       return mt[int(std::ceil(v.size()/2.0))-1][0];
     }
-    else
-      v=ascsort(v,true);
+    else {
+      bool nonreal;
+      v=ascsort(v,true,nonreal);
+      if (nonreal)
+	return ascsort_nonreal_err("median");
+    }
     v=mtran(v);
     if ( (calc_mode(contextptr)==1 || abs_calc_mode(contextptr)==38) && !v.empty() && !(v.size()%2))
       return (v[v.size()/2]+v[v.size()/2-1])/2;
@@ -3141,10 +3154,19 @@ namespace giac {
 	islesscomplexthanf_sort(v.begin(),v.end());
 	return v[int(std::ceil(v.size()/4.0))-1]; // v[(v.size()-1)/4];
       }
-      return mtran(ascsort(mtran(vecteur(1,v)),true))[int(std::ceil(v.size()/4.0))-1][0];
+      bool nonreal;
+      matrice mt=ascsort(mtran(vecteur(1,v)),true,nonreal);
+      if (nonreal)
+	return ascsort_nonreal_err("quartile1");
+      mt=mtran(mt);
+      return mt[int(std::ceil(v.size()/4.0))-1][0];
     }
-    else
-      v=ascsort(v,true);
+    else {
+      bool nonreal;
+      v=ascsort(v,true,nonreal);
+      if (nonreal)
+	return ascsort_nonreal_err("quartile1");
+    }
     v=mtran(v);
     return v[int(std::ceil(v.size()/4.0))-1]; // v[(v.size()-1)/4];
   }
@@ -3162,10 +3184,19 @@ namespace giac {
 	islesscomplexthanf_sort(v.begin(),v.end());
 	return v[int(std::ceil(3*v.size()/4.0))-1]; // v[(v.size()-1)/4];
       }
-      return mtran(ascsort(mtran(vecteur(1,v)),true))[int(std::ceil(3*v.size()/4.0))-1][0];
+      bool nonreal;
+      matrice mt=ascsort(mtran(vecteur(1,v)),true,nonreal);
+      if (nonreal)
+	return ascsort_nonreal_err("quartile3");
+      mt=mtran(mt);
+      return mt[int(std::ceil(3*v.size()/4.0))-1][0];
     }
-    else
-      v=ascsort(v,true);
+    else {
+      bool nonreal;
+      v=ascsort(v,true,nonreal);
+      if (nonreal)
+	return ascsort_nonreal_err("quartile3");
+    }
     v=mtran(v);
     return v[int(std::ceil(3*v.size()/4.0))-1]; // v[(3*(v.size()-1))/4];
   }
@@ -3192,7 +3223,7 @@ namespace giac {
     bool vect=v.back().type==_VECT;
     vecteur w=gen2vecteur(v.back()),res;
     v=*v.front()._VECTptr;
-    bool matrix=true;
+    bool matrix=true,nonreal;
     if (!ckmatrix(v)){
       matrix=false;
       if (!is_fully_numeric(evalf(v,1,contextptr))){
@@ -3206,10 +3237,12 @@ namespace giac {
 	}
 	return vect?res:res.front(); 
       }
-      v=ascsort(mtran(vecteur(1,v)),true);
+      v=ascsort(mtran(vecteur(1,v)),true,nonreal);
     }
     else
-      v=ascsort(v,true);
+      v=ascsort(v,true,nonreal);
+    if (nonreal)
+      return ascsort_nonreal_err("quantile");
     v=mtran(v);
     for (unsigned j=0;j<w.size();++j){
       gen tmp=evalf_double(w[j],1,contextptr);
@@ -3233,16 +3266,19 @@ namespace giac {
     vecteur v(gen2vecteur(g));
     if (g.type==_VECT && g.subtype==_SEQ__VECT && v.size()==2)
       return makevecteur(freq_quantile(v,0.0,contextptr),freq_quantile(v,0.25,contextptr),freq_quantile(v,0.5,contextptr),freq_quantile(v,0.75,contextptr),freq_quantile(v,1.0,contextptr));
+    bool nonreal;
     if (!ckmatrix(v)){
       if (!is_fully_numeric(evalf(v,1,contextptr))){
 	islesscomplexthanf_sort(v.begin(),v.end());
 	int s=int(v.size());
 	return makevecteur(v[0],v[int(std::ceil(s/4.))-1],v[int(std::ceil(s/2.))-1],v[int(std::ceil(3*s/4.))-1],v[s-1]);
       }
-      v=ascsort(mtran(vecteur(1,v)),true);
+      v=ascsort(mtran(vecteur(1,v)),true,nonreal);
     }
     else
-      v=ascsort(v,true);
+      v=ascsort(v,true,nonreal);
+    if (nonreal)
+      return ascsort_nonreal_err("quartiles");
     v=mtran(v);
     int s=int(v.size());
     if (s==0)

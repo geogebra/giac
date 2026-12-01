@@ -435,7 +435,9 @@ Boolean isLegalUTF8Sequence(const UTF8 *source, const UTF8 *sourceEnd);
   double time(int );
 #endif
   extern time_t caseval_begin,caseval_current;
+  extern double caseval_begin_ms; // EMCC: start of the current caseval in ms, for sub-second timeouts
   extern double caseval_maxtime;
+  extern double caseval_steps,caseval_stepmark,caseval_maxsteps; // # of control_c calls since the start; step budget (0: off)
   extern int caseval_n,caseval_mod,caseval_unitialized;
 #endif
   extern double powlog2float;

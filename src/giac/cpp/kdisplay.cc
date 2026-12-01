@@ -21973,6 +21973,10 @@ int char2int(char c){
 		console_free(Line[Current_Line].str);
 		Line[Current_Line].str = Edit_Line;
 	      }
+            if (Current_Line==Last_Line){
+              Cursor.x=editline_cursor;
+              if (Cursor.x>Line[Current_Line].disp_len) Cursor.x=Line[Current_Line].disp_len;
+            }
 	  }
 	break;
       case CURSOR_LEFT:
@@ -23793,10 +23797,11 @@ void numworks_certify_internal(){
 	strcpy(tabmenu[entry.count], temp);
 	entry.count++;
       }
-      cfg++;
+      if (*cfg)
+        cfg++;
     }
     if(entry.count > 0) {
-      ret = Console_Draw_FMenu(key, &entry,cfg,active_app);
+      ret = Console_Draw_FMenu(key, &entry,cfg_,active_app);
       // cout << "console0 " << (unsigned) ret << "\n";
       if (!ret) return ret;
       if (!strcmp("periodic_table",ret)){

@@ -1342,6 +1342,31 @@ namespace giac {
   static define_unary_function_eval (___count_inf,&_count_inf,_count_inf_s);
   define_unary_function_ptr5( at_count_inf ,alias_at_count_inf,&___count_inf,0,true);
 
+  // trunc cuts toward zero, so it needs the sign of its argument. Giac floored any argument
+  // whose sign it cannot prove (a free name: trunc(x) became floor(x), -2 at x = -13/10, right -1), and trunc(x,n)
+  // returned floor(10^n*x)/10^n for either sign (trunc(-27/20,1) = -1.4, right -1.3). Now x >= 0 proven gives floor(x),
+  // x < 0 proven -floor(-x), a complex number each part so, and anything else stays trunc(...) unevaluated.
+  extern const unary_function_ptr * const at_trunc;
+  static bool trunc_decided(const gen & x,gen & res,GIAC_CONTEXT){
+    // a complex number (-3/2-5/2*i is a _FRAC of a _CPLX): each part toward zero, as iPart does
+    if (x.type==_CPLX || (x.type==_FRAC && x._FRACptr->num.type==_CPLX)){
+      gen a,b;
+      if (!trunc_decided(re(x,contextptr),a,contextptr) || !trunc_decided(im(x,contextptr),b,contextptr))
+        return false;
+      res=a+cst_i*b;
+      return true;
+    }
+    if (is_undef(x) || is_inf(x) || is_positive(x,contextptr)){
+      res=_floor(x,contextptr);
+      return true;
+    }
+    if (is_strictly_positive(-x,contextptr)){
+      res=-_floor(-x,contextptr);
+      return true;
+    }
+    return false;
+  }
+
   gen _trunc(const gen & args,GIAC_CONTEXT){
     if ( args.type==_STRNG && args.subtype==-1) return  args;
     if (is_equal(args))
@@ -1366,7 +1391,10 @@ namespace giac {
 #else
 	double d=std::pow(10.0,double(b.val));
 #endif
-	return _floor(d*args._VECTptr->front(),contextptr)/d;
+	gen dx=d*args._VECTptr->front(),res;
+	if (!trunc_decided(dx,res,contextptr))
+	  return symbolic(at_trunc,args);
+	return res/d;
       }
       if (args.subtype==_SEQ__VECT && args._VECTptr->size()==2 && args._VECTptr->front().type==_INT_){
 	if (args._VECTptr->front().val)
@@ -1375,12 +1403,20 @@ namespace giac {
       }
       return apply(args,contextptr,_trunc);
     }
-    if (is_strictly_positive(-args,contextptr))
-      return -_floor(-args,contextptr);
-    return _floor(args,contextptr);
+    gen res;
+    if (!trunc_decided(args,res,contextptr))
+      return symbolic(at_trunc,args);
+    return res;
   }
+  // trunc(x) now stays trunc(x) where floor(x) was returned, so it needs floor's derivative, 0
+  // (diff(floor(x),x) = 0)
+  define_partial_derivative_onearg_genop( D_at_trunc,"D_at_trunc",_constant_zero);
   static const char _trunc_s []="trunc";
-  static define_unary_function_eval (___trunc,&_trunc,_trunc_s);
+#ifdef GIAC_HAS_STO_38
+  static define_unary_function_eval3 (___trunc,&_trunc,(size_t)&D_at_truncunary_function_ptr,_trunc_s);
+#else
+  static define_unary_function_eval3 (___trunc,&_trunc,D_at_trunc,_trunc_s);
+#endif
   define_unary_function_ptr5( at_trunc ,alias_at_trunc,&___trunc,0,true);
 
   static const char _giac_s []="giac";

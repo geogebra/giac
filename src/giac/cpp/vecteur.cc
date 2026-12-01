@@ -1625,6 +1625,11 @@ namespace giac {
 	maxv=tmp;
     }
     double eps1=1/(evalf_double(maxv,1,contextptr)._DOUBLE_val);
+    // a coefficient past the double range gives maxv an infinite double and eps1=0, then
+    // nbits=int(-3.2*log(0)) is int(+inf): the wasm build saturates it to INT_MAX and mpfr_init2 aborts (a trap); the
+    // smallest normal double is the finest ratio a double eps can hold
+    if (!(eps1>0))
+      eps1=2.2250738585072014e-308;
     if (debug_infolevel)
       CERR << "proot coefficients ratio " << eps1 << '\n';
     if (eps1<eps){
@@ -2019,6 +2024,8 @@ namespace giac {
     else {
       eps=save_eps;
       double eps1=1/(evalf_double(maxvt,1,contextptr)._DOUBLE_val);
+      if (!(eps1>0)) // as in balance (an infinite maxvt, rprec=int(+inf) below)
+	eps1=2.2250738585072014e-308;
       if (debug_infolevel)
 	CERR << "proot after shift: coefficients ratio " << eps1 << '\n';
       if (eps1<eps)
@@ -7422,7 +7429,10 @@ namespace giac {
       if (is_fully_numeric(a))
 	res=a;
       else {
-	res=*evalf_VECT(a,0,1,contextptr)._VECTptr;
+        gen ev=evalf_VECT(a,0,1,contextptr);
+	if (ev.type!=_VECT || !ckmatrix(*ev._VECTptr)) // (interrupted: an error value)
+	  return 0;
+	res=*ev._VECTptr;
 	num_mat=is_fully_numeric(res);
 	if (!num_mat){
 	  *logptr(contextptr) << "Converting to exact approx symbolic matrix\n" ;
@@ -7477,7 +7487,10 @@ namespace giac {
     if (convert_internal){
       // convert a to internal form
       alg_lvar_halftan_tsimplify(res,lv,contextptr);
-      res = *(e2r(res,lv,contextptr)._VECTptr);
+      gen er=e2r(res,lv,contextptr);
+      if (er.type!=_VECT || !ckmatrix(*er._VECTptr)) // (interrupted: an error value)
+	return 0;
+      res = *er._VECTptr;
       if (lv.size()==1 && lv.front().type==_VECT && lv.front()._VECTptr->empty()){
 	// cleanup res
 	int i=0;
@@ -7789,6 +7802,8 @@ namespace giac {
       }
     }
 
+    if (!ckmatrix(res)) // (interrupted: a row is an error value)
+      return 0;
     std_matrix<gen> M;
     matrice2std_matrix_gen(res,M);
     // vecteur vtemp;
@@ -7804,7 +7819,9 @@ namespace giac {
       if (status==3 || is_exactly_zero(det)){
       //if (status==3 || is_zero(det,contextptr) ){ 
 	// not Cramer like, re-reduce, 
-	pivots.clear();
+        if (!ckmatrix(res))
+	  return 0;
+        pivots.clear();
 	matrice2std_matrix_gen(res,M); det=detnum=detnumsave;// this should be commented but some outputs are more complicated
 	rref_reduce(M,pivots,permutation,det,detnum,algorithm,l,lmax,c,cmax,dont_swap_below,rref_or_det_or_lu,fullreduction,eps,step_rref,lv,convert_internal,num_mat,contextptr);
       }

@@ -2199,7 +2199,9 @@ namespace giac {
   }
 #endif
   time_t caseval_begin,caseval_current;
+  double caseval_begin_ms=0;  
   double caseval_maxtime=15; // max 15 seconds
+  double caseval_steps=0,caseval_stepmark=0,caseval_maxsteps=0;
   int caseval_n=0,caseval_mod=0,caseval_unitialized=-123454321;
 #if !defined POCKETCAS
   void control_c(){
@@ -2221,20 +2223,31 @@ namespace giac {
       caseval_n=0;
       caseval_maxtime=15;
     }
+    // Step budget (ckbudget N): every call counts, and after N of them since the start (or the last
+    // interrupt) Giac interrupts itself, whatever the clock says. Off (0) by default.
+    ++caseval_steps;
+    if (caseval_maxsteps>0 && caseval_steps-caseval_stepmark>caseval_maxsteps){
+      CERR << "Step budget" << '\n'; ctrl_c=true; interrupted=true;
+      caseval_stepmark=caseval_steps;
+    }
     if (caseval_mod>0){ 
       ++caseval_n; 
       if (caseval_n >=caseval_mod){
 	caseval_n=0; 
 	caseval_current=time(0); 
 #if defined(EMCC) || defined(EMCC2)
-	if (difftime(caseval_current,caseval_begin)>caseval_maxtime)
+	// if (difftime(caseval_current,caseval_begin)>caseval_maxtime)
+        if (emscripten_get_now()-caseval_begin_ms>caseval_maxtime*1000)
 #else
 	if (caseval_current>caseval_maxtime+caseval_begin)
 #endif
 	  { 
 	    CERR << "Timeout" << '\n'; ctrl_c=true; interrupted=true; 
 	    caseval_begin=caseval_current;
-	  } 
+#if defined(EMCC) || defined(EMCC2)
+	    caseval_begin_ms=emscripten_get_now();
+#endif
+          } 
       } 
     }
 #endif // NSPIRE
@@ -5359,7 +5372,11 @@ extern "C" void Sleep(unsigned int miliSecond);
     }
     if (ss && s[ss]!='.')
       s=s.substr(0,ss);
+#ifdef __MINGW_H
+    s="firefox.exe '"+s+"' &";
+#else
     s=xcasroot()+"cygstart.exe '"+s+"' &";
+#endif
     /*
     if (with_firefox){
       s="'"+firefox+"' '"+s+"' &";

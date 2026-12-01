@@ -6405,7 +6405,12 @@ namespace giac {
     iterateur it=dw.begin(),itend=dw.end();
     int nvars=itend-it;
     bool fewvars=nvars<7;
-    for (int nv=0;it!=itend;++nv,++it){
+#ifdef HPG2
+    const int dbg_bottom=LCD_HEIGHT_PX-2*18-14; // (the help line above the menu line, above the virtual keyboard)
+#else
+    const int dbg_bottom=LCD_HEIGHT_PX-18;
+#endif
+    for (int nv=0;it!=itend && dispy+lineh<=dbg_bottom;++nv,++it){
       evals += it->print(contextptr)+"=";
       gen tmp=protecteval(*it,1,contextptr);
       string s=tmp.print(contextptr);
@@ -6421,10 +6426,13 @@ namespace giac {
       else
 	evals += "    ";
     }
-    if (evals.size()!=0)
+    if (evals.size()!=0 && dispy+lineh<=dbg_bottom)
       os_draw_string_small_(dispx,dispy,evals.c_str());
     dispx=0;
-    dispy=LCD_HEIGHT_PX-18;
+    dispy=dbg_bottom;
+#ifdef HPG2
+    os_fill_rect(0,LCD_HEIGHT_PX-2*18,LCD_WIDTH_PX,18,_WHITE); // (the console's F1..F6: not here)
+#endif
     os_draw_string_small_(dispx,dispy,"down: next, right: in, EXE: cont. EXIT: kill");
     w.push_back(dw);
     debug_ptr(contextptr)->debug_allowed=true;
@@ -8395,7 +8403,9 @@ namespace giac {
 	  gen d= f._VECTptr->back()._FRACptr->den;
 	  if ( (base.type==_INT_ && absint(base.val)>3) || base.type==_ZINT){
 	    gen b=evalf_double(base,1,contextptr);
-	    if (b.type==_DOUBLE_){
+	    // a base past the double range gives an infinite b, N=int(inf) and a loop that never ends; such a
+	    // base goes to zint2simpldoublpos below, whose mpz_perfect_power_p finds its exact powers
+	    if (b.type==_DOUBLE_ && std::isfinite(b._DOUBLE_val)){
 	      double bd=b._DOUBLE_val;
 	      bd=std::log(bd);
 	      int N=int(bd/std::log(2.0));
