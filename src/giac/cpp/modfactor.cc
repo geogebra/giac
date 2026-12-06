@@ -389,37 +389,181 @@ namespace giac {
    * From Z/pZ -> Z
    */
 
-  // lift modular roots (quadratic lift)
-  static void liftroots(const dense_POLY1 &q,environment * env,vecteur & v){
+  // Compute smod(a * b + c, m) directly in GMP for integer inputs so the
+  // unreduced product does not trigger MPZ_MAXLOG2 overflow before reduction.
+  static gen muladd_smod(const gen & a,const gen & b,const gen & c,const gen & m){
+    if (is_undef(a) || is_undef(b) || is_undef(c) || is_undef(m))
+      return undef;
+    if (a.type==_INT_ && b.type==_INT_ && c.type==_INT_ && m.type==_INT_)
+      return smod(a*b+c,m);
+    if ((m.type==_INT_ || m.type==_ZINT) &&
+	(a.type==_CPLX || b.type==_CPLX || c.type==_CPLX)){
+      gen ar=re(a,context0),ai=im(a,context0);
+      gen br=re(b,context0),bi=im(b,context0);
+      gen cr=re(c,context0),ci=im(c,context0);
+      gen rr=muladd_smod(ar,br,muladd_smod(-ai,bi,cr,m),m);
+      gen ri=muladd_smod(ar,bi,muladd_smod(ai,br,ci,m),m);
+      if (is_undef(rr) || is_undef(ri))
+	return undef;
+      return rr+cst_i*ri;
+    }
+    if ((a.type==_INT_ || a.type==_ZINT) && (b.type==_INT_ || b.type==_ZINT) &&
+	(c.type==_INT_ || c.type==_ZINT) && (m.type==_INT_ || m.type==_ZINT)){
+      mpz_t ma,mb,mc,mm,mr,rem1,rem2,rem3;
+      mpz_init(ma); mpz_init(mb); mpz_init(mc); mpz_init(mm);
+      mpz_init(mr); mpz_init(rem1); mpz_init(rem2); mpz_init(rem3);
+      if (a.type==_INT_) mpz_set_si(ma,a.val); else mpz_set(ma,*a._ZINTptr);
+      if (b.type==_INT_) mpz_set_si(mb,b.val); else mpz_set(mb,*b._ZINTptr);
+      if (c.type==_INT_) mpz_set_si(mc,c.val); else mpz_set(mc,*c._ZINTptr);
+      if (m.type==_INT_) mpz_set_si(mm,m.val); else mpz_set(mm,*m._ZINTptr);
+      if (mpz_sgn(mm)==0){
+	mpz_clear(ma); mpz_clear(mb); mpz_clear(mc); mpz_clear(mm);
+	mpz_clear(mr); mpz_clear(rem1); mpz_clear(rem2); mpz_clear(rem3);
+	return undef;
+      }
+      if (mpz_sgn(mm)<0)
+	mpz_neg(mm,mm);
+      mpz_mul(mr,ma,mb);
+      mpz_add(mr,mr,mc);
+      mpz_mod(rem1,mr,mm);
+      mpz_sub(rem2,rem1,mm);
+      mpz_neg(rem3,rem2);
+      if (mpz_cmp(rem1,rem3)>0)
+	mpz_set(mr,rem2);
+      else
+	mpz_set(mr,rem1);
+      gen res(mr);
+      mpz_clear(ma); mpz_clear(mb); mpz_clear(mc); mpz_clear(mm);
+      mpz_clear(mr); mpz_clear(rem1); mpz_clear(rem2); mpz_clear(rem3);
+      return res;
+    }
+    return smod(a*b+c,m);
+  }
+
+  static gen horner_smod(const dense_POLY1 & p,const gen & x,const gen & m){
+    int s=int(p.size());
+    if (s==0)
+      return 0;
+    gen res=smod(p.front(),m);
+    for (int k=1;k<s;++k){
+      res=muladd_smod(res,x,p[k],m);
+      if (is_undef(res))
+	return undef;
+    }
+    return res;
+  }
+
+  static gen int_abs_bound(const gen & g){
+    if (g.type==_INT_ || g.type==_ZINT)
+      return abs(g,context0);
+    if (g.type==_CPLX)
+      return int_abs_bound(re(g,context0))+int_abs_bound(im(g,context0));
+    return abs(g,context0);
+  }
+
+  // lift modular roots (quadratic lift), returns false on overflow/error
+  static bool liftroots(const dense_POLY1 &q,environment * env,vecteur & v){
+    if (v.empty())
+      return true;
     // env->moduloon=false;
     dense_POLY1 qprime=derivative(q);
     // env->moduloon=true;
     gen lcoeff(q.front());
     gen tcoeff(lastnonzero(q));
-    gen bound=gen( 2)*abs(lcoeff*tcoeff,context0);
+    gen alcoeff=int_abs_bound(lcoeff),atcoeff=int_abs_bound(tcoeff);
+    gen maxother(0);
+    for (unsigned j=1;j<q.size();++j){
+      gen aj=int_abs_bound(q[j]);
+      if (is_greater(aj,maxother,context0))
+	maxother=aj;
+    }
+    // Cauchy bound: |lcoeff * root| <= |lcoeff| + max_{i<d} |a_i|
+    gen bound=gen(2)*(alcoeff+maxother);
+    if (is_undef(bound))
+      return false;
+    // Divisibility bound 2 * |lcoeff * tcoeff| can be tighter when middle coeffs dominate
+    gen pbound=gen(2)*alcoeff*atcoeff;
+    if (!is_undef(pbound) && is_greater(bound,pbound,context0))
+      bound=pbound;
+    // Tighter root bound for binomials a_d*x^d + a_0 (d >= 2)
+    if (q.size()>=3 && !is_zero(q.back())){
+      bool binomial=true;
+      for (unsigned j=1;j+1<q.size();++j){
+	if (!is_zero(q[j])){
+	  binomial=false;
+	  break;
+	}
+      }
+      if (binomial && (alcoeff.type==_INT_ || alcoeff.type==_ZINT) && (atcoeff.type==_INT_ || atcoeff.type==_ZINT)){
+	gen bbound=undef;
+	if (is_one(alcoeff))
+	  bbound=gen(2)*(isqrt(atcoeff)+1);
+	else if (q.size()==3)
+	  bbound=gen(2)*(isqrt(alcoeff)+1)*(isqrt(atcoeff)+1);
+	if (!is_undef(bbound) && is_greater(bound,bbound,context0))
+	  bound=bbound;
+      }
+    }
     gen modulo_orig(env->modulo),moduloi(env->modulo),modulonext(env->modulo);
+    vecteur mods(1,modulo_orig); // mods[k] = p^(2^k)
     // COUT << modulo << '\n';
     while (is_greater(bound,moduloi,context0)) { // (moduloi<=bound){
-      modulonext=moduloi*moduloi;
+      gen step=moduloi;
+      if (bound.type==_INT_ || bound.type==_ZINT){
+	gen need=iquo(bound,moduloi)+1;
+	if (!is_strictly_greater(need,moduloi,context0)){
+	  // Choose smallest divisor step | moduloi with step >= need so modulonext <= p * bound
+	  step=1;
+	  gen rem=need;
+	  for (int j=int(mods.size())-2;j>=0;--j){
+	    if (is_strictly_greater(rem,mods[j],context0)){
+	      step=step*mods[j];
+	      rem=iquo(rem+mods[j]-1,mods[j]);
+	    }
+	  }
+	  step=step*modulo_orig;
+	}
+      }
+      modulonext=moduloi*step;
+      if (is_undef(step) || is_undef(modulonext))
+	return false;
       vecteur::iterator it=v.begin(),itend=v.end();
       for (;it!=itend;++it){
+	if (is_undef(*it))
+	  return false;
 	env->modulo=modulonext;
 	if (debug_infolevel>=20)
 	  CERR << "liftroot old root value " << *it << '\n';
-	gen temp1(iquo(horner(q,*it,env),moduloi));
+	gen hq=horner_smod(q,*it,modulonext);
+	if (is_undef(hq))
+	  return false;
+	gen temp1(iquo(hq,moduloi));
 	if (debug_infolevel>=20)
 	  CERR << "liftroot num " << temp1 << '\n';
-	env->modulo=moduloi;
-	gen temp2(horner(qprime,*it,env));
+	env->modulo=step;
+	gen temp2(horner_smod(qprime,*it,step));
+	if (is_undef(temp2))
+	  return false;
 	if (debug_infolevel>=20)
 	  CERR << "liftroot den " << temp2 << " mod " << env->modulo << '\n';
-	*it=smod(*it - moduloi* temp1 * invmod(temp2,env->modulo),modulonext) ;
+	gen inv2=invmod(temp2,step);
+	if (is_undef(inv2))
+	  return false;
+	gen corr=muladd_smod(temp1,inv2,0,step);
+	if (is_undef(corr))
+	  return false;
+	*it=muladd_smod(-moduloi,corr,*it,modulonext);
+	if (is_undef(*it))
+	  return false;
 	if (debug_infolevel>=20)
 	  CERR << "liftroot new root value " << *it << '\n';
       }
       moduloi=modulonext;
       env->modulo=moduloi;
+      if (step==mods.back())
+	mods.push_back(moduloi);
     }
+    return true;
   }
   
   // number of factors and possible degrees
@@ -1131,16 +1275,21 @@ namespace giac {
       CERR << "linearfind modular roots " << w << '\n';
     dense_POLY1 q1(modularize(q,gen(0),env));
     if (is_undef(q1)) return 0;
-    liftroots(q1,env,w);
+    if (!liftroots(q1,env,w))
+      return 0;
     if (debug_infolevel>=20)
       CERR << "linearfind lifted modular roots " << w << '\n';
     // try each element of w
     vecteur::const_iterator it=w.begin(),itend=w.end();
     for (;it!=itend;++it){
+      if (is_undef(*it))
+	return 0;
       dense_POLY1 combination,quo,rem;
       if (notunit){
 	// COUT << *it << " " << lcoeff << " " << env->modulo << '\n';
-	gen s( smod((*it)*lcoeff,env->modulo) );
+	gen s( muladd_smod(*it,lcoeff,0,env->modulo) );
+	if (is_undef(s))
+	  return 0;
 	gen g(gcd(s,lcoeff,context0));
 	combination.push_back(iquo(lcoeff,g));
 	combination.push_back(iquo(-s,g));

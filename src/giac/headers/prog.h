@@ -242,6 +242,7 @@ namespace giac {
 
   vecteur lidnt_with_at(const gen & args);
   vecteur lidnt(const gen & args);
+  bool lidnt_contains(const gen & args,const gen & b); // same as contains(lidnt(args),b)
   void lidnt(const gen & args,vecteur & res,bool with_at);
 
   gen _lname(const gen & args,GIAC_CONTEXT);

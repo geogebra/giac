@@ -3367,23 +3367,28 @@ namespace giac {
 	  // u_{n+1}=(a*u_n+b)/(c*u_n+d)
 	  // find fixed points
 	  gen fixed=solve(a*n+b-(c*n+d)*n,n,1,contextptr);
+	  gen u0=gen2vecteur(uzero)[0];
 	  if (fixed.type==_VECT && fixed._VECTptr->size()==2){
 	    gen r1=fixed._VECTptr->front(),r2=fixed._VECTptr->back();
+	    if (u0==r2)
+	      return r2;
 	    // (u_n-r1)/(u_n-r2) is geometric, compute ratio
 	    gen un1=(a*n+b)/(c*n+d);
 	    gen r=normal((un1-r1)*(n-r2)/((un1-r2)*(n-r1)),contextptr);
 	    if (is_zero(derive(r,n,contextptr))){
-	      un1=pow(r,n,contextptr)*(var-r1)/(var-r2);
+	      un1=pow(r,n,contextptr)*(u0-r1)/(u0-r2);
 	      return (r1-un1*r2)/(1-un1);
 	    }
 	  }
 	  if (fixed.type==_VECT && fixed._VECTptr->size()==1){
 	    gen r1=fixed._VECTptr->front();
+	    if (u0==r1)
+	      return r1;
 	    // 1/(u_n-r1) is arithmetic
 	    gen un1=(a*n+b)/(c*n+d);
 	    gen r=normal(inv(un1-r1,contextptr)-inv(n-r1,contextptr),contextptr);
 	    if (is_zero(derive(r,n,contextptr))){
-	      un1=r*n+inv(var-r1,contextptr);
+	      un1=r*n+inv(u0-r1,contextptr);
 	      return inv(un1,contextptr)+r1;
 	    }
 	  }
@@ -3433,7 +3438,7 @@ namespace giac {
 	tmpnum=_e2r(gen(makevecteur(tmpnum,n),_SEQ__VECT),contextptr);
 	tmpden=_e2r(gen(makevecteur(tmpden,n),_SEQ__VECT),contextptr);
 	if (is_zero(derive(tmpnum,n,contextptr)) && 
-	    is_zero(derive(tmpnum,n,contextptr)) &&
+	    is_zero(derive(tmpden,n,contextptr)) && 
 	    tmpnum.type==_VECT && tmpden.type==_VECT){
 	  vecteur tmpn,tmpd,ln,cn;
 	  tmpn=*tmpnum._VECTptr;
@@ -3454,8 +3459,10 @@ namespace giac {
 	return symbolic(at_seqsolve,args);
       }
       gen d=linear_apply(c,n,l,remains,contextptr,rsolve);
-      if (!is_zero(remains))
+      if (!is_zero(remains)){
 	*logptr(contextptr) << gettext("Unable to solve recurrence") << '\n';
+	return symbolic(at_seqsolve,args);
+      }
       // d is a particular solution of u(n+1)=l*u(n)+c(n)
       // add a general solution d(n)+C*l^n
       // such that at n=0 we get u0 -> C+d(0)=u0
@@ -3490,8 +3497,10 @@ namespace giac {
       }
       c=normal(c,contextptr);
       gen remains,d=linear_apply(c,n,l,remains,contextptr,rsolve);
-      if (!is_zero(remains))
+      if (!is_zero(remains)){
 	*logptr(contextptr) << gettext("Unable to solve recurrence") << '\n';
+	return symbolic(at_seqsolve,args);
+      }
       gen C=normal(vzero[i]-quotesubst(d,n,0,contextptr),contextptr);
       if (is_zero(l))
 	res[i]=d+C*symbolic(at_same,gen(makevecteur(n,0),_SEQ__VECT));
@@ -3667,6 +3676,10 @@ namespace giac {
       // new code that solves rsolve(u(n)=(n)*u(n-1),u(n),u(1)=3);
       gen Fm=quotesubst(F,n,n-m,contextptr);
       gen un=_seqsolve(makevecteur(Fm,ids,uinit),contextptr);
+      if (is_undef(un))
+	return un;
+      if (un.is_symb_of_sommet(at_seqsolve))
+	return gensizeerr(gettext("Unable to solve this recurrence"));
       // end new code
       return rsolve_initcond(initcond,un,u,n,uinit,contextptr);
     }
@@ -3696,6 +3709,10 @@ namespace giac {
       if (is_linear_wrt(F,idy,A,B,contextptr)){
 	F=-B/A; // u(n+1) in terms of u(n)=x
 	gen vn=_seqsolve(makevecteur(F,makevecteur(x,n),x),contextptr);
+	if (is_undef(vn))
+	  return vn;
+	if (vn.is_symb_of_sommet(at_seqsolve))
+	  return gensizeerr(gettext("Unable to solve this recurrence"));
 	gen un=quotesubst(vn,n,ln(n,contextptr)/ln(b,contextptr),contextptr);
 	// solve initial cond
 	return rsolve_initcond(initcond,un,u,n,makevecteur(x),contextptr);

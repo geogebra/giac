@@ -8217,12 +8217,12 @@ namespace giac {
 	coeff %= modulo;
 	if (!coeff) continue;
 	buffer[col]=0;
+	int C=col+1;
+	if (C>=cmax) continue;
 	if (convertpos){
-	  int C=col+1;
 	  longlong * buf=&buffer[C];
-	  longlong * bufend=&buffer[0]+cmax-8;
 	  const int * nline=&Nline[C];
-	  for (;buf<=bufend;buf+=8,nline+=8){
+	  for (;C+8<=cmax;C+=8,buf+=8,nline+=8){
 #ifdef CPU_SIMD // N.B. for >>63 use += with & and -= with *
 	    Vec4q x,n; Vec4i nn;
 	    x.load(buf); nn.load(nline); n=extend(nn);
@@ -8242,10 +8242,10 @@ namespace giac {
 	    x=buf[4]; x -= coeff*nline[4]; x -= (x>>63)*modulo2; buf[4]=x; 
 	    y=buf[5]; y -= coeff*nline[5]; y -= (y>>63)*modulo2; buf[5]=y; 
 	    x=buf[6]; x -= coeff*nline[6]; x -= (x>>63)*modulo2; buf[6]=x; 
-	    y=buf[7]; y -= coeff*nline[7]; y -= (y>>63)*modulo2; buf[7]=y;
+	    y=buf[7]; y -= coeff*nline[7]; y -= (y>>63)*modulo2; buf[7]=y; 
 #endif
 	  }
-	  for (C+=int(buf-&buffer[C]);C<cmax;++C){
+	  for (;C<cmax;++C){
 	    longlong & b=buffer[C] ;
 	    longlong x = b;
 	    x -= coeff*Nline[C];   
@@ -8254,11 +8254,9 @@ namespace giac {
 	  }
 	}
 	else {
-	  int C=col+1;
 	  longlong * buf=&buffer[C];
-	  longlong * bufend=&buffer[0]+cmax-8;
 	  const int * nline=&Nline[C];
-	  for (;buf<=bufend;buf+=8,nline+=8){
+	  for (;C+8<=cmax;C+=8,buf+=8,nline+=8){
 	    buf[0] -= coeff*nline[0];
 	    buf[1] -= coeff*nline[1];
 	    buf[2] -= coeff*nline[2];
@@ -8268,7 +8266,7 @@ namespace giac {
 	    buf[6] -= coeff*nline[6];
 	    buf[7] -= coeff*nline[7];
 	  }
-	  for (C+=int(buf-&buffer[C]);C<cmax;++C){
+	  for (;C<cmax;++C){
 	    buffer[C] -= coeff*Nline[C];   
 	  }
 	}
@@ -8477,6 +8475,8 @@ namespace giac {
 	  buffer[col]=0;
 	  // we could skip pivots columns here, but if they are not contiguous
 	  // this would take too much time
+	  int C=col+1;
+	  if (C>=cmax) continue;
 	  if (convertpos){
 #if 0
 	    longlong * ptr=&buffer.front()+col+1, *ptrend=&buffer.front()+cmax,*ptrend_=ptrend-4;
@@ -8488,10 +8488,9 @@ namespace giac {
 	      *ptr=x;
 	    }
 #else
-	    int C=col+1;
-	    longlong * ptr= &buffer[C],*ptrend=&buffer[0]+cmax-4;
+	    longlong * ptr= &buffer[C];
 	    const int *ptrN=&Nline[C];
-	    for (;ptr<ptrend;ptrN+=4,ptr+=4){
+	    for (;C+4<=cmax;C+=4,ptrN+=4,ptr+=4){
 #ifdef CPU_SIMD
 	      Vec4q x; x.load(ptr);
 	      Vec4i n; n.load(ptrN);
@@ -8518,7 +8517,6 @@ namespace giac {
 	      ptr[3] = x;
 #endif
 	    }
-	    C += ptr-&buffer[C];
 	    for (;C<cmax;++C){
 	      longlong & b=buffer[C] ;
 	      longlong x = b;
@@ -8529,16 +8527,14 @@ namespace giac {
 #endif
 	  }
 	  else {
-	    int C=col+1;
-	    longlong * ptr= &buffer[C],*ptrend=&buffer[0]+cmax-4;
+	    longlong * ptr= &buffer[C];
 	    const int *ptrN=&Nline[C];
-	    for (;ptr<ptrend;ptrN+=4,ptr+=4){
+	    for (;C+4<=cmax;C+=4,ptrN+=4,ptr+=4){
 	      *ptr -= coeff*(*ptrN);
 	      ptr[1] -= coeff*(ptrN[1]);
 	      ptr[2] -= coeff*(ptrN[2]);
 	      ptr[3] -= coeff*(ptrN[3]);
 	    }
-	    C += ptr-&buffer[C];
 	    for (;C<cmax;++C){
 	      buffer[C] -= coeff*Nline[C];   
 	    }
@@ -8765,12 +8761,13 @@ namespace giac {
 	  if (!coeff) continue;
 	  buffer[col]=0;
 	  int C=giacmax(c,col+1);
+	  if (C>=cmax) continue;
 	  if (convertpos){
 	    if (coeff<0) 
 	      coeff += modulo;
 	    longlong * b=&buffer[C] ;
-	    const int * Nlineptr=&Nline[C],*Nlineend=&Nline[cmax]-4;
-	    for (;Nlineptr<Nlineend;){
+	    const int * Nlineptr=&Nline[C];
+	    for (;C+4<=cmax;C+=4){
 #ifdef CPU_SIMD
 	      Vec4q x,n; Vec4i nn;
 	      x.load(b); nn.load(Nlineptr); n=extend(nn);
@@ -8798,7 +8795,7 @@ namespace giac {
  	      ++b; ++Nlineptr;
 #endif
 	    }
-	    for (Nlineend+=4;Nlineptr<Nlineend;){
+	    for (;C<cmax;++C){
 	      longlong x;
 	      x = *b-coeff* *Nlineptr;   
 	      x -= (x>>63)*modulo2;
@@ -14536,9 +14533,8 @@ namespace giac {
       return is_undef(b)?_e2r(res,contextptr):res;
     }
     vecteur res;
-    if (poly_pcar_interp(M,res,false,contextptr))
-      return res;
-    res=mpcar(M,Bv,false,true,contextptr);
+    if (!poly_pcar_interp(M,res,false,contextptr))
+      res=mpcar(M,Bv,false,true,contextptr);
     if (is_undef(b))
       return res;
     return symb_horner(res,b);
@@ -15695,7 +15691,7 @@ namespace giac {
 
   bool mker(vector< vector<int> > & res,vector< vector<int> > & v,int modulo){
     v.clear();
-    longlong det;
+    longlong det=1;
     vector<int> permutation(res.size()),maxrankcols; vecteur pivots;
     for (int i=0;i<res.size();++i)
       permutation[i]=i;

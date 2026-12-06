@@ -5553,9 +5553,20 @@ namespace giac {
       gensizeerr(gettext("Stopped by user interruption."),res);
       return res;
     }
+    struct mpz_maxlog2_guard {
+      int saved;
+      mpz_maxlog2_guard(int limit): saved(MPZ_MAXLOG2) {
+        if (MPZ_MAXLOG2<limit)
+          MPZ_MAXLOG2=limit;
+      }
+      ~mpz_maxlog2_guard() { MPZ_MAXLOG2=saved; }
+    };
     gen e_copy(e); // was eval(e,1,contextptr));
-    if (algnum_normal(e_copy,contextptr))
-      return e_copy;
+    {
+      mpz_maxlog2_guard guard(int(8e7));
+      if (algnum_normal(e_copy,contextptr))
+        return e_copy;
+    }
     if (e.type==_VECT)
       return apply(e,contextptr,(const gen_op_context) recursive_normal);
     //recursive BUG F(x):=int(1/sqrt(1+t^2),t,0,x);u(x):=exp(x); F(u(x))
@@ -5647,10 +5658,11 @@ namespace giac {
     int ca=calc_mode(contextptr);
     calc_mode(0,contextptr);
     calc_mode(0,context0);
-    int z=MPZ_MAXLOG2;
-    MPZ_MAXLOG2=int(8e7);
-    gen res=normal(e_copy,distribute_div,contextptr);
-    MPZ_MAXLOG2=z;
+    gen res;
+    {
+      mpz_maxlog2_guard guard(int(8e7));
+      res=normal(e_copy,distribute_div,contextptr);
+    }
     calc_mode(ca,context0);
     calc_mode(ca,contextptr);
     if ( b && !lop(res,at_rootof).empty())

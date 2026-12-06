@@ -2019,7 +2019,7 @@ namespace giac {
 	expnum=v[0];
 	expden=v[1]._SYMBptr->feuille;
       }
-      if (expden.type!=_INT_ || absint(expden.val)>MAX_ALG_EXT_ORDER_SIZE)
+      if (!is_one(expnum) || expden.type!=_INT_ || expden.val<=1 || expden.val>MAX_ALG_EXT_ORDER_SIZE)
 	continue;
       l.push_back(arg[0]);
       l.push_back(expden.val);
@@ -2372,7 +2372,7 @@ namespace giac {
       const_iterateur it=v1.begin(),itend=v1.end();
       for (;it!=itend;++it){
 	if (*it==x){
-	  res=mergevecteur(res,solve_inequation(symbolic(at_superieur_egal,gen(makevecteur(g,0),_SEQ__VECT)),x,0,contextptr)); // > replaced by >= for solve((3*abs(6-x)+2*abs(3/2*x-5))=8,x)
+	  res=mergevecteur(res,solve_inequation(symbolic(at_superieur_egal,gen(makevecteur(g,0),_SEQ__VECT)),x,1,contextptr)); // > replaced by >= for solve((3*abs(6-x)+2*abs(3/2*x-5))=8,x)
 	  continue;
 	}
 	if (contains(*it,x)){
@@ -2399,7 +2399,7 @@ namespace giac {
       it=v1.begin(); itend=v1.end();
       for (;it!=itend;++it){
 	if (*it==x){
-	  res=mergevecteur(res,solve_inequation(symbolic(at_inferieur_strict,gen(makevecteur(g,0),_SEQ__VECT)),x,0,contextptr));
+	  res=mergevecteur(res,solve_inequation(symbolic(at_inferieur_strict,gen(makevecteur(g,0),_SEQ__VECT)),x,-2,contextptr));
 	  continue;
 	}
 	if (contains(*it,x)){
@@ -3362,8 +3362,8 @@ namespace giac {
 	      if (is_positive(-a1,contextptr) && is_positive(-a2,contextptr)){
 		doit=true;
 		arg1=ln(simplify(-a1,contextptr),contextptr)-ln(simplify(-a2,contextptr),contextptr);
-	      }	    
-	      if (!is_positive(-a1*a2,contextptr)){
+	      }
+	      else if (!is_positive(-a1*a2,contextptr)){
 		doit=true;
 		arg1=ln(simplify(a1,contextptr),contextptr)-ln(simplify(a2,contextptr),contextptr);
 	      }
@@ -4418,7 +4418,7 @@ namespace giac {
       // no initial guess, check for poly-like equation
       vecteur lv(lvar(v0));
       if (contextptr && contextptr->quoted_global_vars){
-	contextptr->quoted_global_vars->push_back(lv[1]);
+	contextptr->quoted_global_vars->push_back(v[1]);
 	lv=lvar(evalf(lv,1,contextptr)); // this should not evalf v[1], otherwise x:=10; solve(x^(3/2)=3.,x); will fail
 	contextptr->quoted_global_vars->pop_back();
       } else
@@ -5511,7 +5511,7 @@ namespace giac {
                         break;
                       }
                       cur=scalar_product(cur,X,contextptr);
-                      cur=symbolic(equalposcomp(strictiszero,pos[i])?at_superieur_strict:at_superieur_egal,makesequence(cur,zero));  
+                      cur=symbolic(equalposcomp(strictiszero,largezero[i])?at_superieur_strict:at_superieur_egal,makesequence(cur,zero));  
                       SL.push_back(cur);
                     }
                     if (non0){
@@ -6038,7 +6038,7 @@ namespace giac {
 		return y;
 	      res.push_back(y);
 	    }
-	    return res;
+	    return gen(mtran(res),_MATRIX__VECT);
 	  }
 	}
 	// upper triangular?
@@ -6057,7 +6057,7 @@ namespace giac {
 	      return y;
 	    res.push_back(y);
 	  }
-	  return res;
+	  return gen(mtran(res),_MATRIX__VECT);
 	}
       }
     }
@@ -7834,7 +7834,8 @@ namespace giac {
       if (!giac_gbasis(resrev,_REVLEX_ORDER,env,modularcheck,rur,contextptr,gbasis_param))
 	return false;
       if (resrev.size()==1){
-	reslex.swap(resrev);
+	change_monomial_order(resrev[0],_PLEX_ORDER);
+	res.swap(resrev);
 	return true;
       }
       if (is_zero_dim(resrev) && fglm_lex(resrev,reslex,1024,env,context0)){
@@ -8968,7 +8969,7 @@ namespace giac {
       if (g.val>1) *logptr(contextptr) << "rur: certify equations of total degree <=" << g.val << "\n";
       return rur_do_certify=g.val-1;
     }
-    if (g.type==_VECT || g._VECTptr->empty())
+    if (g.type==_VECT && g._VECTptr->empty())
       return rur_do_certify+1;      
     return gensizeerr(contextptr);
   }
@@ -8991,7 +8992,7 @@ namespace giac {
       if (g.val>1) *logptr(contextptr) << "rur: compute gbasis over Q if total nmumber of monomials is <=" << g.val << "\n";
       return rur_do_gbasis=g.val-1;
     }
-    if (g.type==_VECT || g._VECTptr->empty())
+    if (g.type==_VECT && g._VECTptr->empty())
       return rur_do_gbasis+1;      
     return gensizeerr(contextptr);
   }
@@ -9298,10 +9299,19 @@ namespace giac {
 #if defined HAVE_LIBDL && !defined USE_GMP_REPLACEMENTS && !defined EMCC && !defined EMCC2 && !defined KHICAS && !defined GIAC_HAS_STO_38 && !defined FXCG && !defined NSPIRE
 #define GIAC_GROBX
 #endif
+  // grobx linked statically (libgrobxc.a), e.g. for wasm: -DGIAC_GROBX_STATIC
+#if defined GIAC_GROBX_STATIC && !defined USE_GMP_REPLACEMENTS && !defined GIAC_GROBX
+#define GIAC_GROBX
+#endif
+#if defined GIAC_GROBX_STATIC && (defined __EMSCRIPTEN__ || defined EMCC || defined EMCC2) && !defined GIAC_GROBX_NOTHREADS
+#define GIAC_GROBX_NOTHREADS // grobx for wasm is built without threads
+#endif
 
 #ifdef GIAC_GROBX
 } // namespace giac
+#ifndef GIAC_GROBX_STATIC
 #include <dlfcn.h>
+#endif
 #if defined HAVE_SYS_TIME_H && !defined HAVE_NO_SYS_TIMES_H
 #include <sys/time.h>
 #endif
@@ -9366,6 +9376,17 @@ namespace giac {
     typedef void (*grobx_cancel_set_t)(void *cancel);
     typedef void (*grobx_cancel_free_t)(void *cancel);
   }
+#ifdef GIAC_GROBX_STATIC
+  extern "C" {
+    giac_grobx_params grobx_params_new(uint32_t order,size_t threads,uint64_t seed);
+    int grobx_groebner_polys(const giac_grobx_polys *gens,uint64_t characteristic,const giac_grobx_params *params,giac_grobx_polys_result *result);
+    void grobx_polys_result_free(giac_grobx_polys_result *result);
+    const char * grobx_version(void);
+    void * grobx_cancel_new(void);
+    void grobx_cancel_set(void *cancel);
+    void grobx_cancel_free(void *cancel);
+  }
+#endif
 
   static void * grobx_handle=0;
   static string grobx_libname;
@@ -9378,8 +9399,10 @@ namespace giac {
   static grobx_cancel_free_t grobx_cancel_free_ptr=0;
 
   static void grobx_unload(){
+#ifndef GIAC_GROBX_STATIC
     if (grobx_handle)
       dlclose(grobx_handle);
+#endif
     grobx_handle=0;
     grobx_params_new_ptr=0; grobx_groebner_polys_ptr=0; grobx_polys_result_free_ptr=0; grobx_version_ptr=0;
     grobx_cancel_new_ptr=0; grobx_cancel_set_ptr=0; grobx_cancel_free_ptr=0;
@@ -9402,6 +9425,17 @@ namespace giac {
   static bool grobx_load(string & err){
     if (grobx_handle)
       return true;
+#ifdef GIAC_GROBX_STATIC
+    grobx_params_new_ptr=grobx_params_new;
+    grobx_groebner_polys_ptr=grobx_groebner_polys;
+    grobx_polys_result_free_ptr=grobx_polys_result_free;
+    grobx_version_ptr=grobx_version;
+    grobx_cancel_new_ptr=grobx_cancel_new;
+    grobx_cancel_set_ptr=grobx_cancel_set;
+    grobx_cancel_free_ptr=grobx_cancel_free;
+    grobx_handle=(void *) &grobx_handle; // linked
+    return true;
+#else
     vector<string> names;
     if (!grobx_libname.empty())
       names.push_back(grobx_libname);
@@ -9440,6 +9474,7 @@ namespace giac {
       return false;
     }
     return true;
+#endif // GIAC_GROBX_STATIC
   }
 
   // integer coefficient -> sign*number of 64 bits words + words
@@ -9526,7 +9561,7 @@ namespace giac {
 
   // grobx -> giac, res[k] has the same monomial ordering than ref
   // resort==false: keep grobx term order (e.g. block order not available in giac)
-  static bool grobx_from_polys(const giac_grobx_polys & b,const polynome & ref,vectpoly & res,bool resort,string & err){
+  static bool grobx_from_polys(const giac_grobx_polys & b,const polynome & ref,vectpoly & res,bool resort,string & err,int smodp=0){
     int dim=ref.dim;
     if (b.nvars!=size_t(dim) && b.npolys){
       err="grobx: unexpected number of variables in result";
@@ -9551,7 +9586,20 @@ namespace giac {
           idx[j]=deg_t(e[j]);
         }
         int32_t s=b.sizes[t];
-        gen c=grobx_int(s,b.limbs+at);
+        gen c;
+        if (smodp && (s==1 || s==-1) && b.limbs[at]<uint64_t(smodp)){
+          // symmetric residue on machine integers (coefficients in [0,p) mod p)
+          long long v=s<0?-(long long)b.limbs[at]:(long long)b.limbs[at];
+          v%=smodp;
+          if (v<0) v+=smodp;
+          if (v>smodp/2) v-=smodp;
+          c=int(v);
+        }
+        else {
+          c=grobx_int(s,b.limbs+at);
+          if (smodp)
+            c=smod(c,smodp);
+        }
         at += s<0?-size_t(s):size_t(s);
         if (b.den_sizes){
           int32_t ds=b.den_sizes[t];
@@ -9562,8 +9610,20 @@ namespace giac {
         }
         p.coord.push_back(monomial<gen>(c,index_m(idx)));
       }
-      if (resort)
-        p.tsort();
+      if (resort && p.coord.size()>1){
+        // grobx gives the terms in giac's order (or the reverse): sort only if needed
+        bool sorted=true,rsorted=true;
+        for (size_t k=1;k<p.coord.size() && (sorted || rsorted);++k){
+          if (sorted && !p.m_is_strictly_greater(p.coord[k-1],p.coord[k]))
+            sorted=false;
+          if (rsorted && !p.m_is_strictly_greater(p.coord[k],p.coord[k-1]))
+            rsorted=false;
+        }
+        if (rsorted && !sorted)
+          reverse(p.coord.begin(),p.coord.end());
+        else if (!sorted)
+          p.tsort();
+      }
       res.push_back(p);
     }
     return true;
@@ -9663,7 +9723,11 @@ namespace giac {
       g.den_sizes=f.den_sizes.empty()?0:&f.den_sizes.front();
       g.den_limbs=f.den_limbs.empty()?0:&f.den_limbs.front();
     }
+#ifdef GIAC_GROBX_NOTHREADS
+    size_t nthreads=1;
+#else
     size_t nthreads=threads_allowed?(threads>0?threads:0):1;
+#endif
     giac_grobx_params prm=grobx_params_new_ptr(gorder,nthreads,uint64_t(giac_rand(contextptr)));
     if (!blocks.empty()){
       prm.blocks=&blocks.front();
@@ -9710,7 +9774,8 @@ namespace giac {
         err=string("grobx error ")+print_INT_(st)+": "+(r.error?r.error:(r.flaw?r.flaw:""));
     }
     if (ok){
-      ok=grobx_from_polys(r.basis,eqp.front(),res,gorder!=GIAC_GROBX_BLOCK,err);
+      int smodp=env.moduloon && env.modulo.type==_INT_?env.modulo.val:0;
+      ok=grobx_from_polys(r.basis,eqp.front(),res,gorder!=GIAC_GROBX_BLOCK,err,smodp);
       double t3r=grobx_realtime(),t3c=CLOCK()*1e-6;
       if (grobx_print_timing) CERR << "// grobx->giac conversion: CPU " << t3c-t2c << " s, real " << t3r-t2r << " s, basis size " << res.size() << '\n';
     }
@@ -9739,8 +9804,10 @@ namespace giac {
     if (!ok)
       return false;
     if (env.moduloon){ // symmetric representation, like gbasis
-      for (size_t i=0;i<res.size();++i)
-        grobx_smod(res[i],env.modulo);
+      if (env.modulo.type!=_INT_){ // otherwise done by grobx_from_polys
+        for (size_t i=0;i<res.size();++i)
+          grobx_smod(res[i],env.modulo);
+      }
       if (coeffsptr){
         for (size_t i=0;i<coeffsptr->size();++i){
           for (size_t j=0;j<(*coeffsptr)[i].size();++j)
@@ -10273,11 +10340,13 @@ namespace giac {
       gen den=in_greduce(eq._FRACptr->den,l,eqp,order,with_cocoa,contextptr,0);
       gen res=in_greduce(eq._FRACptr->num,l,eqp,order,with_cocoa,contextptr,quo?&q:0)/den;
       if (quo){
+	quo->clear();
+	quo->resize(q.size());
 	for (int i=0;i<int(quo->size());++i){
 	  (*quo)[i]=r2e(q[i],l,contextptr)/den;
 	}
+	reverse(quo->begin(),quo->end()); // the gbasis was reversed
       }
-      reverse(quo->begin(),quo->end()); // the gbasis was reversed
       return res;
     }
     gen res=in_greduce(eq,l,eqp,order,with_cocoa,contextptr,quo?&q:0);

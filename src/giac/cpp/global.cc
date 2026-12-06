@@ -1359,11 +1359,12 @@ bool dfu_send_scriptstore(const char * fname){
     FILE * f=fopen(fname,"rb");
     if (!f)
       return false;
-    unsigned char buf[24];
+    unsigned char buf[33];
     int i=fread(buf,1,32,f);
     fclose(f);
     if (i!=32)
       return false;
+    buf[32]=0;
     if (buf[4]!=0x14 || buf[5]!=0 || strcmp((const char *)buf+6,"pr.sys") || strcmp((const char *)buf+0x1a,"gp.sys")){ // read calc settings
       char filename[]="__calc.nws";
       FILE * f=0;
@@ -2202,7 +2203,11 @@ namespace giac {
 #ifdef TIMEOUT
 #if !defined(EMCC) && !defined(EMCC2)
   double time(int ){
+#if defined(MS_SMART) || defined(NO_CLOCK) || defined(__MINGW_H) || defined(_WIN32)
+    return double(::time(0));
+#else
     return double(CLOCK())/1000000; // CLOCKS_PER_SEC;
+#endif
   }
 #endif
   time_t caseval_begin,caseval_current;

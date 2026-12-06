@@ -2525,7 +2525,9 @@ namespace giac {
   gen _frobenius_norm(const gen & g0,GIAC_CONTEXT){
     if ( g0.type==_STRNG && g0.subtype==-1) return  g0;
     gen g=remove_at_pnt(g0);
-    if (g.type==_VECT && g.subtype==_VECTOR__VECT)
+    if (g.type!=_VECT)
+      return abs(g,contextptr);
+    if (g.subtype==_VECTOR__VECT)
       g=vector2vecteur(*g._VECTptr);
     vecteur v;
     if (ckmatrix(g))
@@ -11000,7 +11002,7 @@ void sync_screen(){}
   }
   gen _cp(const gen & args,GIAC_CONTEXT){
     if (is_undef(check_secure())) return undef;
-    if (args.type!=_VECT && args._VECTptr->size()!=2)
+    if (args.type!=_VECT || args._VECTptr->size()!=2)
       return gensizeerr(contextptr);
     gen s=args._VECTptr->front(),t=args._VECTptr->back();
     if (s.type!=_STRNG || t.type!=_STRNG)

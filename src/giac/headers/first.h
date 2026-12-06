@@ -14,11 +14,13 @@
  *  You should have received a copy of the GNU General Public License
  *  along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+#ifndef GIAC_HARDENED_STL
 #ifdef __clang__ // _LIBCPP_VERSION
 #ifdef _LIBCPP_HARDENING_MODE
 #undef _LIBCPP_HARDENING_MODE
 #endif
 #define _LIBCPP_HARDENING_MODE _LIBCPP_HARDENING_MODE_NONE
+#endif
 #endif
 #undef max
 #undef min
@@ -38,9 +40,10 @@
 // register is deprecated in c++17
 #define register 
 
-
+#ifndef GIAC_HARDENED_STL
 #ifdef _GLIBCXX_ASSERTIONS
 #undef _GLIBCXX_ASSERTIONS
+#endif
 #endif
 
 #if defined NUMWORKS && !defined SDL_KHICAS

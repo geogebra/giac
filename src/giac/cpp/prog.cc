@@ -6067,6 +6067,39 @@ namespace giac {
     lidnt(args,res,false);
     return res;
   }
+  // true if b is in lidnt(args), without building the list
+  bool lidnt_contains(const gen & args,const gen & b){
+    switch (args.type){
+    case _IDNT:
+      if (b.type==_IDNT)
+        return args._IDNTptr==b._IDNTptr || args._IDNTptr->id_name==b._IDNTptr->id_name || strcmp(args._IDNTptr->id_name,b._IDNTptr->id_name)==0;
+      return args==b;
+    case _SYMB: {
+      const gen & f=args._SYMBptr->feuille;
+      const unary_function_ptr & s=args._SYMBptr->sommet;
+      if (s==at_program && f.type==_VECT && f._VECTptr->size()==3)
+        return lidnt_contains(f._VECTptr->front(),b) || lidnt_contains(f._VECTptr->back(),b);
+      if (s==at_pnt && f.type==_VECT && f._VECTptr->size()==3)
+        return lidnt_contains(f._VECTptr->front(),b) || lidnt_contains((*f._VECTptr)[1],b);
+      if ( (s==at_integrate || s==at_int || s==at_sum) && f.type==_VECT && f._VECTptr->size()==4){
+        const vecteur & v=*f._VECTptr;
+        if (!(v[1]==b) && lidnt_contains(v[0],b))
+          return true;
+        return lidnt_contains(v[2],b) || lidnt_contains(v.back(),b);
+      }
+      return lidnt_contains(f,b);
+    }
+    case _VECT: {
+      const_iterateur it=args._VECTptr->begin(),itend=args._VECTptr->end();
+      for (;it!=itend;++it){
+        if (lidnt_contains(*it,b))
+          return true;
+      }
+      return false;
+    }
+    }
+    return false;
+  }
   vecteur lidnt_with_at(const gen & args){
     vecteur res;
     lidnt(args,res,true);

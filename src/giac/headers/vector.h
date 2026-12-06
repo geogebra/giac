@@ -4,6 +4,13 @@
 // Incomplete (allocation is handled by new/delete)
 // compatible with alias_ref_vecteur and without all VISUALC++ checks
 #include <string.h>
+#if defined(_GLIBCXX_ASSERTIONS) || (defined(_LIBCPP_HARDENING_MODE) && _LIBCPP_HARDENING_MODE > 0) || defined(GIAC_HARDENED_STL)
+#include <stdio.h>
+#include <stdlib.h>
+#define GIAC_IMVECTOR_CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "imvector bounds error: %s\n", msg); abort(); } } while (0)
+#else
+#define GIAC_IMVECTOR_CHECK(cond, msg) ((void)0)
+#endif
 // #include <iostream>
 // define IMMEDIATE_VECTOR if you want to use imvector
 #define immvector_max (1 << 30)
@@ -216,12 +223,12 @@ namespace std {
     const_reverse_iterator rend() const { return _taille>0?_begin_immediate_vect-1:((_Tp *) _tab)-1;}
     size_t size() const { return _abs(_taille); }
     size_t capacity() const { return _taille<0?(sizeof(int)*IMMEDIATE_VECTOR)/sizeof(_Tp):_endalloc_immediate_vect-_begin_immediate_vect;}
-    _Tp & front() { return *begin(); }
-    _Tp & back() { return *rbegin(); }
-    _Tp & operator [](size_t i) { return *(begin()+i); }
-    const _Tp & front() const { return *begin(); }
-    const _Tp & back() const { return *rbegin(); }
-    const _Tp & operator [](size_t i) const { return *(begin()+i); }
+    _Tp & front() { GIAC_IMVECTOR_CHECK(!empty(), "front() on empty imvector"); return *begin(); }
+    _Tp & back() { GIAC_IMVECTOR_CHECK(!empty(), "back() on empty imvector"); return *rbegin(); }
+    _Tp & operator [](size_t i) { GIAC_IMVECTOR_CHECK(i < size(), "operator[] index out of bounds"); return *(begin()+i); }
+    const _Tp & front() const { GIAC_IMVECTOR_CHECK(!empty(), "front() on empty imvector"); return *begin(); }
+    const _Tp & back() const { GIAC_IMVECTOR_CHECK(!empty(), "back() on empty imvector"); return *rbegin(); }
+    const _Tp & operator [](size_t i) const { GIAC_IMVECTOR_CHECK(i < size(), "operator[] index out of bounds"); return *(begin()+i); }
     void push_back(const _Tp & p0){ 
       if (_taille<=0){ 
 	if (unsigned(-_taille)<(sizeof(int)*IMMEDIATE_VECTOR)/sizeof(_Tp)){
@@ -255,6 +262,7 @@ namespace std {
       ++_taille;
     }
     _Tp pop_back(){ 
+      GIAC_IMVECTOR_CHECK(!empty(), "pop_back() on empty imvector");
       if (_taille<=0){
 	if (_taille) ++_taille;
 	_Tp res=*( ((_Tp *) _tab) -_taille);
@@ -424,12 +432,12 @@ namespace std {
     }
     static _Tp &OutOfBoundsDefault() { static _Tp value; value = _Tp(); return value; }
     _Tp & at(size_t n){
-      if (n>_abs(_taille))
+      if (n>=_abs(_taille))
 	return OutOfBoundsDefault();
       return *(begin()+n);
     }
     const _Tp at(size_t n) const {
-      if (n>_abs(_taille))
+      if (n>=_abs(_taille))
 	return OutOfBoundsDefault();
       return *(begin()+n);
     }

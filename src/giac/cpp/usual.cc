@@ -4227,7 +4227,7 @@ namespace giac {
 	  }
 	}
 	if (!done) {// store b globally
-	  if (contains(lidnt(a),b)){
+	  if (lidnt_contains(a,b)){
 	    if (a.is_symb_of_sommet(at_when) || a.is_symb_of_sommet(at_ifte) || a.is_symb_of_sommet(at_program))
 	      *logptr(contextptr) << b.print(contextptr)+gettext(": recursive definition") << '\n';
 	    else
@@ -4252,7 +4252,7 @@ namespace giac {
 #endif
 	return ans;
       } // end if (contextptr)
-      if (contains(lidnt(a),b)){
+      if (lidnt_contains(a,b)){
 	if (a.is_symb_of_sommet(at_when) || a.is_symb_of_sommet(at_ifte) || a.is_symb_of_sommet(at_program))
 	  *logptr(contextptr) << b.print(contextptr)+gettext(": recursive definition") << '\n';
 	else
@@ -5883,7 +5883,7 @@ namespace giac {
     return operator_plus(a,b,contextptr);
   }
   gen _pointplus(const gen & args,GIAC_CONTEXT){
-    if (args.type!=_VECT && args._VECTptr->size()!=2)
+    if (args.type!=_VECT || args._VECTptr->size()!=2)
       return gensizeerr();
     gen a=args._VECTptr->front(),b=args._VECTptr->back();
     return pointplus(a,b,contextptr);
@@ -5900,7 +5900,7 @@ namespace giac {
     return operator_minus(a,b,contextptr);
   }
   gen _pointminus(const gen & args,GIAC_CONTEXT){
-    if (args.type!=_VECT && args._VECTptr->size()!=2)
+    if (args.type!=_VECT || args._VECTptr->size()!=2)
       return gensizeerr();
     gen a=args._VECTptr->front(),b=args._VECTptr->back();
     return pointminus(a,b,contextptr);

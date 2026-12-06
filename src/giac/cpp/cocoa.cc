@@ -8738,7 +8738,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
     }
     if (debug_infolevel>1)
       CERR << CLOCK()*1e-6 << " rref " << K.size() << "x" << usedcount << " non0 " << sknon0 << " ratio " << (sknon0/K.size())/usedcount << " nulllines " << zerolines << '\n';
-    vecteur pivots; vector<int> maxrankcols; longlong idet;
+    vecteur pivots; vector<int> maxrankcols; longlong idet=1;
     // CERR << K << '\n';
     smallmodrref(1,K,pivots,permutation,maxrankcols,idet,0,int(K.size()),0,usedcount,1/* fullreduction*/,0/*dontswapbelow*/,env,0/* rrefordetorlu*/,true,0,true,-1);
     //CERR << K << "," << permutation << '\n';
@@ -9253,7 +9253,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
 #endif // GIAC_Z
     if (debug_infolevel>1)
       CERR << CLOCK()*1e-6 << " rref " << K.size() << "x" << usedcount << " non0 " << sknon0 << " ratio " << (sknon0/K.size())/usedcount << " nulllines " << zerolines << '\n';
-    vecteur pivots; vector<int> maxrankcols; longlong idet;
+    vecteur pivots; vector<int> maxrankcols; longlong idet=1;
     //CERR << K << '\n';
     smallmodrref(1,K,pivots,permutation,maxrankcols,idet,0,int(K.size()),0,usedcount,1/* fullreduction*/,0/*dontswapbelow*/,env,0/* rrefordetorlu*/,true,0,true,-1);
     //CERR << K << "," << permutation << '\n';
@@ -9695,7 +9695,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
     { vector<unsigned> tmp1; lebitmap.swap(tmp1); }
     if (debug_infolevel>1)
       CERR << CLOCK()*1e-6 << " dense_rref " << K.size()-zeros << "(" << K.size() << ")" << "x" << usedcount << " ncoeffs=" << double(K.size()-zeros)*usedcount*1e-6 << "*1e6\n";
-    vecteur pivots; vector<int> permutation,maxrankcols; longlong idet;
+    vecteur pivots; vector<int> permutation,maxrankcols; longlong idet=1;
     // CERR << K << '\n';
     smallmodrref(1,K,pivots,permutation,maxrankcols,idet,0,int(K.size()),0,usedcount,1/* fullreduction*/,0/*dontswapbelow*/,env,0/* rrefordetorlu*/,true,0,true,-1);
     //CERR << K << '\n';
@@ -13050,7 +13050,6 @@ template<class tdeg_t,class modint_t>
     for (unsigned i=0;i<Gs;++i){
       polymod<tdeg_t,modint_t> & q=resmod[G[i]];
       zpolymod<tdeg_t,modint_t> & p=f4buchbergerv[i]; 
-      const vector<tdeg_t> & expo=*p.expo;
       q.dim=res[G[i]].dim;
       q.order=res[G[i]].order;
       q.fromleft=res[G[i]].fromleft;
@@ -13062,10 +13061,13 @@ template<class tdeg_t,class modint_t>
       if (res[G[i]].coord.empty()) 
 	return -1;
       q.coord.push_back(T_unsigned<modint_t,tdeg_t>(res[G[i]].coord[0].g,(*res[G[i]].expo)[res[G[i]].coord[0].u]));
-      for (unsigned j=0;j<p.coord.size();++j){
-	modint_t g=p.coord[j].g;
-	// g=(modint_t2(g)*coeff)%env;
-	q.coord.push_back(T_unsigned<modint_t,tdeg_t>(g,expo[p.coord[j].u]));
+      if (!p.coord.empty() && p.expo){
+	const vector<tdeg_t> & expo=*p.expo;
+	for (unsigned j=0;j<p.coord.size();++j){
+	  modint_t g=p.coord[j].g;
+	  // g=(modint_t2(g)*coeff)%env;
+	  q.coord.push_back(T_unsigned<modint_t,tdeg_t>(g,expo[p.coord[j].u]));
+	}
       }
     }
     return 0;
@@ -13814,8 +13816,9 @@ template<class tdeg_t,class modint_t,class modint_t2>
   void do_zbuildM(const vectzpolymod<tdeg_t,modint_t> & res,const vector<unsigned> & G,modint_t env,bool multimodular,const vector< vector<tdeg_t> > & quo,const vector<tdeg_t> & R,const vector<int> & Rdegpos,void * Rhashptr,vector<coeffindex_t> & coeffindex,unsigned N,vector<vector<unsigned short> > & Mindex,vector< vector<modint_t> > & Mcoeff,vector<sparse_element> & atrier,int i,int iend,int j){
     for (;i<iend;++i){
       // copy coeffs of res[G[i]] in Mcoeff
-      if (!quo[i].empty()) 
-	zcopycoeff(res[G[i]],Mcoeff[i],0);
+      if (quo[i].empty())
+	continue;
+      zcopycoeff(res[G[i]],Mcoeff[i],0);
       // for each monomial of quo[i], find indexes and put in Mindex
       // reverse order traversing quo[i]
       // In zmakelinesplit locate res[G[i]].coord.u+*jt by dichotomoy 
@@ -13920,7 +13923,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
       }
       swap(K1,K);
     }
-    vecteur pivots; vector<int> permutation,maxrankcols; longlong idet;
+    vecteur pivots; vector<int> permutation,maxrankcols; longlong idet=1;
     int th=giacmin(parallel,MAXNTHREADS)-1; // giacmin(threads,64)-1;
     if (interreduce){ // interreduce==true means final interreduction
       ;
@@ -14075,7 +14078,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
         }
         CERR << "non-0 percentage " << nz/nzrow << '\n';
       }
-      vecteur pivots; vector<int> permutation,maxrankcols; longlong idet;
+      vecteur pivots; vector<int> permutation,maxrankcols; longlong idet=1;
       int th=giacmin(parallel,MAXNTHREADS)-1; // giacmin(threads,64)-1;
       if (!interreduce){
         smallmodrref(parallel,K,pivots,permutation,maxrankcols,idet,0,int(K.size()),0,usedcount,0/* lower reduction*/,0/*dontswapbelow*/,env.tab[pos],0/* rrefordetorlu*/,permutation.empty()/* reset */,0,!multimodular,-1); 
@@ -15034,7 +15037,7 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
         Ki[it-mons.begin()]=c;
       }
     }
-    vecteur pivots; vector<int> permutation,maxrankcols; longlong idet;
+    vecteur pivots; vector<int> permutation,maxrankcols; longlong idet=1;
     smallmodrref(1,K,pivots,permutation,maxrankcols,idet,0,int(n),0,int(m),1/* fullreduction*/,0/*dontswapbelow*/,env,0/* rref*/,true,0,true,-1);
     unsigned r=0;
     for (unsigned i=0;i<n;++i){
@@ -15068,6 +15071,62 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
     ressize=r;
     return true;
   }
+
+#ifdef GBASIS_4PRIMES
+  template<class tdeg_t>
+  bool zechelon_generators(vectpolymod<tdeg_t,mod4int> & resmod,unsigned & ressize,mod4int env){
+    const int L=sizeof(mod4int)/sizeof(modint);
+    if (ressize==0)
+      return false;
+    int dim=resmod.front().dim;
+    if (ressize<16 || ressize<2*unsigned(dim))
+      return false;
+    vector< vectpolymod<tdeg_t,modint> > lanes(L);
+    unsigned r=0;
+    for (int l=0;l<L;++l){
+      lanes[l].resize(ressize);
+      for (unsigned i=0;i<ressize;++i)
+        convert(resmod[i],lanes[l][i],l);
+      unsigned rs=ressize;
+      if (!zechelon_generators(lanes[l],rs,env.tab[l]))
+        return false;
+      if (l==0)
+        r=rs;
+      else if (rs!=r)
+        return false;
+    }
+    // same supports for every prime, otherwise keep the generators as they are
+    for (unsigned i=0;i<r;++i){
+      size_t s0=lanes[0][i].coord.size();
+      for (int l=1;l<L;++l){
+        if (lanes[l][i].coord.size()!=s0)
+          return false;
+        for (size_t k=0;k<s0;++k){
+          if (!(lanes[l][i].coord[k].u==lanes[0][i].coord[k].u))
+            return false;
+        }
+      }
+    }
+    for (unsigned i=0;i<r;++i){
+      polymod<tdeg_t,mod4int> & p=resmod[i];
+      p.coord.clear();
+      p.order=lanes[0][i].order;
+      p.dim=dim;
+      size_t s0=lanes[0][i].coord.size();
+      p.coord.reserve(s0);
+      for (size_t k=0;k<s0;++k){
+        mod4int c;
+        for (int l=0;l<L;++l)
+          c.tab[l]=lanes[l][i].coord[k].g;
+        p.coord.push_back(T_unsigned<mod4int,tdeg_t>(c,lanes[0][i].coord[k].u));
+      }
+    }
+    for (unsigned i=r;i<ressize;++i)
+      resmod[i].coord.clear();
+    ressize=r;
+    return true;
+  }
+#endif
 
   template<class tdeg_t,class modint_t,class modint_t2>
   bool in_zgbasis(vectpolymod<tdeg_t,modint_t> &resmod,unsigned ressize,vector<unsigned> & G,modint_t env,bool totdeg,vector< paire > * pairs_reducing_to_zero,vector< zinfo_t<tdeg_t> > & f4buchberger_info,bool recomputeR,bool eliminate_flag,bool multimodular,int parallel,bool interred,const gbasis_param_t & gparam,vector< vectpolymod<tdeg_t,modint_t> > * coeffsmodptr){
@@ -18144,7 +18203,7 @@ void G_idn(vector<unsigned> & G,size_t s){
       }
       else {
 	if (time2ndrun<0){
-	  time2ndrun=(t_1-t_0)/(th+1); // we are computing th+1 primes
+	  time2ndrun=(t_1-t_0)/((th+1)*(sizeof(qmodint_t)/sizeof(modint))); // we are computing th+1 primes (times 4 with GBASIS_4PRIMES)
 	  if (time1strun>=1 || debug_infolevel)
 	    CERR << "// Timing for 2nd run " << time2ndrun << " 1st run " << time1strun << " speed ratio " << time2ndrun/time1strun << " [current reconstructed ratio for reinjection=" <<  gbasis_reinject_ratio << " speed_ratio for reinjection=" << gbasis_reinject_speed_ratio << " modifiable by gbasis_reinject(reconstructed_ratio,speed_ratio) command]" << '\n';
 	  if (time2ndrun<time1strun*gbasis_reinject_speed_ratio 
@@ -18884,17 +18943,19 @@ void G_idn(vector<unsigned> & G,size_t s){
             chk_initial_generator=false;
 	    continue;
 	  }
-	  if (eps>0){
+	  if (eps>0 && !W[i].empty()){
 	    double terms=0;
 	    int termsmin=RAND_MAX; // estimate of the number of terms of a reduced non-0 spoly
 	    for (unsigned k=0;k<W[i].size();++k){
 	      terms += W[i][k].coord.size();
 	      termsmin = giacmin(termsmin,unsigned(W[i][k].coord.size()));
 	    }
-	    termsmin = 7*(2*termsmin-1);
-	    int epsp=P[i].type==_ZINT?mpz_sizeinbase(*P[i]._ZINTptr,10):8-int(std::ceil(2*std::log10(terms)));
-	    if (epsp>termsmin)
-	      epsp=termsmin;
+	    int epsp=P[i].type==_ZINT?mpz_sizeinbase(*P[i]._ZINTptr,10):(terms>0?8-int(std::ceil(2*std::log10(terms))):8);
+	    if (termsmin<RAND_MAX/14){
+	      termsmin = 7*(2*termsmin-1);
+	      if (epsp>termsmin)
+		epsp=termsmin;
+	    }
             *logptr(contextptr) << "// Non determinisitic Groebner basis algorithm over the rationals. " <<
               (eps<1.01e-10?gettext("Reconstructed Groebner basis checked with an additional prime. If successful, error"):"Error")
                << " probability is less than " << eps << gettext(" and is estimated to be less than 10^-") << epsp << gettext(". Use proba_epsilon:=0 to certify (this takes more time).") << '\n';
@@ -19063,7 +19124,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 	    if (terms<=GBASIS_DETERMINISTIC_TERMS)
 	      eps=0;
 	  }
-	  if (eps>0){
+	  if (eps>0 && !W[i].empty()){
 	    double terms=0;
 	    int termsmin=RAND_MAX; // estimate of the number of terms of a reduced non-0 spoly
 	    for (unsigned k=0;k<W[i].size();++k){

@@ -219,22 +219,28 @@ namespace giac {
     // continued fraction expansion
     vector<int> v;
     for (int n=1;n<11;++n){
-      v.push_back(int(d));
-      d=d-int(d);
+      if (!(fabs(d)<1e9))
+	return false;
+      int di=int(d);
+      v.push_back(di);
+      d=d-di;
       if (fabs(d)<eps*n)
 	break;
       d=1/d;
     }
     // re_VECTose fraction
-    num=0;
-    den=1;
+    longlong lnum=0,lden=1;
     reverse(v.begin(),v.end());
     for (vector<int>::const_iterator it=v.begin();it!=v.end();++it){
-      num=num+den*(*it);
-      swap(num,den);
+      lnum=lnum+lden*(*it);
+      if (lnum>2147483647LL || lnum<-2147483647LL)
+	return false;
+      swap(lnum,lden);
     }
-    swap(num,den);
-    return fabs(dcopy-(num*1.0)/den)<eps;
+    swap(lnum,lden);
+    num=int(lnum);
+    den=int(lden);
+    return den!=0 && fabs(dcopy-(num*1.0)/den)<eps;
   }
 
 
@@ -3385,7 +3391,7 @@ namespace giac {
       quo=quoend;
       return;
     }
-    quo=quoend-((rend-r)-(k-1));
+    quo=quoend?quoend-((rend-r)-(k-1)):0;
     qcur=quo;
     // inv leading coeff of b 
     if (*b !=1)
@@ -3587,8 +3593,8 @@ namespace giac {
     if (as>1000000 || bs>1000000)
       setdimerr();
 #endif
-    int asave[as], *a=asave,*aend=a+as;
-    int bsave[bs], *b=bsave,*bend=b+bs,*qcur=0;
+    int asave[as?as:1], *a=asave,*aend=a+as;
+    int bsave[bs?bs:1], *b=bsave,*bend=b+bs,*qcur=0;
 #endif
     gcdconvert(p,m,a);
     int * t;

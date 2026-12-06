@@ -1387,7 +1387,7 @@ namespace giac {
     if (e._VECTptr->size()==2 && e._VECTptr->front().type!=_VECT){
       vecteur v=lidnt(e);
       if (v.empty())
-        return -v.back()/v.front();
+        return -e._VECTptr->back()/e._VECTptr->front();
       if (v.size()!=1)
 	return gentypeerr(gettext("rootof"));
       return rootof(makesequence(_symb2poly(makesequence(e._VECTptr->front(),v.front()),contextptr),_symb2poly(makesequence(e._VECTptr->back(),v.front()),contextptr)),contextptr);
@@ -1778,7 +1778,7 @@ namespace giac {
       return undef;
     if (expr.type==_SYMB){
       unary_function_ptr & u=expr._SYMBptr->sommet;
-      if (u==at_exp || u==at_ln || u==at_atan || u==at_abs){
+      if (u==at_exp || u==at_ln || u==at_atan || (u==at_abs && minmax==0)){
 	gen tmp=fminmax(makevecteur(expr._SYMBptr->feuille,var),minmax,contextptr);
 	if (is_undef(tmp))
 	  return tmp;

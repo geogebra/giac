@@ -563,14 +563,18 @@ namespace giac {
     int evident=0;
     if (!realroots.empty()){
       gen r=realroots.front();
-      if (r.type==_VECT && r._VECTptr->size()==2)
+      int mult=1;
+      if (r.type==_VECT && r._VECTptr->size()==2){
+	if (r._VECTptr->back().type==_INT_)
+	  mult=r._VECTptr->back().val;
 	r=r._VECTptr->front();
+      }
       gen rx=re(r,contextptr),ry=im(r,contextptr);
       if ( ( is_zero(ry) && (rx==a0 || rx==a1) ) ||
 	   ( is_zero(rx) && (ry==b0 || ry==b1) ) )
 	;
       else
-	evident=1;
+	evident=2*mult;
     }
     if (P.size()<2)
       return evident;
@@ -1187,7 +1191,7 @@ namespace giac {
       eps=1e-6;
     if (eps<=0)
       eps=1e-12;
-    {
+    if (complexe && use_proot){
       vecteur v,res,vradius;
       bool b;
       if (mps)
@@ -4700,7 +4704,7 @@ bool aberth(const vdbl & P0,vdbl & R,vdbl & rayon,int N,double eps,int isolate,b
   dbl dr=-find_shift(P,contextptr);
   P=shift(P,dr);
   bool realpoly=true;
-  for (int i=0;realpoly && i<deg;++i){
+  for (int i=0;realpoly && i<=deg;++i){
     if (!is_exactly_zero(im(P[i],contextptr)))
       realpoly=false;
   }

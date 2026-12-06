@@ -626,7 +626,7 @@ namespace giac {
         vecteur v;
         v.reserve((itend-it)*(jtend-jt));
         for (;it!=itend;++it){
-          for (;jt!=jtend;++jt)
+          for (jt=bv.begin();jt!=jtend;++jt)
             v.push_back(_intersect(makesequence(*it,*jt),contextptr));
         }
         return symbolic(at_union,gen(v,_SEQ__VECT));
@@ -683,7 +683,7 @@ namespace giac {
         vecteur v;
         v.reserve((itend-it)*(jtend-jt));
         for (;it!=itend;++it){
-          for (;jt!=jtend;++jt)
+          for (jt=bv.begin();jt!=jtend;++jt)
             v.push_back(_union(makesequence(*it,*jt),contextptr));
         }
         return symbolic(at_intersect,gen(v,_SEQ__VECT));
@@ -1979,7 +1979,7 @@ namespace giac {
       return RAND_MAX;
     gen theta=0.0;
     for (int i=1;i<v.size();++i){
-      gen a=v[0],b=v[1],c=a-p;
+      gen a=v[i-1],b=v[i],c=a-p;
       if (is_zero(c))
 	return -RAND_MAX;
       theta += arg((b-p)/c,contextptr);

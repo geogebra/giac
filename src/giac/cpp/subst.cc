@@ -175,10 +175,10 @@ namespace giac {
     if (angle_radian(contextptr)) 
       return cst_pi_over_2-asin(e,contextptr);
     else if(angle_degree(contextptr))
-      return 90-asin(e,0);
+      return 90-asin(e,contextptr);
     //grad
     else
-      return 90-asin(e,0);
+      return 100-asin(e,contextptr);
   }
 
   gen asintoatan(const gen & e,GIAC_CONTEXT){
@@ -1781,7 +1781,7 @@ namespace giac {
 	gen tmp1=(e._SYMBptr->sommet==at_surd || e._SYMBptr->sommet==at_NTHROOT)?inv(v[1],contextptr):v[1];
 	tmp1=_pow2exp(tmp1,contextptr);
 	if (is_strictly_positive(tmp,contextptr))
-	  return exp(tmp1*_pow2exp(ln(tmp,contextptr),contextptr),contextptr)*symb_exp(v[1]*cst_i*cst_pi);
+	  return exp(tmp1*_pow2exp(ln(tmp,contextptr),contextptr),contextptr)*symb_exp(tmp1*cst_i*cst_pi);
 	else
 	  return exp(tmp1*_pow2exp(ln(v[0],contextptr),contextptr),contextptr);
       }
@@ -1929,9 +1929,11 @@ namespace giac {
     // now replace in newl the couple by a factorial*a product
     for (int i=0;i<s;++i){
       gen base=newl[i][0];
-      gen expo=-1; gen base0=base;
+      gen expo=-1,coeff=1; gen base0=base;
       if (base.type==_VECT && base._VECTptr->size()==2){
-	expo=-1-base._VECTptr->back();
+	gen k=base._VECTptr->back();
+	expo=-1-k;
+	coeff=pow(minus_one,k,contextptr)*_factorial(k,contextptr);
 	base0=base._VECTptr->front();
       }
       int shift=newl[i][1].val;
@@ -1939,7 +1941,7 @@ namespace giac {
       for (int j=shift-1;j>=0;--j){
 	somme += pow(base0+j,expo,contextptr);
       }
-      newl[i]=somme+symbolic(at_Psi,base);
+      newl[i]=(shift?coeff*somme:0)+symbolic(at_Psi,base);
     }
     return subst(g,l,newl,false,contextptr);
   }

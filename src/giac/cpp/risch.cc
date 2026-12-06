@@ -638,7 +638,7 @@ namespace giac {
 	if (!deg)
 	  continue;
 	if (deg!=1){
-	  remains_to_integrate=remains_to_integrate+expax*r2sym(it->num,l,contextptr)/r2sym(it->den,l,contextptr);
+	  remains_to_integrate=remains_to_integrate+expax*r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
 	  break;
 	}
 	// extract the root
@@ -834,7 +834,7 @@ namespace giac {
 	    continue;
 	  if (deg!=1){
 	    ok=false;
-	    remains_to_integrate=remains_to_integrate+r2sym(it->num,l,contextptr)/r2sym(it->den,l,contextptr);
+	    remains_to_integrate=remains_to_integrate+r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
 	    break;
 	  }
 	  // extract the root

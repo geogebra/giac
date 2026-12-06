@@ -1763,7 +1763,7 @@ namespace giac {
 	    if (!taylor(der,x,image_of_lim_point,ordre,v,contextptr))
 	      return false;
 	    v=integrate(v,1);
-	    gen intcst=_lower_incomplete_gamma(makesequence(a,lim_point),contextptr);
+	    gen intcst=_lower_incomplete_gamma(makesequence(a,image_of_lim_point),contextptr);
 	    v.insert(v.begin(),intcst);
 	    if (!pcompose(v,p,s,contextptr))
 	      return false;
@@ -2918,7 +2918,7 @@ namespace giac {
     int pos_a,pos_b;
     gen s;
     if (intersect(a_faster_var,b_faster_var,pos_a,pos_b))
-      s=normal(rdiv(a_faster_var[pos_a],b_faster_var[pos_b],contextptr),contextptr);
+      s=normal(rdiv(b_coeff_ln[pos_b],a_coeff_ln[pos_a],contextptr),contextptr);
     else {
       if (a_faster_var.empty() || intersect(a_faster_var,b_slower_var,pos_a,pos_b))
 	s=0;
@@ -3266,13 +3266,14 @@ namespace giac {
     if (a.empty() || b.empty())
       return false;
     vecteur::const_iterator it=a.begin(),itend=a.end();
-    for (;it!=itend;++it)
+    for (;it!=itend;++it){
       pos_b=equalposcomp(b,*it);
       if (pos_b){
 	--pos_b;
 	pos_a=int(it-a.begin());
 	return true;
       }
+    }
     return false;
   }
 
@@ -3738,8 +3739,8 @@ namespace giac {
 	gen & f=xn._SYMBptr->feuille;
 	if (f.type==_VECT && f._VECTptr->size()==2 && f._VECTptr->back().type==_INT_){
 	  ordre=f._VECTptr->back().val;
-	  w.clear();
 	  g=subst(g,w.front(),0,false,contextptr);
+	  w.clear();
 	} 
       }
     }

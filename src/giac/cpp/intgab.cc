@@ -695,8 +695,9 @@ namespace giac {
 	  }
 	}
 	somme_residus=normal(2*cur_mult*cst_pi*cst_i*somme_residus,contextptr);
-	res += somme_residus+resB;
+	res += somme_residus;
       }
+      res += resB;
       return true;
     }
     if (typeint==4){ 
@@ -1250,7 +1251,7 @@ namespace giac {
 		    // int( (1/(n-1)*P'/a-P)*Q(e^at)+1/(n-1)P*Q'(e^at))/(e^at-1)^(n-1)
 		    gen int1=(derive(xfact,x,contextptr)/((n-1)*expo_a)-xfact)*subst(exponum/pow(y-1,n-1,contextptr),y,exp(expo_a*x,contextptr),false,contextptr);
 		    int1=_integrate(makesequence(int1,x,0,plus_inf),contextptr);
-		    gen int2=xfact/gen(n-1)*subst(derive(exponum,y,contextptr)/pow(y-1,n-1,contextptr),y,exp(expo_a*x,contextptr),false,contextptr);
+		    gen int2=xfact/gen(n-1)*subst(y*derive(exponum,y,contextptr)/pow(y-1,n-1,contextptr),y,exp(expo_a*x,contextptr),false,contextptr);
 		    int2=_integrate(makesequence(int2,x,0,plus_inf),contextptr);
 		    gen int3=xfact*subst(additional[0]/(y-1),y,exp(expo_a*x,contextptr),false,contextptr);
 		    int3=_integrate(makesequence(int3,x,0,plus_inf),contextptr);
@@ -1418,6 +1419,7 @@ namespace giac {
 		return false;
 	      int s=int(w.size());
 	      gen somme_residues=0;
+	      gen radius2=normal(radius*radius,contextptr);
 	      for (int i=0;i<s;++i){
 #ifdef TIMEOUT
 		control_c();
@@ -1425,13 +1427,13 @@ namespace giac {
 		if (ctrl_c || interrupted)
 		  return false;
 		gen wabs=normal(w[i]*conj(w[i],contextptr),contextptr);
-		if ((wabs==radius) 
+		if ((wabs==radius2) 
 		    // && !is_zero(tmpresidue) // commented otherwise int(1/cos(x)^2,x,0,pi) returns 0
 		    ){
 		  res = unsigned_inf;
 		  return true;
 		}
-		if (is_strictly_greater(radius,wabs,contextptr)){
+		if (is_strictly_greater(radius2,wabs,contextptr)){
 		  gen tmpresidue=residue(gof,x,w[i],contextptr);
 		  if (is_undef(tmpresidue))
 		    return false;
@@ -1604,7 +1606,7 @@ namespace giac {
 	  gen tmp1=symb_horner(w,gx)*exp(gx,contextptr),remains;
 	  // subtract sum(p(n)*Q^(n-R0)/(n-R0)!,n=R0..a-1)
 	  for (int n=R0.val;n<a.val;++n){
-	    tmp1 -= subst(Pg,x,n,false,contextptr)*pow(Qg,n-R0.val)/factorial(n-R0.val);
+	    tmp1 -= subst(Pg,x,n,false,contextptr)*pow(gx,n-R0.val)/factorial(n-R0.val);
 	  }
 	  // Integration step
 	  decals = subvecteur(decals,vecteur(decals.size(),R0));

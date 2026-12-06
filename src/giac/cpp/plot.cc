@@ -5467,7 +5467,7 @@ static vecteur densityscale(double xmin,double xmax,double ymin,double ymax,doub
     A=remove_at_pnt(get_point(A,0,contextptr));
     B=remove_at_pnt(get_point(B,0,contextptr));
     C=remove_at_pnt(get_point(C,0,contextptr));
-    if (est_aligne(A,B,C,contextptr) || is_undef(A) || is_undef(B) || is_undef(B))
+    if (est_aligne(A,B,C,contextptr) || is_undef(A) || is_undef(B) || is_undef(C))
       return undef;
     gen a2=distance2pp(B,C,contextptr),b2=distance2pp(C,A,contextptr),c2=distance2pp(A,B,contextptr);
     gen a=exinscrit?-sqrt(a2,contextptr):sqrt(a2,contextptr);
@@ -12796,7 +12796,7 @@ static vecteur densityscale(double xmin,double xmax,double ymin,double ymax,doub
       if (s<5) w.push_back(gnuplot_zmin);
       if (s<6) w.push_back(gnuplot_zmax);
       if (s<7) w.push_back(gnuplot_tmin);
-      if (s<8) w.push_back(gnuplot_zmin);
+      if (s<8) w.push_back(gnuplot_tmax);
       if (s<9) w.push_back(w[0]);
       if (s<10) w.push_back(w[1]);
       if (s<11) w.push_back(w[2]);

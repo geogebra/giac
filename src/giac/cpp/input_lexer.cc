@@ -6175,16 +6175,18 @@ void yyfree (void * ptr , yyscan_t yyscanner)
       yylex_init(&scanner);
       yyset_extra(contextptr, scanner);
 #ifdef NUMWORKS
-      currently_scanned(contextptr)=lexer_string;
       YY_BUFFER_STATE state=yy_scan_string(lexer_string,scanner);
 #else
-      currently_scanned(contextptr)=lexer_string.c_str();
       YY_BUFFER_STATE state=yy_scan_string(lexer_string.c_str(),scanner);
 #endif
+      currently_scanned(contextptr)=state?state->yy_ch_buf:"";
       return state;
     }
 
     int delete_lexer_string(YY_BUFFER_STATE & state,yyscan_t & scanner){
+      const giac::context * contextptr = yyget_extra(scanner);
+      if (state && currently_scanned(contextptr)==state->yy_ch_buf)
+	currently_scanned(contextptr)="";
       yy_delete_buffer(state,scanner);
       yylex_destroy(scanner);
       return 1;

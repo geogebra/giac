@@ -646,8 +646,9 @@ namespace giac {
 	gen sqrtdelta=sqrt(delta,contextptr);
 	gen c1=(-b-sqrtdelta)/2/a;
 	gen c2=(-b+sqrtdelta)/2/a;
-	gen N=r2e(num,l,contextptr)*X/d/sqrtdelta;
-	if (is_zero(im(a,contextptr)) && is_zero(im(b,contextptr)) && is_zero(im(c,contextptr))){
+	gen N0=r2e(num,l,contextptr);
+	gen N=N0*X/d/sqrtdelta;
+	if (is_zero(im(N0,contextptr)) && is_zero(im(a,contextptr)) && is_zero(im(b,contextptr)) && is_zero(im(c,contextptr))){
 	  if (!is_positive(-delta,contextptr)){
 	    res += makelnatan(N/c2,X,c2,d,residue_only,contextptr);
 	    res -= makelnatan(N/c1,X,c1,d,residue_only,contextptr);
@@ -665,7 +666,7 @@ namespace giac {
 	  return true;
 	}
 	if (residue_only)
-	  return true;
+	  return false;
 	gen c1s=surd(c1,d,contextptr);
 	gen c2s=surd(c2,d,contextptr);
 	for (int i=0;i<d;++i){
@@ -908,10 +909,10 @@ namespace giac {
 		gen ires=0;
 		// 1/n*igamma(1/n+b/n,c*x^n)'=x^b*exp(-c*x^n)*c^(b+1)/n
 		for (int b=0;b<=m;++b){
-		  ires += Cv[m-b]*_lower_incomplete_gamma(makesequence(gen(b+1)/gen(n),c*pow(gen_x-a,n)),contextptr)/pow(ca,b+1,contextptr);
-		}
-		if (n%2==0){		  
-		  ires=ires*abs(gen_x,contextptr)/gen_x; // sign(gen_x,contextptr);
+		  gen tmp=_lower_incomplete_gamma(makesequence(gen(b+1)/gen(n),c*pow(gen_x-a,n)),contextptr)/pow(ca,b+1,contextptr);
+		  if (n%2==0 && b%2==0)
+		    tmp=tmp*abs(gen_x-a,contextptr)/(gen_x-a);
+		  ires += Cv[m-b]*tmp;
 		}
 		ires=ires/n;
 		res += ires;
@@ -1048,7 +1049,7 @@ namespace giac {
                   gen tmpadd = r2sym(tmp,chkv,contextptr)*pow(chka,i0*chkn,contextptr)/pow(b,n+1,contextptr)*_lower_incomplete_gamma(makesequence(n+1,b*gen_x),contextptr);
                   tmpres += tmpadd;
                 }
-                res += exp(reb,contextptr)*tmpres;
+                res += exp(reb,contextptr)*tmpres/deno;
                 continue;
               }
             }
@@ -2181,7 +2182,7 @@ namespace giac {
   }
 
   static gen int_atanh(const gen & x,GIAC_CONTEXT){
-    return x*atan(x,contextptr)-rdiv(ln(abs(pow(x,2)-1,contextptr),contextptr),plus_two,contextptr);
+    return x*atanh(x,contextptr)+rdiv(ln(abs(pow(x,2)-1,contextptr),contextptr),plus_two,contextptr);
   }
 
   static const gen_op_context primitive_tab_primitive[]={int_sin,int_cos,int_tan,int_exp,int_sinh,int_cosh,int_tanh,int_asin,int_acos,int_atan,xln_x,int_asinh,int_acosh,int_atanh};
@@ -3286,7 +3287,7 @@ namespace giac {
 	// W(ax+b) inside, change of variables ax+b=z*exp(z)
 	// W(ax+b)=z, dx=(z+1)*exp(z)*dz/a
 	vecteur substin(makevecteur(vw[0],gen_x));
-	vecteur substout(makevecteur(gen_x,(gen_x*symbolic(at_exp,gen_x))));
+	vecteur substout(makevecteur(gen_x,(gen_x*symbolic(at_exp,gen_x)-b)/a));
 	gen tmpe=complex_subst(e,substin,substout,contextptr)*(gen_x+1)*symbolic(at_exp,gen_x)/a,tmprem;
 	gen tmpres=linear_integrate_nostep(tmpe,gen_x,tmprem,intmode,contextptr);
 	substout[1]=symbolic(at_exp,gen_x); substin[1]=(a*gen_x+b)/vw[0];
@@ -3555,7 +3556,7 @@ namespace giac {
 
   gen max2abs(const gen & g,GIAC_CONTEXT){
     if (g.type!=_VECT || g._VECTptr->size()!=2)
-      return symbolic(at_min,g);
+      return symbolic(at_max,g);
     gen a=g._VECTptr->front(),b=g._VECTptr->back();
     return (a+b+abs(a-b,contextptr))/2;
   }
@@ -3969,7 +3970,7 @@ namespace giac {
 
   gen max2piecewise(const gen & g,GIAC_CONTEXT){
     if (g.type!=_VECT || g._VECTptr->size()!=2)
-      return symbolic(at_min,g);
+      return symbolic(at_max,g);
     gen a=g._VECTptr->front(),b=g._VECTptr->back();
     return symbolic(at_piecewise,makesequence(symbolic(at_inferieur_strict,a,b),b,a));
   }
@@ -7210,25 +7211,29 @@ namespace giac {
       // commented since the real step is used is smaller than tstep most of the time!
       vstart=3;
     }
-    double ym[2]={gnuplot_xmin,gnuplot_ymin},yM[2]={gnuplot_xmin,gnuplot_ymin};
+    double ym[2]={gnuplot_xmin,gnuplot_ymin},yM[2]={gnuplot_xmax,gnuplot_ymax};
     double *ymin=0,*ymax=0;
     vs=int(v.size());
     bool curve=false;
     for (int i=vstart;i<vs;++i){
       if (readvar(v[i])==x__IDNT_e){
-	if (readrange(v[i],gnuplot_xmin,gnuplot_xmax,v[i],ym[0],ym[1],contextptr)){
+	if (readrange(v[i],gnuplot_xmin,gnuplot_xmax,v[i],ym[0],yM[0],contextptr)){
 	  ymin=ym;
 	  ymax=yM;
 	  v.erase(v.begin()+i);
 	  --vs;
+	  --i;
+	  continue;
 	}
       }
       if (readvar(v[i])==y__IDNT_e){
-	if (readrange(v[i],gnuplot_xmin,gnuplot_xmax,v[i],yM[0],yM[1],contextptr)){
+	if (readrange(v[i],gnuplot_ymin,gnuplot_ymax,v[i],ym[1],yM[1],contextptr)){
 	  ymin=ym;
 	  ymax=yM;
 	  v.erase(v.begin()+i);
 	  --vs;
+	  --i;
+	  continue;
 	}
       }
       if (v[i]==at_curve)

@@ -514,8 +514,10 @@ namespace giac {
       yy=function_of(y,x);
     if (is_undef(yy))
       return yy;
+    if (v.size()<=1)
+      return solution_generale;
     // special handling for systems
-    if (solution_generale.type==_VECT && v.size()==2){
+    if (f.type==_VECT && solution_generale.type==_VECT && v.size()==2){
       gen init=v[1],point=0;
       if (init.is_symb_of_sommet(at_equal) && init._SYMBptr->feuille.type==_VECT&& init._SYMBptr->feuille._VECTptr->size()>=2){
 	point=(*init._SYMBptr->feuille._VECTptr)[0];
@@ -536,8 +538,10 @@ namespace giac {
       }
       return res;
     }
-    if (solution_generale.type==_VECT)
+    if (solution_generale.type==_VECT){
       *logptr(contextptr) << gettext("Boundary conditions for parametric curve not implemented") << '\n';
+      return vecteur(0);
+    }
     // solve boundary conditions
     iterateur jt=v.begin()+1,jtend=v.end();
     for (unsigned ndiff=0;jt!=jtend;++ndiff,++jt){
@@ -630,6 +634,8 @@ namespace giac {
     int ordre; bool num=false;
     vecteur parameters;
     gen solution_generale(desolve_f(v.front(),x,y,ordre,parameters,f,step_info,num,contextptr));
+    if (v.size()<=1)
+      return num?evalf(solution_generale,1,contextptr):solution_generale;
     if (solution_generale.type!=_VECT) {
       gen res= in_desolve_with_conditions(v,x,y,solution_generale,parameters,f,step_info,contextptr);
       return num?evalf(res,1,contextptr):res;
@@ -938,7 +944,7 @@ namespace giac {
 	 endif
       */
       bool cst=is_zero(derive(k,x,contextptr));
-      bool x2=is_zero(derive(ratnormal(u*x,contextptr),x,contextptr)) && is_zero(derive(ratnormal(v*x*x,contextptr),x,contextptr));
+      bool x2=is_zero(derive(ratnormal(u*x,contextptr),x,contextptr)) && is_zero(derive(ratnormal(V*x*x,contextptr),x,contextptr));
       if (cst || x2){
 	gen s,t;
 	if (cst){
@@ -1433,7 +1439,8 @@ namespace giac {
 	  // D_y(F)=P*N
 	  if (step_info)
 	    gprintf("Order 1 Integrating factor %gen",makevecteur(P),step_info,contextptr);
-	  F=F+integrate_without_lnabs(normal(P*N-derive(F,y,contextptr),contextptr),y,contextptr)+diffeq_constante(int(parameters.size()),contextptr);
+	  parameters.push_back(diffeq_constante(int(parameters.size()),contextptr));
+	  F=F+integrate_without_lnabs(normal(P*N-derive(F,y,contextptr),contextptr),y,contextptr)+parameters.back();
 	  sol=mergevecteur(sol,solve(F,*y._IDNTptr,3,contextptr));
 	  continue;
 	}
@@ -2412,14 +2419,20 @@ namespace giac {
 	    }
         //*logptr(contextptr) << "Warning: outputting the algebraic expression for ω" << '\n';
 	    ac=strip_gcd(ac,contextptr);
-	    gen omg=pow(w,4)*ac[4]+pow(w,3)*ac[3]+pow(w,2)*ac[2]+w*ac[1]+ac[0];
+	    gen omg=0;
+	    for (int i=0;i<=n;++i)
+	      omg += pow(w,i)*ac[i];
 	    if (!is_zero(dy_coeff)) {
 	      vecteur C=*_coeff(makesequence(_subst(makesequence(omg,w,w+dy_coeff/2),contextptr),w),contextptr)._VECTptr;
-	      for (int i=0;i<=n;++i) {
-		ac[i]=_collect(_ratnormal(C[i],contextptr),contextptr);
+	      if (int(C.size())==n+1) {
+		for (int i=0;i<=n;++i) {
+		  ac[n-i]=_collect(_ratnormal(C[i],contextptr),contextptr);
+		}
+		ac=strip_gcd(ac,contextptr);
+		omg=0;
+		for (int i=0;i<=n;++i)
+		  omg += pow(w,i)*ac[i];
 	      }
-	      ac=strip_gcd(ac,contextptr);
-	      omg=pow(w,4)*ac[4]+pow(w,3)*ac[3]+pow(w,2)*ac[2]+w*ac[1]+ac[0];
 	    }
 	    return omg;
 	  }

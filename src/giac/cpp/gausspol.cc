@@ -710,7 +710,7 @@ namespace giac {
       }
       for (;jt!=jtend;++jt)
 	target.push_back(T_unsigned<gen,U>(ichrem_smod(A._ZINTptr,B._ZINTptr,&z1,&z2,0,jt->g),jt->u));
-      for (;kt!=ktend;++jt)
+      for (;kt!=ktend;++kt)
 	target.push_back(T_unsigned<gen,U>(ichrem_smod(A._ZINTptr,B._ZINTptr,&z1,&z2,kt->g,0),kt->u));
     }
     else {
@@ -740,13 +740,13 @@ namespace giac {
 		++it;
 	      }
 	      else {
-		++jt;
 		if (it->u==jt->u){
 		  target.push_back(T_unsigned<gen,U>(ichrem_smod(A._ZINTptr,B._ZINTptr,&z1,&z2,it->g,jt->g),it->u));
 		  ++it; 
 		}
 		else 
 		  target.push_back(T_unsigned<gen,U>(ichrem_smod(A._ZINTptr,B._ZINTptr,&z1,&z2,0,jt->g),jt->u));
+		++jt;
 	      }
 	    }
 	    break;
