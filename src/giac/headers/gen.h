@@ -909,6 +909,11 @@ namespace giac {
     gen operator () (const gen & i,const gen & progname,GIAC_CONTEXT) const;
     bool islesscomplexthan(const gen & other) const;
     bool is_approx() const ; // true if double/real or cmplx with re/im
+    bool is_plus() const; // a symbolic of this kind (+ ^ - inv *), for showsteps (steps.cc)
+    bool is_pow() const;
+    bool is_neg() const;
+    bool is_inv() const;
+    bool is_prod() const;
     int symb_size() const;
     gen change_subtype(int newsubtype);
     bool is_symb_of_sommet(const unary_function_ptr & u) const ;

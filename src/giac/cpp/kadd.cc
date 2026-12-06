@@ -12,8 +12,21 @@
 #if (defined HPG1 || defined HPG2) && defined LCD_WIDTH_PX
 #undef LCD_WIDTH_PX
 #undef LCD_HEIGHT_PX
+#if defined HPG2 && !defined TARGET_ARM // simulators: the width 320 or more (k_csdk.c, --width)
+#define LCD_WIDTH_PX sdk_lcd_width
+#else
 extern  const int LCD_WIDTH_PX;
+#endif
+#if defined HPG2 && !defined TARGET_ARM // simulators: more rows when the virtual keyboard is hidden
+#define LCD_HEIGHT_PX (sdk_lcd_height-18) // below the status area, as in kdisplay.cc
+#else
 extern   const int LCD_HEIGHT_PX;
+#endif
+#endif
+#if defined HPG2 && !defined TARGET_ARM // the menu line, lower when the virtual keyboard is hidden
+#define Y205 (LCD_HEIGHT_PX-17)
+#else
+#define Y205 205
 #endif
 
 #ifndef NO_NAMESPACE_GIAC
@@ -1335,8 +1348,8 @@ bool sheet_display(tableur &t,GIAC_CONTEXT){
 #else
   string menu("shift-1 stat1d|2 2d|3 seq|4 edit|5 view|6 graph|7 R|8 list| ");
   bg=65039;// bg=52832;
-  drawRectangle(0,205,LCD_WIDTH_PX,17,bg);
-  os_draw_string_small(0,205,_BLACK,bg,menu.c_str());
+  drawRectangle(0,Y205,LCD_WIDTH_PX,17,bg);
+  os_draw_string_small(0,Y205,_BLACK,bg,menu.c_str());
 #endif
   return true;
 }
@@ -1842,11 +1855,19 @@ giac::gen sheet(GIAC_CONTEXT){
     if (key==KEY_MOUSE_MOVE){
       int newx=prime_mousex;
       int newy=prime_mousey;
-      if (newy>LCD_HEIGHT_PX-prime_statusarea-row_height && (t.cmd_pos>=0 && t.cmd_row==t.cur_row && t.cmd_col==t.cur_col && t.sel_row_begin==-1) ){
-	t.cmd_pos=newx/8;
-	if (t.cmd_pos>t.cmdline.size())
-	  t.cmd_pos=t.cmdline.size();	
-	continue;
+      if (newy>LCD_HEIGHT_PX-prime_statusarea-row_height){ // the command line touched: edited (the
+        if (t.sel_row_begin==-1){                         // cell under it, hidden: not chosen)
+          if (t.cmd_row<0)
+            activate_cmdline(t); // the current cell's
+          else if (t.cmd_row!=t.cur_row || t.cmd_col!=t.cur_col){ // back to the cell edited
+            t.cur_row=t.cmd_row;
+            t.cur_col=t.cmd_col;
+          }
+          t.cmd_pos=newx/8;
+          if (t.cmd_pos>t.cmdline.size())
+            t.cmd_pos=t.cmdline.size();
+        }
+        continue;
       }
       int mousedx=newx-prime_pushx;
       int mousedy=newy-prime_pushy;

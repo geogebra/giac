@@ -2,7 +2,7 @@
 #ifndef K_CSDK_H
 #define K_CSDK_H
 
-#if !defined HPG1 && !defined HPG2 && !defined SDL
+#if defined FX || defined FXCG
 #include "gint.h"
 #endif
 
@@ -25,6 +25,16 @@
 #elif defined FXCG
 #define LCD_WIDTH_PX 384
 #define LCD_HEIGHT_PX 128
+#elif (defined SDL || defined HPG2) && !defined TARGET_ARM && !defined NUMWORKS && !defined NSPIRE_NEWLIB
+  // simulators (PC, web): the width 320 or more (sdk_args: --width), the height 240, more when
+  // the virtual keyboard is hidden or smaller (k_csdk.c)
+#ifdef __cplusplus
+extern "C" int sdk_lcd_width,sdk_lcd_height;
+#else
+extern int sdk_lcd_width,sdk_lcd_height;
+#endif
+#define LCD_WIDTH_PX sdk_lcd_width
+#define LCD_HEIGHT_PX sdk_lcd_height
 #else
 #define LCD_WIDTH_PX 320
 #if defined NUMWORKS || defined NSPIRE_NEWLIB
@@ -78,7 +88,11 @@ extern "C" {
   inline int max(int a,int b){ return a<b?b:a;}
 #endif
 #if !defined FX && !defined FXCG
+#if (defined SDL || defined HPG2) && !defined TARGET_ARM
+#define C58 (sdk_lcd_height-26) // 214, more when the virtual keyboard is hidden (menus)
+#else
 #define C58 214
+#endif
 #define COLOR_WHITE SDK_WHITE
 #define TEXT_COLOR_WHITE SDK_WHITE
 #define COLOR_BLACK SDK_BLACK
@@ -112,7 +126,23 @@ extern "C" {
    ================ */
 #ifdef SDL
 #include <time.h>
-#if defined __EMSCRIPTEN__ 
+#if defined SDL2 // SDL2 (native or Emscripten -sUSE_SDL=2): the SDL 1.2 names used by k_csdk.c
+#include <SDL.h>
+  typedef SDL_Keycode SDLKey;
+#define SDL_GetKeyState(numkeys) ((Uint8 *)SDL_GetKeyboardState(numkeys)) // indexed by scancodes
+#define SDLK_LMETA SDLK_LGUI
+#define SDLK_KP0 SDLK_KP_0
+#define SDLK_KP1 SDLK_KP_1
+#define SDLK_KP2 SDLK_KP_2
+#define SDLK_KP3 SDLK_KP_3
+#define SDLK_KP4 SDLK_KP_4
+#define SDLK_KP5 SDLK_KP_5
+#define SDLK_KP6 SDLK_KP_6
+#define SDLK_KP7 SDLK_KP_7
+#define SDLK_KP8 SDLK_KP_8
+#define SDLK_KP9 SDLK_KP_9
+#define SDLK_LAST SDL_NUM_SCANCODES
+#elif defined __EMSCRIPTEN__ 
 #include <SDL.h>
   Uint8 * SDL_GetKeyboardState(int * numkeys);
 #define SDL_GetKeyState(numkeys) ((Uint8 *)SDL_GetKeyboardState(numkeys))
@@ -129,7 +159,103 @@ extern "C" {
     const char * shift; // Label Shift (ex: "asin") - imprimé au-dessus à gauche
     const char * alpha; // Label Alpha (ex: "D") - imprimé au-dessus à droite
     unsigned short bg;    // Couleurs
+    int code[3]; // keycode==VK_DIRECT: code returned by getkey (normal, shift, alpha), 0=same as normal
 } vkey;
+  // special values of vkey.keycode
+#define VK_DIRECT (-1) // getkey returns code[0..2] (no prime_translate)
+#define VK_PNG (-2)    // the QR key: sdk_qr_key, or a screen capture (shift, or no sdk_qr_key)
+#define VK_PASTE (-3)  // paste system clipboard
+#define VK_COPY (-4)   // copy current selection to system clipboard
+#define VK_LAYOUT (-5) // virtual keyboard layout menu
+#define VK_PHOTO (-6)  // a photo of a printed statement, its formulas recognized (web: ocr/ocr.html)
+#define VK_UNDOPNG (-7)  // handwriting row: Undo, shift: PNG (a screen capture)
+#define VK_ESCPHOTO (-8) // handwriting row: Esc, shift: Photo
+#define VK_QRSHARE (-9)  // handwriting row: QR, shift: Share (the link of the session)
+  // virtual keyboard layouts (host and wasm targets)
+  enum { KBD_HPPRIME=0, KBD_NUMWORKS=1, KBD_CASIO=2, KBD_TI84=3, KBD_TI83=4, KBD_GRAPH90=5, KBD_NLAYOUTS=6 };
+  int sdk_keyboard_layout(void); // current layout
+  void sdk_set_keyboard_layout(int layout); // change, redraw and save layout
+  // hide/show the virtual keyboard (only the PNG/Paste/Copy/Kbd row remains): LCD_HEIGHT_PX
+  // changes (240 or more), the app should redraw its screen (getkey returns KEY_CTRL_NOP)
+  int sdk_keyboard_hidden(void);
+  // language of the SDK menus: if set, returns 1 for French (KhiCAS: lang), otherwise LANG=fr...
+  extern int (*sdk_lang_handler)(void);
+  void sdk_set_keyboard_hidden(int hidden);
+  // the alphabetic keyboard (AZERTY) in place of the calculator's (when shown); the web app: the
+  // Kbd key shows in turn the calculator's keyboard, none (handwriting), the alphabetic one
+  void sdk_set_keyboard_azerty(int on);
+  int sdk_keyboard_azerty(void);
+  // handwriting band below the screen when the virtual keyboard is hidden (host and web): a
+  // character written with the finger or the mouse is sent as keys (sqrt: KEY_CHAR_ROOT, pi:
+  // KEY_CHAR_PI, integral: "integrate(", sigma: "sum(" char by char); on hides the keyboard
+  int sdk_handwriting(void);
+  void sdk_set_handwriting(int on);
+  // sdk_hw_text_keys set by the app: a text (integrate(, sum() comes as one key, KEY_HW_TEXT,
+  // its text: sdk_hw_text() (a DEL should remove it, when another candidate replaces it)
+#define KEY_HW_TEXT 31130
+  extern int sdk_hw_text_keys;
+  const char * sdk_hw_text(void);
+  const char * sdk_keyboard_layout_name(int layout);
+  // System clipboard (host: SDL2 or xclip/xsel/wl-clipboard/pbcopy/clip.exe, wasm: browser clipboard)
+  // Strings are UTF-8, sdk_clipboard_get returns a static buffer (or 0)
+  int sdk_clipboard_set(const char * s); // 1 on success
+  const char * sdk_clipboard_get(void);
+  // Copy key (also Ctrl+C): if a handler is set, its result (current selection) is copied
+  // to the system clipboard, otherwise getkey returns KEY_CTRL_CLIP
+  // and the app should call sdk_clipboard_set itself
+  extern const char * (*sdk_copy_handler)(void);
+  // Paste key (also Ctrl+V): if a handler is set and returns 1, the text was inserted by the app,
+  // if it returns a key code >1 (e.g. KEY_CTRL_PASTE after storing the text in the app clipboard)
+  // getkey returns this key, if it returns 0 or there is no handler
+  // getkey will return the ASCII chars of the clipboard one by one ('\n' for new lines)
+  extern int (*sdk_paste_handler)(const char * s);
+  // a text of several lines sent by the page (window.khicasInject, e.g. a verbatim of the PDF
+  // beside the calculator: a program): if a handler is set and returns a key code >1 (KhiCAS:
+  // the text in its clipboard, KEY_PASTE_PRGM: in the program editor), getkey returns this key,
+  // otherwise it is typed like a paste
+#define KEY_PASTE_PRGM 31131
+  extern int (*sdk_program_handler)(const char * s);
+  // the QR key of the virtual keyboard: getkey returns sdk_qr_key if it is set (KhiCAS,
+  // KEY_SESSION_QR: the QR code of the session), otherwise (or shift QR) a screen capture (PNG)
+#define KEY_SESSION_QR 31133
+#define KEY_SESSION_SHARE 31134 // shift QR: the link of the session shared (sdk_share_url)
+  extern int sdk_qr_key;
+// the Photo key outside a browser: the program's action (0: a message)
+extern void (*sdk_photo_handler)(void);
+// the native app: the Photo key returns sdk_photo_key to the app (KhiCAS: KEY_PHOTO_OCR), which
+// lists the images with sdk_ocr_images (the most recent first, their number) and reads the
+// formulas of one with sdk_ocr_file (the JSON of ocr/src/k_ocr_api.cc's ocr_run)
+#define KEY_PHOTO_OCR 31135
+extern int sdk_photo_key;
+extern int (*sdk_ocr_images)(const char ** names,int max);
+// the folders ("../" first, with a /), images and PDF of folder dir (*canon: its full path), their number
+extern int (*sdk_ocr_dir)(const char * dir,const char ** canon,const char ** names,int max);
+extern const char * (*sdk_ocr_file)(const char * filename);
+// the image read (gray, turned as read), the formulas of a zone of it (its pixels), the image
+// turned a quarter counterclockwise
+extern const unsigned char * (*sdk_ocr_image)(int * w,int * h);
+extern const char * (*sdk_ocr_rect)(int x0,int y0,int x1,int y1);
+extern void (*sdk_ocr_turn)(void);
+// a PDF of the current folder (the native app: pdfmath/native/khicas_pdf.cc): its number of pages
+// (0: unreadable, sdk_pdf_error the reason), page p described (its glyphs, lines and formulas),
+// the formula in a rectangle of page p
+extern int (*sdk_pdf_open)(const char * filename);
+extern const char * (*sdk_pdf_error)(void);
+extern const char * (*sdk_pdf_page)(int p);
+extern const char * (*sdk_pdf_rect)(int p,double x0,double y0,double x1,double y1);
+// the file chooser of the system (the native app): the path of the file chosen, "" if cancelled,
+// 0 if there is none (the list of the current folder instead)
+extern const char * (*sdk_file_dialog)(const char * title);
+extern int sdk_file_pending; // (web) a file opened by the page: sdk_file_dialog gives its name (KEY_PHOTO_OCR)
+// fn(arg) in a thread of its own (the native app: AC/ON a break request, shift AC/ON cancels it);
+// 0 done, 1 cancelled, 2 cancelled by closing the window (the calculator, the web: fn(arg), 0)
+int sdk_run_worker(void (*fn)(void *),void * arg);
+// the session link shared: the share menu of the phone (web), or the clipboard; 1 if done
+int sdk_share_url(const char * title,const char * url);
+// url opened in the browser (a tab on the web, the PC's browser); 0 if it cannot be (the calculator)
+int sdk_open_url(const char * url,const char * label);
+  int sdk_paste_pending(void); // number of chars waiting to be returned by getkey
+  void sdk_paste_clear(void);
 #endif
   
 #if defined HPG1 && !defined HPG2
@@ -180,6 +306,8 @@ extern "C" {
   int menu_getkey(int allow_suspend,const char * menu,const char * menushift,const char * menualpha,int menubg); // getkey with 3 menus
   extern void (*offon_handler)(const void *);
   extern const void * offon_param;
+  extern void (*autosave_handler)(const void *); // the session saved without a dialog (the web app hidden or closed)
+  extern const void * autosave_param;
 #define HPG1_FILEBUFFER 512*1024
   unsigned getbrightness();
   short setbrightness(short level);
@@ -192,6 +320,18 @@ extern "C" {
 #define COLOR_PURPLE ((15<<11)| 24)
 #define COLOR_BROWN ((15<<11)|(15<<5))
   int event_manager(void * p);
+  // native window (host): the size of a pixel of the calculator in pixels of the window, before
+  // sdk_init (default 2), or the options -s N, --scale N, --scale=N of the command line
+  void sdk_set_scale(int s);
+  // simulators: the width of the screen (320 or more, before sdk_init), or the options -w N,
+  // --width N, --width=N; from 640, the virtual keyboard in 2 blocks side by side (the keys at
+  // the left, the numeric keys at the right): a smaller keyboard, a taller screen
+  void sdk_set_width(int w);
+  // simulators: the height of the screen with the virtual keyboard shown (216 or more, before
+  // sdk_init), or the options -h N, --height N, --height=N: the window, this height and the
+  // keyboard (the screen takes the rest of the window with another keyboard, or hidden)
+  void sdk_set_height(int h);
+  void sdk_args(int argc,char ** argv);
   int sdk_init();
   int get_fb(); // get framebuffer address in fb_screen
   extern unsigned * fb_screen;
@@ -320,6 +460,20 @@ extern "C" {
       os_fill_rect(x,y,w,h,c);
   }
   int os_get_pixel(int x,int y);
+  // reads the w*h pixels (rgb 565) of a screen rectangle row by row, coordinates as os_get_pixel
+#if defined NUMWORKS && !defined SDL_KHICAS
+  void numworks_get_rect(int x,int y,int w,int h,unsigned short * pixels); // main.cc
+  static inline void os_get_rect(int x,int y,int w,int h,unsigned short * pixels){
+    numworks_get_rect(x,y,w,h,pixels);
+  }
+#else
+  static inline void os_get_rect(int x,int y,int w,int h,unsigned short * pixels){
+    for (int j=0;j<h;++j){
+      for (int i=0;i<w;++i)
+        *pixels++=os_get_pixel(x+i,y+j);
+    }
+  }
+#endif
   /* returns new x position */
 #ifdef __cplusplus
   int os_draw_string(int x,int y,int c,int bg,const char * s,int fake=0);

@@ -31,6 +31,15 @@
 namespace giac {
 #endif // ndef NO_NAMESPACE_GIAC
 
+  extern bool gbasis_crt_freeze,gbasis_recon_chain; // multimodular gbasis over Q options
+  extern bool gbasis_symbolic_hash; // symbolic preprocessing with a hash table
+  extern bool gbasis_random_combos; // modulo p only: reduce random combinations of the S-pairs rows
+  extern bool gbasis_modular_final_check; // proba_epsilon>0: no final check over Q, check with an additional prime only
+  extern bool gbasis_fast_update; // pair update: B criterion without lcm, masks for M/F
+  extern bool gbasis_recon_skip; // retry a failed rational reconstruction from the coefficient that failed
+  extern bool gbasis_echelon_generators; // Gaussian elimination of many initial generators
+  extern double gbasis_echelon_maxcoeffs;
+  extern bool gbasis_keep_shape; // multimodular: reuse the reducers matrices shape at the other primes
   bool f5(vectpoly &,const gen & order);
   bool cocoa_gbasis(vectpoly &,const gen & order);
   vecteur cocoa_in_ideal(const vectpoly & g,const vectpoly & v,const gen & ordre);

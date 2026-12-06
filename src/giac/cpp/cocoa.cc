@@ -144,6 +144,34 @@ std::ostream & operator << (std::ostream & os,const mod4int & a){
 namespace giac {
 #endif // ndef NO_NAMESPACE_GIAC
 
+  // multimodular gbasis over Q, set to false to come back to the previous behavior
+  // gbasis_crt_freeze: no chinese remaindering for elements already reconstructed and stable
+  // gbasis_recon_chain: rational reconstruction using the denominators already found
+  // in the same element and an early termination bound |n|*d*2^T<M (T about log2(log2(M))+10)
+  bool gbasis_crt_freeze=true,gbasis_recon_chain=true;
+  // gbasis_symbolic_hash: symbolic preprocessing with a hash table of monomials instead of a heap
+  bool gbasis_symbolic_hash=true;
+  // gbasis_random_combos: computation modulo p only, reduce random combinations of the
+  // S-pairs rows (as many as the rank + a few) instead of each row, if proba_epsilon>0
+  bool gbasis_random_combos=true;
+  double gbasis_combos_eps=1e-15; // proba_epsilon, set by gbasis8
+  // gbasis_keep_shape: multimodular, the reducers matrices shape learned at the first prime
+  // is reused at the other primes (if the reducers have the same monomials)
+  bool gbasis_keep_shape=true;
+  // proba_epsilon>0: do not check over Q that the initial generators reduce
+  // to 0 by the reconstructed basis (division over Q may be very slow), the
+  // reconstructed basis is checked anyway against the basis modulo an
+  // additional prime that was not used for the reconstruction (and is
+  // checked to be a Groebner basis modulo another prime)
+  bool gbasis_modular_final_check=true;
+  // many initial generators (at least 2*number of variables): Gaussian
+  // elimination on their coefficients matrix before the initial reduction,
+  // if the dense matrix has at most gbasis_echelon_maxcoeffs coefficients
+  bool gbasis_echelon_generators=true;
+  bool gbasis_recon_skip=true; // retry a failed rational reconstruction from the coefficient that failed
+  bool gbasis_fast_update=true; // pair update: B criterion without lcm, masks for M/F
+  double gbasis_echelon_maxcoeffs=4e7;
+
   longlong memory_usage(){
 #if defined HAVE_SYS_RESOURCE_H && !defined NSPIRE && !defined NSPIRE_NEWLIB
     struct rusage r_usage;
@@ -2361,6 +2389,79 @@ namespace giac {
     }
     return true;
   }
+
+  // fast pair update helpers. Generic versions: -1/0 means not handled
+  template<class tdeg_t>
+  inline int tdeg_t_lcm_divisible(const tdeg_t & h,const tdeg_t & a,const tdeg_t & b){ return -1; }
+  template<class tdeg_t>
+  inline int tdeg_t_lcm_cancel(const tdeg_t & h,const tdeg_t & a,const tdeg_t & b){ return -1; }
+  template<class tdeg_t>
+  inline ulonglong tdeg_t_colon_mask(const tdeg_t & t,const tdeg_t & h){ return 0; }
+  // the fast update is only useful for monomials stored out of line (tdeg_t64, >15 variables)
+  template<class tdeg_t>
+  inline bool tdeg_t_fast_update(const tdeg_t & h){ return false; }
+#ifdef GIAC_64VARS
+#ifdef GIAC_CHARDEGTYPE
+#define GIAC_LANEHIGH 0x8080808080808080ULL
+#else
+#define GIAC_LANEHIGH 0x8000800080008000ULL
+#endif
+  inline bool tdeg_t_fast_update(const tdeg_t64 & h){ return h.tab[0]%2!=0; }
+  // 1 if h divides lcm(a,b), 0 if not, -1 if not handled (monomials stored inline)
+  inline int tdeg_t_lcm_divisible(const tdeg_t64 & h,const tdeg_t64 & a,const tdeg_t64 & b){
+    if (!(h.tab[0]%2) || !(a.tab[0]%2) || !(b.tab[0]%2))
+      return -1;
+    const ulonglong * hp=(const ulonglong *)(h.ui+1),*hend=hp+(h.order_.dim+degratiom1)/degratio,*ap=(const ulonglong *)(a.ui+1),*bp=(const ulonglong *)(b.ui+1);
+    for (;hp!=hend;++ap,++bp,++hp){
+      // lane high bit set iff a lane >= h lane (lanes are < half range)
+      ulonglong H=*hp;
+      if ((((((*ap)|GIAC_LANEHIGH)-H)|(((*bp)|GIAC_LANEHIGH)-H))&GIAC_LANEHIGH)!=GIAC_LANEHIGH)
+        return 0;
+    }
+    return 1;
+  }
+  // for h | lcm(a,b): 1 if lcm(a,h)!=lcm(a,b) and lcm(b,h)!=lcm(a,b) (pair cancelled), 0 otherwise
+  inline int tdeg_t_lcm_cancel(const tdeg_t64 & h,const tdeg_t64 & a,const tdeg_t64 & b){
+    if (!(h.tab[0]%2) || !(a.tab[0]%2) || !(b.tab[0]%2))
+      return -1;
+    const degtype * hp=(const degtype *)(h.ui+1),*hend=hp+h.order_.dim,*ap=(const degtype *)(a.ui+1),*bp=(const degtype *)(b.ui+1);
+    bool aeq=true,beq=true;
+    for (;hp!=hend;++ap,++bp,++hp){
+      degtype l=*ap>*bp?*ap:*bp;
+      if (aeq && (*ap>*hp?*ap:*hp)!=l)
+        aeq=false;
+      if (beq && (*bp>*hp?*bp:*hp)!=l)
+        beq=false;
+      if (!aeq && !beq)
+        return 1;
+    }
+    return 0;
+  }
+  // mask of the variables (mod 64) where t has a larger exponent than h,
+  // t|t' implies mask(t) included in mask(t') for t,t' multiples of h
+  inline ulonglong tdeg_t_colon_mask(const tdeg_t64 & t,const tdeg_t64 & h){
+    if (!(h.tab[0]%2) || !(t.tab[0]%2))
+      return 0;
+    const ulonglong * hp=(const ulonglong *)(h.ui+1),*hend=hp+(h.order_.dim+degratiom1)/degratio,*tp=(const ulonglong *)(t.ui+1);
+    ulonglong res=0;
+    for (int k=0;hp!=hend;++tp,++hp,++k){
+      // lane high bit set iff t lane > h lane, i.e. not (h lane >= t lane)
+      ulonglong x=(~((((*hp)|GIAC_LANEHIGH)-*tp))&GIAC_LANEHIGH);
+      if (!x)
+        continue;
+#ifdef GIAC_CHARDEGTYPE
+      x=((x>>7)*0x0102040810204080ULL)>>56;
+      res |= x<<((8*k)&63);
+#else
+      x >>= 15;
+      x=(x|(x>>15)|(x>>30)|(x>>45))&0xf;
+      res |= x<<((4*k)&63);
+#endif
+    }
+    return res;
+  }
+#undef GIAC_LANEHIGH
+#endif
 
   // polynomial are vector< T_unsigned<gen,tdeg_t> >
   template<class tdeg_t>
@@ -5046,7 +5147,18 @@ This will be performed only in case of success (i.e. the leading will be reduced
       else
 	index_lcm(h0,res[G[i]].coord.front().u,tmp[i],order); 
     }
+    bool fast_update=gbasis_fast_update && tdeg_t_fast_update(h0);
+    vector<ulonglong> cmask;
+    if (fast_update){
+      cmask.resize(tmpsize);
+      for (unsigned i=0;i<tmpsize;++i){
+        if (tmp[i].tab[0]>=0)
+          cmask[i]=tdeg_t_colon_mask(tmp[i],h0);
+      }
+    }
 #else
+    bool fast_update=false;
+    vector<ulonglong> cmask;
     // this would be faster but it does not work for 
     // gbasis([25*y^2*x^6-10*y^2*x^5+59*y^2*x^4-20*y^2*x^3+43*y^2*x^2-10*y^2*x+9*y^2-80*y*x^6+136*y*x^5+56*y*x^4-240*y*x^3+104*y*x^2+64*x^6-192*x^5+192*x^4-64*x^3,25*y^2*6*x^5-10*y^2*5*x^4+59*y^2*4*x^3-20*y^2*3*x^2+43*y^2*2*x-10*y^2-80*y*6*x^5+136*y*5*x^4+56*y*4*x^3-240*y*3*x^2+104*y*2*x+64*6*x^5-192*5*x^4+192*4*x^3-64*3*x^2,25*2*y*x^6-10*2*y*x^5+59*2*y*x^4-20*2*y*x^3+43*2*y*x^2-10*2*y*x+9*2*y-80*x^6+136*x^5+56*x^4-240*x^3+104*x^2],[x,y],revlex);
     // pair <4,3> is not generated
@@ -5075,8 +5187,12 @@ This will be performed only in case of success (i.e. the leading will be reduced
       tdeg_t * tmp1=&tmp[G[i]];
 #endif
       tdeg_t * tmp2=&tmp[0],*tmpend=tmp2+tmpsize;
+      ulonglong nm1=fast_update?~cmask[i]:0;
+      const ulonglong * cm=fast_update?&cmask[0]:0;
       for (;tmp2!=tmp1;++tmp2){
 	if (tmp2->tab[0]<0)
+	  continue;
+	if (cm && (cm[tmp2-&tmp[0]] & nm1))
 	  continue;
 	if (tdeg_t_all_greater(*tmp1,*tmp2,order))
 	  break; // found another pair, keep the smallest, or the first if equal
@@ -5085,6 +5201,8 @@ This will be performed only in case of success (i.e. the leading will be reduced
 	continue;
       for (++tmp2;tmp2<tmpend;++tmp2){
 	if (tmp2->tab[0]<0)
+	  continue;
+	if (cm && (cm[tmp2-&tmp[0]] & nm1))
 	  continue;
 	if (tdeg_t_all_greater(*tmp1,*tmp2,order) && *tmp1!=*tmp2){
 	  break; 
@@ -5103,6 +5221,23 @@ This will be performed only in case of success (i.e. the leading will be reduced
 	return;
       if (res[B[i].first].coord.empty() || res[B[i].second].coord.empty())
 	continue;
+      if (fast_update){
+        const tdeg_t & a=res[B[i].first].coord.front().u,& b=res[B[i].second].coord.front().u;
+        int d=tdeg_t_lcm_divisible(h0,a,b);
+        if (d==0){
+          B1.push_back(B[i]);
+          continue;
+        }
+        if (d==1){
+          d=tdeg_t_lcm_cancel(h0,a,b);
+          if (d==0){
+            B1.push_back(B[i]);
+            continue;
+          }
+          if (d==1)
+            continue;
+        }
+      }
       index_lcm(res[B[i].first].coord.front().u,res[B[i].second].coord.front().u,tmp1,order);
       if (!tdeg_t_all_greater(tmp1,h0,order)){
 	B1.push_back(B[i]);
@@ -10193,8 +10328,11 @@ template<class tdeg_t,class modint_t,class modint_t2>
         int amodq=modulo(*it->g._ZINTptr,qmodval);
         if (amodq==jt->g)
           continue;
-        mpz_mul_si(*tmpzptr,*pmodptr,(U*(jt->g-extend(amodq)))%qmodval);
-        mpz_add(*it->g._ZINTptr,*it->g._ZINTptr,*tmpzptr);
+        long K=(U*(jt->g-extend(amodq)))%qmodval; // same value, one pass with addmul
+        if (K>=0)
+          mpz_addmul_ui(*it->g._ZINTptr,*pmodptr,K);
+        else
+          mpz_submul_ui(*it->g._ZINTptr,*pmodptr,-K);
       }
       else {
         mpz_mul_si(*tmpzptr,*pmodptr,(U*(extend(jt->g)-it->g.val))%qmodval);
@@ -10295,8 +10433,11 @@ template<class tdeg_t,class modint_t,class modint_t2>
 	    int amodq=modulo(*it->g._ZINTptr,qmodval);
 	    if (amodq==jt->g)
 	      continue;
-	    mpz_mul_si(tmpz,*pmod._ZINTptr,(U*(jt->g-extend(amodq)))%qmodval);
-	    mpz_add(*it->g._ZINTptr,*it->g._ZINTptr,tmpz);
+	    long K=(U*(jt->g-extend(amodq)))%qmodval; // same value, one pass with addmul
+	    if (K>=0)
+	      mpz_addmul_ui(*it->g._ZINTptr,*pmod._ZINTptr,K);
+	    else
+	      mpz_submul_ui(*it->g._ZINTptr,*pmod._ZINTptr,-K);
 #else
 	    mpz_set_si(tmpz,jt->g);
 	    mpz_sub(tmpz,tmpz,*it->g._ZINTptr);
@@ -10556,11 +10697,122 @@ template<class tdeg_t,class modint_t,class modint_t2>
     return true;
   }
 
+  // maximal quotient rational reconstruction (Monagan): a=n/d mod m
+  // accepted if the quotient following n/d in the euclidean algorithm is >2^T
+  // i.e. about |n|*|d|*2^T<m, returns false if no such n/d
+  static bool in_fracmod_mqrr(const gen & m,const gen & a,int T,mpz_t & r0,mpz_t & r1,mpz_t & t0,mpz_t & t1,mpz_t & q,mpz_t & tmp,mpz_t & bestq,gen & num,gen & den){
+    mpz_set(r0,*m._ZINTptr);
+    mpz_fdiv_r(r1,*a._ZINTptr,*m._ZINTptr);
+    if (mpz_sgn(r1)==0){
+      num=0; den=1;
+      return true;
+    }
+    mpz_set_si(t0,0);
+    mpz_set_si(t1,1);
+    mpz_set_ui(bestq,1);
+    mpz_mul_2exp(bestq,bestq,T); // best quotient must be > 2^T
+    bool found=false;
+    gen n,d;
+    while (mpz_sgn(r1)!=0){
+      mpz_fdiv_qr(q,tmp,r0,r1);
+      if (mpz_cmp(q,bestq)>0){
+        mpz_set(bestq,q);
+        n=gen(r1); d=gen(t1);
+        found=true;
+      }
+      mpz_swap(r0,r1);
+      mpz_swap(r1,tmp); // r1=r0-q*r1
+      mpz_mul(tmp,q,t1);
+      mpz_sub(tmp,t0,tmp);
+      mpz_swap(t0,t1);
+      mpz_swap(t1,tmp); // t1=t0-q*t1
+    }
+    if (!found)
+      return false;
+    if (is_positive(-d,context0)){
+      d=-d; n=-n;
+    }
+    if (!is_one(gcd(d,m,context0)))
+      return false;
+    num=n; den=d;
+    return true;
+  }
+
+  // true if L*g mod p is reconstructible as in fracmod with chain=true
+  static bool fracmod_chain_coeff(const gen & g0,const gen & p,const gen & L,mpz_t & d,mpz_t & d1,mpz_t &u,mpz_t & u1,mpz_t & q,mpz_t & r,mpz_t & tmp){
+    if (p.type!=_ZINT)
+      return true;
+    int pbits=int(mpz_sizeinbase(*p._ZINTptr,2)),T=10;
+    for (int b=pbits;b;b>>=1)
+      ++T;
+    gen g=g0,num,den;
+    if (g.type==_INT_)
+      g.uncoerce();
+    if (g.type!=_ZINT)
+      return true;
+    num=smod(is_one(L)?g:L*g,p);
+    if (num.type==_INT_ || int(mpz_sizeinbase(*num._ZINTptr,2))+T+1<pbits)
+      return true;
+    return in_fracmod_mqrr(p,num,T,d,d1,u,u1,q,r,tmp,num,den);
+  }
+
   template<class tdeg_t,class modint_t>
   int fracmod(const poly8<tdeg_t> &P,const gen & p,
 	       mpz_t & d,mpz_t & d1,mpz_t & absd1,mpz_t &u,mpz_t & u1,mpz_t & ur,mpz_t & q,mpz_t & r,mpz_t &sqrtm,mpz_t & tmp,
 	       poly8<tdeg_t> & Q,
-               polymod<tdeg_t,modint_t> * chkptr=0,int chkp=0){
+               polymod<tdeg_t,modint_t> * chkptr=0,int chkp=0,bool chain=false,int * failidx=0,gen * failL=0){
+    if (failidx)
+      *failidx=-1;
+    if (chain && p.type==_ZINT){
+      // denominators chain: L lcm of denominators already found in P,
+      // reconstruct L*c with an early termination bound, returns 2 if not yet possible
+      Q.coord.clear();
+      Q.coord.reserve(P.coord.size());
+      Q.dim=P.dim;
+      Q.order=P.order;
+      Q.sugar=P.sugar;
+      int pbits=int(mpz_sizeinbase(*p._ZINTptr,2)),T=10;
+      for (int b=pbits;b;b>>=1)
+        ++T;
+      gen L=1,num,den;
+      for (unsigned i=0;i<P.coord.size();++i){
+        gen g=P.coord[i].g;
+        if (g.type==_INT_)
+          g.uncoerce();
+        if (g.type!=_ZINT)
+          return 0;
+        num=smod(is_one(L)?g:L*g,p);
+        if (num.type==_INT_ || int(mpz_sizeinbase(*num._ZINTptr,2))+T+1<pbits){
+          // L*c is an integer
+          g=is_one(L)?num:gen(fraction(num,L));
+        }
+        else {
+          if (num.type==_INT_)
+            num.uncoerce();
+          if (!in_fracmod_mqrr(p,num,T,d,d1,u,u1,q,r,tmp,num,den)){
+            if (failidx){
+              *failidx=int(i);
+              if (failL) *failL=L;
+            }
+            return 2; // not enough primes yet
+          }
+          if (num.type==_ZINT && mpz_sizeinbase(*num._ZINTptr,2)<=30)
+            num=int(mpz_get_si(*num._ZINTptr));
+          if (den.type==_ZINT && mpz_sizeinbase(*den._ZINTptr,2)<=30)
+            den=int(mpz_get_si(*den._ZINTptr));
+          if (!is_one(den))
+            L=L*den;
+          g=is_one(L)?num:gen(fraction(num,L));
+        }
+        Q.coord.push_back(T_unsigned<gen,tdeg_t>(g,P.coord[i].u));
+        if (chkptr && !chk_equal_mod(g,chkptr->coord[i].g,chkp)){
+          if (debug_infolevel)
+            CERR << CLOCK()*1e-6 << " early fracmod chk failure position " << i << " (" << P.coord.size() << ")\n";
+          return 2;
+        }
+      }
+      return 1;
+    }
     Q.coord.clear();
     Q.coord.reserve(P.coord.size());
     Q.dim=P.dim;
@@ -11462,6 +11714,14 @@ template<class tdeg_t,class modint_t,class modint_t2>
     vector< paire > B;
     vector<unsigned> G,permuB;
     unsigned nonzero,Ksizes;
+    // shape of the reducers matrix learned at the first prime (gbasis_keep_shape)
+    vector< vector<unsigned short> > shapeMindex;
+    vector<coeffindex_t> shapecoeffindex;
+    vector<unsigned> shapefirstpos;
+    ulonglong shapehash;
+    double shapemem;
+    bool shapeok;
+    zinfo_t():nonzero(0),Ksizes(0),shapehash(0),shapemem(0),shapeok(false){}
   };
 
   template<class tdeg_t,class modint_t>
@@ -11647,10 +11907,169 @@ template<class tdeg_t,class modint_t,class modint_t2>
     }
   }
 
+  // multipliers of the additive hash of monomials (hash of a product = sum of hashes)
+  static const ulonglong zsymb_hashtab[16]={
+    0xbf58476d1ce4e5b9ULL,0x94d049bb133111ebULL,0x9e3779b97f4a7c15ULL,0xc2b2ae3d27d4eb4fULL,
+    0x165667b19e3779f9ULL,0xd6e8feb86659fd93ULL,0xff51afd7ed558ccdULL,0xc4ceb9fe1a85ec53ULL,
+    0x87c37b91114253d5ULL,0x4cf5ad432745937fULL,0x52dce729da3ed4b1ULL,0x38495ab5a2b6c8e3ULL,
+    0xe7037ed1a0b428dbULL,0x8ebc6af09c88c6e3ULL,0x589965cc75374cc3ULL,0x1d8e4e27c47d124fULL
+  };
+
+  template<class tdeg_t>
+  inline ulonglong zsymb_hash(const tdeg_t & m,order_t order){
+    short tab[GROEBNER_VARS+1+16]={0};
+    m.get_tab(tab,order);
+    ulonglong h=0;
+    for (int k=0;k<16 && k<=GROEBNER_VARS;++k)
+      h+=zsymb_hashtab[k]*ulonglong(longlong(tab[k]));
+    return h;
+  }
+
+#ifdef GIAC_64VARS
+  // more than GROEBNER_VARS variables: the exponents are packed in m.ui,
+  // get_tab returns only the first ones, hash all the packed words (still
+  // additive, since the product of monomials adds the packed words)
+  template<>
+  inline ulonglong zsymb_hash(const tdeg_t64 & m,order_t order){
+    if (m.tab[0]%2){
+      const longlong * ptr=m.ui+1,* ptrend=ptr+(m.order_.dim+degratiom1)/degratio;
+      ulonglong h=0;
+      for (int k=0;ptr!=ptrend;++k,++ptr)
+        h+=(zsymb_hashtab[k&15]^(ulonglong(k)*0x9e3779b97f4a7c15ULL)|1)*ulonglong(*ptr);
+      return h;
+    }
+    short tab[GROEBNER_VARS+1+16]={0};
+    m.get_tab(tab,order);
+    ulonglong h=0;
+    for (int k=0;k<16 && k<=GROEBNER_VARS;++k)
+      h+=zsymb_hashtab[k]*ulonglong(longlong(tab[k]));
+    return h;
+  }
+#endif
+
+  template<class tdeg_t>
+  struct zsymb_greater {
+    const vector<tdeg_t> * monsptr;
+    order_t order;
+    bool operator ()(int a,int b) const { return tdeg_t_strictly_greater((*monsptr)[a],(*monsptr)[b],order); }
+  };
+
+  // hash of the monomials of the reducers res[G[i]] with quo[i] not empty
+  template<class tdeg_t,class modint_t>
+  ulonglong zshape_hash(const vectzpolymod<tdeg_t,modint_t> & res,const vector<unsigned> & G,const vector< vector<tdeg_t> > & quo){
+    ulonglong h=G.size();
+    for (unsigned i=0;i<G.size();++i){
+      if (quo[i].empty())
+        continue;
+      const zpolymod<tdeg_t,modint_t> & p=res[G[i]];
+      h=h*0x9e3779b97f4a7c15ULL+G[i];
+      h=h*0x9e3779b97f4a7c15ULL+p.coord.size();
+      for (size_t k=0;k<p.coord.size();++k)
+        h=(h^zsymb_hash((*p.expo)[p.coord[k].u],p.order))*0x100000001b3ULL;
+    }
+    return h;
+  }
+
+  // monomials of the S-pairs products (except leading monomials) with a hash table,
+  // same result as the heap version (decreasing order, no duplicate)
+  // returns 1 ok, 0 total degree too large, -1 hash not additive (use the heap version)
+  template<class tdeg_t,class modint_t>
+  int zcollect_hash(const vectzpolymod<tdeg_t,modint_t> & res,const vector< paire > & B,const vector<unsigned> & permuB,vector<tdeg_t> & allf4buchberger,vector<tdeg_t> & leftshift,vector<tdeg_t> & rightshift){
+    allf4buchberger.clear();
+    if (B.empty())
+      return 1;
+    order_t order=res[B[permuB[0]].first].order;
+    int dim=res[B[permuB[0]].first].dim;
+    vector<tdeg_t> mons;
+    vector<ulonglong> mh;
+    size_t cap=1024,start=1;
+    vector<int> table(cap,-1);
+    size_t mask=cap-1;
+    vector< vector<ulonglong> > termhash(res.size());
+    tdeg_t prod;
+    for (unsigned i=0;i<B.size();++i){
+      unsigned truei=permuB[i];
+      const paire & Bi=B[truei];
+      bool eq=i>0 && Bi.second==B[permuB[i-1]].second && rightshift[truei]==rightshift[permuB[i-1]];
+      for (int side=0;side<2;++side){
+        if (side==1 && eq)
+          continue;
+        unsigned vpos=side==0?Bi.first:Bi.second;
+        const tdeg_t & shift=side==0?leftshift[truei]:rightshift[truei];
+        const zpolymod<tdeg_t,modint_t> & p=res[vpos];
+        if (p.coord.size()<=start)
+          continue;
+        vector<ulonglong> & th=termhash[vpos];
+        if (th.empty()){
+          th.resize(p.coord.size());
+          for (size_t k=0;k<p.coord.size();++k)
+            th[k]=zsymb_hash((*p.expo)[p.coord[k].u],order);
+        }
+        ulonglong hs=zsymb_hash(shift,order);
+        for (size_t k=start;k<p.coord.size();++k){
+          ulonglong h=hs+th[k];
+          size_t slot=size_t(h^(h>>31))&mask;
+          bool prodok=false,found=false;
+          for (;table[slot]>=0;slot=(slot+1)&mask){
+            int j=table[slot];
+            if (mh[j]!=h)
+              continue;
+            if (!prodok){
+              add((*p.expo)[p.coord[k].u],shift,prod,dim);
+              prodok=true;
+            }
+            if (mons[j]==prod){
+              found=true;
+              break;
+            }
+          }
+          if (found)
+            continue;
+          if (!prodok)
+            add((*p.expo)[p.coord[k].u],shift,prod,dim);
+          if (zsymb_hash(prod,order)!=h)
+            return -1;
+          if (int(prod.total_degree(order))>GBASISF4_MAX_TOTALDEG){
+            CERR << "Error zcollect total degree too large" << prod.total_degree(order) << '\n';
+            return 0;
+          }
+          table[slot]=int(mons.size());
+          mons.push_back(prod); mh.push_back(h);
+          if (2*mons.size()>cap){ // rehash
+            cap *= 2; mask=cap-1;
+            table.assign(cap,-1);
+            for (size_t j=0;j<mons.size();++j){
+              size_t s=size_t(mh[j]^(mh[j]>>31))&mask;
+              while (table[s]>=0)
+                s=(s+1)&mask;
+              table[s]=int(j);
+            }
+          }
+        }
+      }
+    }
+    vector<int> perm(mons.size());
+    for (size_t j=0;j<perm.size();++j)
+      perm[j]=int(j);
+    zsymb_greater<tdeg_t> cmp={&mons,order};
+    sort(perm.begin(),perm.end(),cmp);
+    allf4buchberger.reserve(mons.size());
+    for (size_t k=0;k<perm.size();++k)
+      allf4buchberger.push_back(mons[perm[k]]);
+    return 1;
+  }
+
   // collect monomials from pairs of res (vector of polymod<tdeg_t,modint_t>s), shifted by lcm
   // does not collect leading monomial (since they cancel)
   template<class tdeg_t,class modint_t>
   bool zcollect(const vectzpolymod<tdeg_t,modint_t> & res,const vector< paire > & B,const vector<unsigned> & permuB,vector<tdeg_t> & allf4buchberger,vector<tdeg_t> & leftshift,vector<tdeg_t> & rightshift){
+    if (gbasis_symbolic_hash){
+      int r=zcollect_hash(res,B,permuB,allf4buchberger,leftshift,rightshift);
+      if (r>=0)
+        return r==1;
+      if (debug_infolevel)
+        CERR << "hash collect failed, using heap\n";
+    }
     int start=1,countdiscarded=0;
     vector<heap_tt<tdeg_t> > Ht;
     heap_tt<tdeg_t> heap_elem;
@@ -11734,9 +12153,152 @@ template<class tdeg_t,class modint_t,class modint_t2>
     return true;
   }
 
+  // symbolic preprocessing with a hash table of monomials instead of a heap:
+  // same R (decreasing), rem and quotients q (in decreasing order) as the heap version.
+  // Monomials are found in any order, the reducer of a monomial is the same
+  // (first divisor in the GG order), the monomials are sorted at the end.
+  // Returns false if the hash is not additive for this tdeg_t (use the heap version).
+  template<class tdeg_t,class modint_t>
+  bool zsymbolic_preprocess_hash(const vector<tdeg_t> & f,const vectzpolymod<tdeg_t,modint_t> & g,const vector<unsigned> & G,unsigned excluded,vector< vector<tdeg_t> > & q,vector<tdeg_t> & rem,vector<tdeg_t> & R,size_t & nmonoms){
+    int dim=g[G.front()].dim;
+    order_t order=g[G.front()].order;
+    vector<unsigned> GGpos(G.size());
+#ifdef GIAC_GBASIS_PERMUTATION1
+    {
+      vector<zsymb_data<tdeg_t> > GG(G.size());
+      for (unsigned i=0;i<G.size();++i){
+        zsymb_data<tdeg_t> zz={i,g[G[i]].ldeg,g[G[i]].order,unsigned(g[G[i]].coord.size()),g[G[i]].age,0.0};
+        GG[i]=zz;
+      }
+      sort(GG.begin(),GG.end());
+      for (unsigned i=0;i<G.size();++i)
+        GGpos[i]=GG[i].pos;
+    }
+#else
+    for (unsigned i=0;i<G.size();++i)
+      GGpos[i]=i;
+#endif
+    vector<tdeg_t> mons; // monomials found, in the order they are found
+    vector<ulonglong> mh; // their hash
+    vector<int> red; // their reducer (index in G) or -1
+    mons.reserve(4*f.size()+16); mh.reserve(4*f.size()+16); red.reserve(4*f.size()+16);
+    size_t cap=1024;
+    while (cap<8*f.size())
+      cap *= 2;
+    vector<int> table(cap,-1); // open addressing, indices in mons
+    size_t mask=cap-1;
+    // f is sorted and has no duplicate
+    for (size_t k=0;k<f.size();++k){
+      ulonglong h=zsymb_hash(f[k],order);
+      size_t slot=size_t(h^(h>>31))&mask;
+      while (table[slot]>=0)
+        slot=(slot+1)&mask;
+      table[slot]=int(mons.size());
+      mons.push_back(f[k]); mh.push_back(h); red.push_back(-1);
+    }
+    vector< vector<ulonglong> > termhash(G.size()); // hash of the terms of the reducers, when used
+    tdeg_t prod,m,monom;
+    size_t countdiscarded=0;
+    for (size_t head=0;head<mons.size();++head){
+      m=mons[head];
+      // first divisor in the GG order, as in the heap version
+      int reducer=-1;
+      for (unsigned ii=0;ii<G.size();++ii){
+        unsigned i=GGpos[ii];
+        if (i==excluded)
+          continue;
+        if (tdeg_t_all_greater(m,g[G[i]].ldeg,order)){
+          reducer=i;
+          break;
+        }
+      }
+      red[head]=reducer;
+      if (reducer<0)
+        continue;
+      const zpolymod<tdeg_t,modint_t> & gi=g[G[reducer]];
+      monom=m-gi.ldeg;
+      ulonglong hq=zsymb_hash(monom,order);
+      vector<ulonglong> & th=termhash[reducer];
+      if (th.empty()){
+        th.resize(gi.coord.size());
+        for (size_t pos=0;pos<gi.coord.size();++pos)
+          th[pos]=zsymb_hash((*gi.expo)[gi.coord[pos].u],order);
+      }
+      for (size_t pos=1;pos<gi.coord.size();++pos){
+        ulonglong h=hq+th[pos];
+        size_t slot=size_t(h^(h>>31))&mask;
+        bool prodok=false,found=false;
+        for (;table[slot]>=0;slot=(slot+1)&mask){
+          int j=table[slot];
+          if (mh[j]!=h)
+            continue;
+          if (!prodok){
+            add(monom,(*gi.expo)[gi.coord[pos].u],prod,dim);
+            prodok=true;
+          }
+          if (mons[j]==prod){
+            found=true;
+            break;
+          }
+        }
+        if (found){
+          ++countdiscarded;
+          continue;
+        }
+        if (!prodok)
+          add(monom,(*gi.expo)[gi.coord[pos].u],prod,dim);
+        if (zsymb_hash(prod,order)!=h)
+          return false; // hash not additive, use the heap version
+        table[slot]=int(mons.size());
+        mons.push_back(prod); mh.push_back(h); red.push_back(-1);
+        if (2*mons.size()>cap){ // rehash
+          cap *= 2; mask=cap-1;
+          table.assign(cap,-1);
+          for (size_t j=0;j<mons.size();++j){
+            size_t s=size_t(mh[j]^(mh[j]>>31))&mask;
+            while (table[s]>=0)
+              s=(s+1)&mask;
+            table[s]=int(j);
+          }
+        }
+      }
+    }
+    // sort the monomials by decreasing order
+    vector<int> perm(mons.size());
+    for (size_t j=0;j<perm.size();++j)
+      perm[j]=int(j);
+    zsymb_greater<tdeg_t> cmp={&mons,order};
+    sort(perm.begin(),perm.end(),cmp);
+    R.clear();
+    rem.clear();
+    q.resize(G.size());
+    for (unsigned i=0;i<G.size();++i)
+      q[i].clear();
+    R.reserve(mons.size());
+    for (size_t k=0;k<perm.size();++k){
+      int j=perm[k];
+      R.push_back(mons[j]);
+      if (red[j]<0)
+        rem.push_back(mons[j]);
+      else
+        q[red[j]].push_back(mons[j]-g[G[red[j]]].ldeg);
+    }
+    nmonoms=mons.size();
+    if (debug_infolevel>1)
+      CERR << CLOCK()*1e-6 << " Hash symbolic preprocess, monomials " << mons.size() << " discarded monomials " << countdiscarded << '\n';
+    return true;
+  }
+
   // returns heap actual size, 0 means no quotients (all elements of q empty())
 template<class tdeg_t,class modint_t>
   size_t zsymbolic_preprocess(const vector<tdeg_t> & f,const vectzpolymod<tdeg_t,modint_t> & g,const vector<unsigned> & G,unsigned excluded,vector< vector<tdeg_t> > & q,vector<tdeg_t> & rem,vector<tdeg_t> & R){
+    if (gbasis_symbolic_hash && !f.empty() && !G.empty()){
+      size_t nmonoms;
+      if (zsymbolic_preprocess_hash(f,g,G,excluded,q,rem,R,nmonoms))
+        return nmonoms;
+      if (debug_infolevel)
+        CERR << "hash symbolic preprocess failed, using heap\n";
+    }
     int countdiscarded=0;
     // divides f by g[G[0]] to g[G[G.size()-1]] except maybe g[G[excluded]]
     // CERR << f << "/" << g << '\n';
@@ -12462,7 +13024,7 @@ template<class tdeg_t,class modint_t>
   }
 
   template<class tdeg_t,class modint_t,class modint_t2>
-  int zf4mod(vectzpolymod<tdeg_t,modint_t> & res,const vector<unsigned> & G,modint_t env,const vector< paire > & B,const vector<unsigned> * & permuBptr,vectzpolymod<tdeg_t,modint_t> & f4buchbergerv,bool learning,unsigned & learned_position,vector< paire > * pairs_reducing_to_zero,vector<zinfo_t<tdeg_t> > & f4buchberger_info,unsigned & f4buchberger_info_position,bool recomputeR,int age,bool multimodular,int parallel,int interreduce);
+  int zf4mod(vectzpolymod<tdeg_t,modint_t> & res,const vector<unsigned> & G,modint_t env,const vector< paire > & B,const vector<unsigned> * & permuBptr,vectzpolymod<tdeg_t,modint_t> & f4buchbergerv,bool learning,unsigned & learned_position,vector< paire > * pairs_reducing_to_zero,vector<zinfo_t<tdeg_t> > & f4buchberger_info,unsigned & f4buchberger_info_position,bool recomputeR,int age,bool multimodular,int parallel,int interreduce,bool combos_allowed=false);
 
   template<class tdeg_t,class modint_t,class modint_t2>
   int zinterreduce_convert(vectzpolymod<tdeg_t,modint_t> & res,vector< unsigned > & G,modint_t env,bool learning,unsigned & learned_position,vector< paire > * pairs_reducing_to_zero,vector<zinfo_t<tdeg_t> > & f4buchberger_info,unsigned & f4buchberger_info_position,bool recomputeR,int age,bool multimodular,int parallel,vectpolymod<tdeg_t,modint_t> & resmod,bool interred){
@@ -12698,8 +13260,237 @@ template<class tdeg_t,class modint_t>
   // instead of 1 modint=4 bytes + 1 absolute shift=4 bytes
   // or instead of 1 absolute shift=4 bytes
   // we have 1 relative shift=2 bytes
+    // random combinations of the S-pairs rows (modulo p only): not available for this modint type
   template<class tdeg_t,class modint_t,class modint_t2>
-  int zf4computeK1(const unsigned N,const unsigned nrows,const double mem,const unsigned Bs,vectzpolymod<tdeg_t,modint_t> & res,const vector<unsigned> & G,modint_t env,const vector< paire > & B,const vector<unsigned> & permuB,bool learning,unsigned & learned_position,vector< paire > * pairs_reducing_to_zero,const vector<tdeg_t> & leftshift,const vector<tdeg_t> & rightshift, const vector<tdeg_t> & R ,void * Rhashptr,const vector<int> & Rdegpos,const vector<unsigned> &firstpos,vector<vector<unsigned short> > & Mindex, const vector<coeffindex_t> & coeffindex,vector< vector<modint_t> > & Mcoeff,zinfo_t<tdeg_t> * info_ptr,vector<used_t> &used,unsigned & usedcount,unsigned * bitmap,vector< vector<modint_t> > & K,int parallel,int interreduce){
+  int zf4combos(unsigned N,unsigned nrows,unsigned Bs,const vectzpolymod<tdeg_t,modint_t> & res,const vector< paire > & B,const vector<unsigned> & permuB,const vector<tdeg_t> & leftshift,const vector<tdeg_t> & rightshift,const vector<tdeg_t> & R,void * Rhashptr,const vector<int> & Rdegpos,const vector<unsigned> & firstpos,const vector<vector<unsigned short> > & Mindex,const vector<coeffindex_t> & coeffindex,const vector< vector<modint_t> > & Mcoeff,vector<used_t> & used,unsigned * bitmap,vector< vector<modint_t> > & K,modint_t env,vector<modint_t2> & v64,int parallel){
+    return -1;
+  }
+
+  // one random combination of a block of S-pairs rows, reduced by the pivots
+  template<class tdeg_t>
+  struct zcombo_task {
+    const vectzpolymod<tdeg_t,modint> * res;
+    const vector< paire > * B;
+    const vector<unsigned> * permuB;
+    const vector< vector<shifttype> > * indexes;
+    const vector<vector<unsigned short> > * Mindex;
+    const vector<unsigned> * firstpos;
+    const vector<coeffindex_t> * coeffindex;
+    const vector< vector<modint> > * Mcoeff;
+    unsigned N,Bs,i0,i1;
+    ulonglong seed;
+    modint env;
+    vector<modint2> v64;
+    vector<modint> Ki;
+    vector<unsigned> bm;
+    vector<used_t> useddummy;
+  };
+
+  template<class tdeg_t>
+  void zcombo_compute(zcombo_task<tdeg_t> & T){
+    modint env=T.env;
+    modint2 env2=modint2(env)*env;
+    if (T.v64.size()!=T.N) T.v64.assign(T.N,0);
+    if (T.useddummy.size()!=T.N) T.useddummy.assign(T.N,0);
+    T.bm.assign((T.N>>5)+1,0);
+    T.Ki.clear();
+    ulonglong state=T.seed;
+    for (unsigned i=T.i0;i<T.i1;++i){
+      state ^= state<<13; state ^= state>>7; state ^= state<<17;
+      modint lam=modint(state%ulonglong(env));
+      if (!lam)
+        continue;
+      const paire & bk=(*T.B)[(*T.permuB)[i]];
+      for (int side=0;side<2;++side){
+        const zpolymod<tdeg_t,modint> & p=(*T.res)[side?bk.second:bk.first];
+        modint2 l=side?env-lam:lam;
+        const vector<shifttype> & ind=(*T.indexes)[side?T.Bs+i:i];
+        if (p.coord.size()<=1 || ind.empty())
+          continue;
+        const shifttype * it=&ind.front();
+        unsigned pos=0;
+        for (size_t j=1;j<p.coord.size();++j){
+          next_index(pos,it);
+          modint2 & x=T.v64[pos];
+          x += l*makepositive(p.coord[j].g,env); // x in [0,2*env^2)
+          if (x>=env2) x-=env2; // x in [0,env^2)
+        }
+      }
+    }
+    for (unsigned c=0;c<T.N;++c){
+      if (T.v64[c])
+        T.v64[c] %= env;
+    }
+    reducef4buchbergersplit(T.v64,*T.Mindex,*T.firstpos,0,*T.Mcoeff,*T.coeffindex,T.Ki,&T.bm.front(),T.useddummy,env);
+  }
+
+#ifdef HAVE_LIBPTHREAD
+  template<class tdeg_t>
+  void * zcombo_thread(void * ptr){
+    zcombo_compute(*(zcombo_task<tdeg_t> *) ptr);
+    return ptr;
+  }
+#endif
+
+  // reduce random combinations c=sum(lambda_i*row_i) of blocks of S-pairs rows by the pivots,
+  // for each block until t consecutive combinations are in the span of the previous ones
+  // (error probability <= nblocks*(1/env)^t<=gbasis_combos_eps), the reduced combinations
+  // are stored in K[0..k-1]. Combinations are computed in parallel by batches, tested
+  // in order: the result does not depend on the number of threads.
+  // returns the number of combinations stored
+  template<class tdeg_t>
+  int zf4combos(unsigned N,unsigned nrows,unsigned Bs,const vectzpolymod<tdeg_t,modint> & res,const vector< paire > & B,const vector<unsigned> & permuB,const vector<tdeg_t> & leftshift,const vector<tdeg_t> & rightshift,const vector<tdeg_t> & R,void * Rhashptr,const vector<int> & Rdegpos,const vector<unsigned> & firstpos,const vector<vector<unsigned short> > & Mindex,const vector<coeffindex_t> & coeffindex,const vector< vector<modint> > & Mcoeff,vector<used_t> & used,unsigned * bitmap,vector< vector<modint> > & K,modint env,vector<modint2> & v64,int parallel){
+    if (env<2 || gbasis_combos_eps<=0)
+      return -1;
+    const unsigned blocksize=64;
+    unsigned nblocks=(Bs+blocksize-1)/blocksize;
+    int t=1;
+    for (double pr=double(nblocks)/env;pr>gbasis_combos_eps && t<16;pr/=env)
+      ++t;
+    if (t>4) // prime too small
+      return -1;
+    // rows of the pairs: left and right multiples, without the leading monomial
+    vector< vector<shifttype> > indexes(2*Bs);
+    for (unsigned i=0;i<Bs;++i){
+      const paire & bk=B[permuB[i]];
+      indexes[i].reserve(res[bk.first].coord.size()+16);
+      zmakelinesplit(res[bk.first],&leftshift[permuB[i]],R,Rhashptr,Rdegpos,indexes[i],0,1);
+      indexes[Bs+i].reserve(res[bk.second].coord.size()+16);
+      zmakelinesplit(res[bk.second],&rightshift[permuB[i]],R,Rhashptr,Rdegpos,indexes[Bs+i],0,1);
+    }
+    // non pivot columns
+    vector<int> colpos(N,0);
+    for (unsigned j=0;j<firstpos.size();++j)
+      colpos[firstpos[j]]=-1;
+    int ncols=0;
+    for (unsigned c=0;c<N;++c){
+      if (colpos[c]>=0)
+        colpos[c]=ncols++;
+    }
+    vector< vector<modint> > E; // echelon of the reduced combinations, E[r][j-pivot] for j>=pivot
+    vector<int> pivrow(ncols,-1);
+    vector<modint2> w(ncols);
+    modint2 env2=modint2(env)*env;
+    unsigned bitmapsize=(N>>5)+1;
+    int nth=1;
+#ifdef HAVE_LIBPTHREAD
+    if (threads_allowed && parallel>1)
+      nth=giacmin(parallel,MAXNTHREADS);
+#endif
+    vector< zcombo_task<tdeg_t> > tasks(nth);
+    for (int j=0;j<nth;++j){
+      zcombo_task<tdeg_t> & T=tasks[j];
+      T.res=&res; T.B=&B; T.permuB=&permuB; T.indexes=&indexes; T.Mindex=&Mindex; T.firstpos=&firstpos; T.coeffindex=&coeffindex; T.Mcoeff=&Mcoeff; T.N=N; T.Bs=Bs; T.env=env;
+    }
+    ulonglong roundseed=0x9e3779b97f4a7c15ULL^(ulonglong(N)<<20)^Bs;
+    int k=0,ncombos=0;
+    for (unsigned i0=0;i0<Bs;i0+=blocksize){
+      unsigned i1=giacmin(Bs,i0+blocksize);
+      int streak=0,kblock=0;
+      while (kblock<int(i1-i0) && streak<t){
+        int nb=giacmin(nth,int(i1-i0)-kblock);
+        for (int j=0;j<nb;++j){
+          zcombo_task<tdeg_t> & T=tasks[j];
+          T.i0=i0; T.i1=i1;
+          T.seed=roundseed^(ulonglong(i0+1)*0xbf58476d1ce4e5b9ULL)^(ulonglong(kblock+j+1)*0x94d049bb133111ebULL);
+          if (!T.seed) T.seed=1;
+        }
+#ifdef HAVE_LIBPTHREAD
+        if (nb>1){
+          vector<pthread_t> tab(nb-1);
+          vector<bool> launched(nb-1,false);
+          for (int j=0;j<nb-1;++j)
+            launched[j]=pthread_create(&tab[j],(pthread_attr_t *) NULL,zcombo_thread<tdeg_t>,(void *) &tasks[j])==0;
+          zcombo_compute(tasks[nb-1]);
+          for (int j=0;j<nb-1;++j){
+            if (launched[j]){
+              void * ptr;
+              pthread_join(tab[j],&ptr);
+            }
+            else
+              zcombo_compute(tasks[j]);
+          }
+        }
+        else
+          zcombo_compute(tasks[0]);
+#else
+        zcombo_compute(tasks[0]);
+#endif
+        // test the combinations in order
+        for (int j=0;j<nb && streak<t;++j){
+          ++kblock; ++ncombos;
+          zcombo_task<tdeg_t> & T=tasks[j];
+          // dense image over the non pivot columns
+          fill(w.begin(),w.end(),0);
+          size_t kpos=0;
+          for (unsigned c=0;c<N && kpos<T.Ki.size();++c){
+            if (T.bm[c>>5] & (1U<<(c&0x1f))){
+              modint x=T.Ki[kpos++]%env;
+              if (x<0) x+=env;
+              if (colpos[c]>=0)
+                w[colpos[c]]=x;
+            }
+          }
+          // reduce by the previous reduced combinations (columns in increasing order),
+          // entries of w kept in [0,env^2), reduced mod env when their column is reached
+          int first=-1;
+          for (int c=0;c<ncols;++c){
+            if (!w[c])
+              continue;
+            modint2 x=w[c]%env;
+            w[c]=x;
+            if (!x)
+              continue;
+            int r=pivrow[c];
+            if (r<0){
+              if (first<0)
+                first=c;
+              continue;
+            }
+            w[c]=0;
+            const modint * Er=&E[r].front();
+            modint2 * wt=&w[c];
+            for (int jj=1,je=ncols-c;jj<je;++jj){
+              modint2 y=wt[jj]-x*Er[jj];
+              wt[jj]=y+((y>>63)&env2);
+            }
+          }
+          if (first<0){ // dependent combination
+            ++streak;
+            continue;
+          }
+          streak=0;
+          // normalize and store in the echelon
+          modint inv=invmod(modint(w[first]),env);
+          if (inv<0) inv+=env;
+          vector<modint> Er(ncols-first);
+          for (int jj=first;jj<ncols;++jj)
+            Er[jj-first]=modint(((w[jj]%env)*inv)%env);
+          pivrow[first]=int(E.size());
+          E.push_back(Er);
+          // store the reduced combination in K[k], bitmap row k, used columns
+          unsigned * bitmapk=bitmap+k*bitmapsize;
+          for (unsigned b=0;b<bitmapsize;++b){
+            unsigned x=T.bm[b];
+            bitmapk[b]=x;
+            for (;x;x&=x-1){
+              unsigned c=(b<<5)+__builtin_ctz(x);
+              if (c<N)
+                used[c]=1;
+            }
+          }
+          K[k].swap(T.Ki);
+          ++k;
+        }
+      }
+    }
+    if (debug_infolevel>1)
+      CERR << CLOCK()*1e-6 << " random combinations: " << k << " independent over " << ncombos << " combinations of " << Bs << " rows in " << nblocks << " blocks (" << t << " checks, " << nth << " threads)" << '\n';
+    return k;
+  }
+
+template<class tdeg_t,class modint_t,class modint_t2>
+  int zf4computeK1(const unsigned N,const unsigned nrows,const double mem,const unsigned Bs,vectzpolymod<tdeg_t,modint_t> & res,const vector<unsigned> & G,modint_t env,const vector< paire > & B,const vector<unsigned> & permuB,bool learning,unsigned & learned_position,vector< paire > * pairs_reducing_to_zero,const vector<tdeg_t> & leftshift,const vector<tdeg_t> & rightshift, const vector<tdeg_t> & R ,void * Rhashptr,const vector<int> & Rdegpos,const vector<unsigned> &firstpos,vector<vector<unsigned short> > & Mindex, const vector<coeffindex_t> & coeffindex,vector< vector<modint_t> > & Mcoeff,zinfo_t<tdeg_t> * info_ptr,vector<used_t> &used,unsigned & usedcount,unsigned * bitmap,vector< vector<modint_t> > & K,int parallel,int interreduce,bool combos=false){
     //parallel=1;
     bool freemem=mem>4e7; // should depend on real memory available
     bool large=N>8000;
@@ -12725,6 +13516,8 @@ template<class tdeg_t,class modint_t>
 #else
     vector<modint_t> subcoeff2;
 #endif
+    if (combos && zf4combos(N,nrows,Bs,res,B,permuB,leftshift,rightshift,R,Rhashptr,Rdegpos,firstpos,Mindex,coeffindex,Mcoeff,used,bitmap,K,env,v64,parallel)>=0)
+      return 0;
     vector< vector<shifttype> > indexes(2*Bs);
 #ifdef HAVE_LIBPTHREAD 
     if (Bs>=200 && threads_allowed && parallel>1 
@@ -13417,7 +14210,7 @@ template<class tdeg_t,class modint_t>
   // to be done ==2 reduction of res[G.size()...] by gbasis in res, 
   // G should be identity, res[0] to res[G.size()-1] the gbasis
   template<class tdeg_t,class modint_t,class modint_t2>
-  int zf4mod(vectzpolymod<tdeg_t,modint_t> & res,const vector<unsigned> & G,modint_t env,const vector< paire > & B,const vector<unsigned> * & permuBptr,vectzpolymod<tdeg_t,modint_t> & f4buchbergerv,bool learning,unsigned & learned_position,vector< paire > * pairs_reducing_to_zero,vector<zinfo_t<tdeg_t> > & f4buchberger_info,unsigned & f4buchberger_info_position,bool recomputeR,int age,bool multimodular,int parallel,int interreduce){
+  int zf4mod(vectzpolymod<tdeg_t,modint_t> & res,const vector<unsigned> & G,modint_t env,const vector< paire > & B,const vector<unsigned> * & permuBptr,vectzpolymod<tdeg_t,modint_t> & f4buchbergerv,bool learning,unsigned & learned_position,vector< paire > * pairs_reducing_to_zero,vector<zinfo_t<tdeg_t> > & f4buchberger_info,unsigned & f4buchberger_info_position,bool recomputeR,int age,bool multimodular,int parallel,int interreduce,bool combos_allowed){
     unsigned Bs=unsigned(interreduce?(interreduce==2?res.size()-G.size():G.size()):B.size());
     if (!Bs)
       return 0;
@@ -13572,8 +14365,17 @@ template<class tdeg_t,class modint_t>
 	Mindex[j].reserve(int(1.1*res[G[i]].coord.size()));
       }
     }
+    // replay: reuse the shape learned at the first prime if the reducers have the same monomials
+    bool useshape=!learning && !interreduce && gbasis_keep_shape && info_ptr && info_ptr->shapeok && zshape_hash(res,G,quo)==info_ptr->shapehash;
 #ifndef GIAC_MAKELINECACHE
-    zbuildM(res,G,env,multimodular,parallel,quo,R,Rdegpos,Rhashptr,coeffindex,N,Mindex,Mcoeff,atrier,nrows);
+    if (useshape){
+      for (i=0;i<G.size();++i){
+        if (!quo[i].empty())
+          zcopycoeff(res[G[i]],Mcoeff[i],0);
+      }
+    }
+    else
+      zbuildM(res,G,env,multimodular,parallel,quo,R,Rdegpos,Rhashptr,coeffindex,N,Mindex,Mcoeff,atrier,nrows);
 #else // ZBUILDM
 #ifdef GIAC_MAKELINECACHE
     vector< pair<int,int> > zmakelinecache(res.size(),pair<int,int>(-1,-1)); // -1 if res[k] is not in G, (i,j) if k==G[i] where j is the first index in Mindex of the part corresponding to res[G[i]]
@@ -13624,11 +14426,17 @@ template<class tdeg_t,class modint_t>
 #endif // ZBUILM
     if (debug_infolevel>1)
       CERR << CLOCK()*1e-6 << " end build Mindex/Mcoeff zf4mod" << '\n';
+    double mem=0; // mem*4=number of bytes allocated for M1
+    vector<unsigned> firstpos;
+    if (useshape){
+      mem=info_ptr->shapemem;
+      nrows=unsigned(info_ptr->shapeMindex.size());
+    }
+    else {
     // should not sort but compare res[G[i]]*quo[i] monomials to build M already sorted
     // CERR << "before sort " << Mindex << '\n';
     sort_vector_sparse_element(atrier.begin(),atrier.end()); // sort(atrier.begin(),atrier.end(),tri1); 
     vector<coeffindex_t> coeffindex1(atrier.size());
-    double mem=0; // mem*4=number of bytes allocated for M1
     vector< vector<unsigned short> > Mindex1(atrier.size());
 #ifdef GIAC_MAKELINECACHE
     vector<int> permuM(atrier.size());
@@ -13644,10 +14452,23 @@ template<class tdeg_t,class modint_t>
     swap(Mindex,Mindex1);
     nrows = unsigned(Mindex.size());
     swap(coeffindex,coeffindex1);
-    vector<unsigned> firstpos(atrier.size());
+    firstpos.resize(atrier.size());
     for (i=0;i < atrier.size();++i){
       firstpos[i]=atrier[i].val;
     }
+    // learning for the multimodular algorithm: keep the shape for the replays
+    if (learning && multimodular && !interreduce && gbasis_keep_shape && info_ptr){
+      info_ptr->shapeMindex=Mindex;
+      info_ptr->shapecoeffindex=coeffindex;
+      info_ptr->shapefirstpos=firstpos;
+      info_ptr->shapemem=mem;
+      info_ptr->shapehash=zshape_hash(res,G,quo);
+      info_ptr->shapeok=true;
+    }
+    } // end if (!useshape)
+    vector<vector<unsigned short> > & MindexR=useshape?info_ptr->shapeMindex:Mindex;
+    const vector<coeffindex_t> & coeffindexR=useshape?info_ptr->shapecoeffindex:coeffindex;
+    const vector<unsigned> & firstposR=useshape?info_ptr->shapefirstpos:firstpos;
     double ratio=(mem/nrows)/N;
     if (debug_infolevel>1)
       CERR << CLOCK()*1e-6 << " Mindex sorted, rows " << nrows << " columns " << N << " terms " << mem << " ratio " << ratio <<'\n';
@@ -13663,13 +14484,13 @@ template<class tdeg_t,class modint_t>
     vector<used_t> used(N,0);
     vector<unsigned> lebitmap(((N>>5)+1)*Bs);
     unsigned * bitmap=&lebitmap.front();
-    int zres=zf4computeK1<tdeg_t,modint_t,modint_t2>(N,nrows,mem,Bs,res,G,env, B,permuB,learning,learned_position,pairs_reducing_to_zero,leftshift,rightshift,  R ,Rhashptr,Rdegpos,firstpos,Mindex, coeffindex,Mcoeff,info_ptr,used,usedcount,bitmap,K,parallel,interreduce);
+    int zres=zf4computeK1<tdeg_t,modint_t,modint_t2>(N,nrows,mem,Bs,res,G,env, B,permuB,learning,learned_position,pairs_reducing_to_zero,leftshift,rightshift,  R ,Rhashptr,Rdegpos,firstposR,MindexR,coeffindexR,Mcoeff,info_ptr,used,usedcount,bitmap,K,parallel,interreduce,combos_allowed && gbasis_random_combos && !multimodular && learning && !interreduce && Bs>=32);
     if (zres!=0)
       return zres;
     if (debug_infolevel>1){
       CERR << '\n' << CLOCK()*1e-6 << " Memory usage: " << memory_usage()*1e-6 << "M" << '\n';
     }
-    size_t Mindexsize=Mindex.size();
+    size_t Mindexsize=MindexR.size();
     Mindex.clear();
     Mcoeff.clear();
     {
@@ -13791,7 +14612,18 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
       else
 	tmp[i].tab[0]=-1;
     }
+    bool fast_update=gbasis_fast_update && tdeg_t_fast_update(h0);
+    vector<ulonglong> cmask;
+    if (fast_update){
+      cmask.resize(tmpsize);
+      for (unsigned i=0;i<tmpsize;++i){
+        if (tmp[i].tab[0]!=-1)
+          cmask[i]=tdeg_t_colon_mask(tmp[i],h0);
+      }
+    }
 #else
+    bool fast_update=false;
+    vector<ulonglong> cmask;
     // this would be faster but it does not work for 
     // gbasis([25*y^2*x^6-10*y^2*x^5+59*y^2*x^4-20*y^2*x^3+43*y^2*x^2-10*y^2*x+9*y^2-80*y*x^6+136*y*x^5+56*y*x^4-240*y*x^3+104*y*x^2+64*x^6-192*x^5+192*x^4-64*x^3,25*y^2*6*x^5-10*y^2*5*x^4+59*y^2*4*x^3-20*y^2*3*x^2+43*y^2*2*x-10*y^2-80*y*6*x^5+136*y*5*x^4+56*y*4*x^3-240*y*3*x^2+104*y*2*x+64*6*x^5-192*5*x^4+192*4*x^3-64*3*x^2,25*2*y*x^6-10*2*y*x^5+59*2*y*x^4-20*2*y*x^3+43*2*y*x^2-10*2*y*x+9*2*y-80*x^6+136*x^5+56*x^4-240*x^3+104*x^2],[x,y],revlex);
     // pair <4,3> is not generated
@@ -13827,8 +14659,13 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
       tdeg_t * tmp1=&tmp[G[i]]; 
 #endif
       tdeg_t * tmp2=&tmp[0],*tmpend=tmp2+tmpsize;
+      // a divisor of tmp1 has its colon mask included in tmp1's
+      ulonglong nm1=fast_update?~cmask[i]:0;
+      const ulonglong * cm=fast_update?&cmask[0]:0;
       for (;tmp2!=tmp1;++tmp2){
 	if (tmp2->tab[0]==-1)
+	  continue;
+	if (cm && (cm[tmp2-&tmp[0]] & nm1))
 	  continue;
 	if (tdeg_t_all_greater(*tmp1,*tmp2,order))
 	  break; // found another pair, keep the smallest, or the first if equal
@@ -13839,6 +14676,8 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
       }
       for (++tmp2;tmp2<tmpend;++tmp2){
 	if (tmp2->tab[0]==-1)
+	  continue;
+	if (cm && (cm[tmp2-&tmp[0]] & nm1))
 	  continue;
 	if (tdeg_t_all_greater(*tmp1,*tmp2,order) && *tmp1!=*tmp2){
 	  tmp1->tab[0]=-1; // desactivate tmp1 since it is >tmp2
@@ -13858,6 +14697,25 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
 	return;
       if (res[B[i].first].coord.empty() || res[B[i].second].coord.empty())
 	continue;
+#ifndef GIAC_GBASIS_DELAYPAIRS
+      if (fast_update){
+        const tdeg_t & a=res[B[i].first].ldeg,& b=res[B[i].second].ldeg;
+        int d=tdeg_t_lcm_divisible(h0,a,b);
+        if (d==0){ // h0 does not divide lcm(a,b): keep
+          B1.push_back(B[i]);
+          continue;
+        }
+        if (d==1){
+          d=tdeg_t_lcm_cancel(h0,a,b);
+          if (d==0){
+            B1.push_back(B[i]);
+            continue;
+          }
+          if (d==1)
+            continue;
+        }
+      }
+#endif
       index_lcm_overwrite(res[B[i].first].ldeg,res[B[i].second].ldeg,tmp1,order);
 #ifdef GIAC_GBASIS_DELAYPAIRS
       if (!multimodular){
@@ -14141,6 +14999,76 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
     }
   }
 
+  // Gaussian elimination of the initial generators (only for modint)
+  template<class tdeg_t,class modint_t>
+  bool zechelon_generators(vectpolymod<tdeg_t,modint_t> & resmod,unsigned & ressize,modint_t env){
+    return false;
+  }
+
+  template<class tdeg_t>
+  bool zechelon_generators(vectpolymod<tdeg_t,modint> & resmod,unsigned & ressize,modint env){
+    if (ressize==0)
+      return false;
+    order_t order=resmod.front().order;
+    int dim=resmod.front().dim;
+    if (ressize<16 || ressize<2*unsigned(dim))
+      return false;
+    vector<tdeg_t> mons;
+    for (unsigned i=0;i<ressize;++i){
+      for (unsigned j=0;j<resmod[i].coord.size();++j)
+        mons.push_back(resmod[i].coord[j].u);
+    }
+    tdeg_t_sort_t<tdeg_t> cmp(order); // decreasing order
+    sort(mons.begin(),mons.end(),cmp);
+    mons.erase(unique(mons.begin(),mons.end()),mons.end());
+    unsigned n=ressize,m=unsigned(mons.size());
+    if (double(n)*m>gbasis_echelon_maxcoeffs)
+      return false;
+    vector< vector<int> > K(n,vector<int>(m));
+    for (unsigned i=0;i<n;++i){
+      vector<int> & Ki=K[i];
+      for (unsigned j=0;j<resmod[i].coord.size();++j){
+        typename vector<tdeg_t>::const_iterator it=lower_bound(mons.begin(),mons.end(),resmod[i].coord[j].u,cmp);
+        int c=resmod[i].coord[j].g % env;
+        if (c<0) c+=env;
+        Ki[it-mons.begin()]=c;
+      }
+    }
+    vecteur pivots; vector<int> permutation,maxrankcols; longlong idet;
+    smallmodrref(1,K,pivots,permutation,maxrankcols,idet,0,int(n),0,int(m),1/* fullreduction*/,0/*dontswapbelow*/,env,0/* rref*/,true,0,true,-1);
+    unsigned r=0;
+    for (unsigned i=0;i<n;++i){
+      vector<int> & Ki=K[i];
+      unsigned j=0;
+      for (;j<Ki.size();++j){
+        if (Ki[j]%env)
+          break;
+      }
+      if (j==Ki.size())
+        continue;
+      longlong inv=invmod(Ki[j],env);
+      polymod<tdeg_t,modint> & p=resmod[r];
+      p.coord.clear();
+      p.order=order;
+      p.dim=dim;
+      for (;j<Ki.size();++j){
+        int c=Ki[j]%env;
+        if (c){
+          c=int((c*inv)%env);
+          if (c<0) c+=env;
+          p.coord.push_back(T_unsigned<modint,tdeg_t>(smod(c,env),mons[j]));
+        }
+      }
+      ++r;
+    }
+    if (debug_infolevel>1)
+      CERR << CLOCK()*1e-6 << " Gaussian elimination of " << n << " initial generators over " << m << " monomials, rank " << r << '\n';
+    for (unsigned i=r;i<n;++i)
+      resmod[i].coord.clear();
+    ressize=r;
+    return true;
+  }
+
   template<class tdeg_t,class modint_t,class modint_t2>
   bool in_zgbasis(vectpolymod<tdeg_t,modint_t> &resmod,unsigned ressize,vector<unsigned> & G,modint_t env,bool totdeg,vector< paire > * pairs_reducing_to_zero,vector< zinfo_t<tdeg_t> > & f4buchberger_info,bool recomputeR,bool eliminate_flag,bool multimodular,int parallel,bool interred,const gbasis_param_t & gparam,vector< vectpolymod<tdeg_t,modint_t> > * coeffsmodptr){
     int strategy=gparam.buchberger_select_strategy;
@@ -14151,6 +15079,8 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
       strategy=s1*1000000+s2*1000+s3;
     }
     bool topreduceonly=strategy/1000000;
+    if (gbasis_echelon_generators && !coeffsmodptr && ressize)
+      zechelon_generators(resmod,ressize,env);
     vectpolymod<tdeg_t,modint_t> resmodorig(resmod); resmodorig.resize(ressize);
     unsigned generators=ressize;
     bool seldeg=true; int sel1=0;
@@ -14851,9 +15781,9 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
 	if (!clean[i])
 	  Gall.push_back(i);
       }
-      f4res=zf4mod<tdeg_t,modint_t,modint_t2>(res,Gall,env,smallposp,permuBptr,f4buchbergerv,learning,learned_position,pairs_reducing_to_zero,f4buchberger_info,f4buchberger_info_position,recomputeR,age,multimodular,parallel,0);
+      f4res=zf4mod<tdeg_t,modint_t,modint_t2>(res,Gall,env,smallposp,permuBptr,f4buchbergerv,learning,learned_position,pairs_reducing_to_zero,f4buchberger_info,f4buchberger_info_position,recomputeR,age,multimodular,parallel,0,!coeffsmodptr);
 #else
-      f4res=zf4mod<tdeg_t,modint_t,modint_t2>(res,G,env,smallposp,permuBptr,f4buchbergerv,learning,learned_position,pairs_reducing_to_zero,f4buchberger_info,f4buchberger_info_position,recomputeR,age,multimodular,parallel,0);
+      f4res=zf4mod<tdeg_t,modint_t,modint_t2>(res,G,env,smallposp,permuBptr,f4buchbergerv,learning,learned_position,pairs_reducing_to_zero,f4buchberger_info,f4buchberger_info_position,recomputeR,age,multimodular,parallel,0,!coeffsmodptr);
 #endif
       if (f4res==-1)
 	return false;
@@ -16632,11 +17562,16 @@ void G_idn(vector<unsigned> & G,size_t s){
     unsigned j=0,finalchecks=initial;
     if (eps>0)
       finalchecks=giacmin(2*Wi.front().dim,initial);
-    if (debug_infolevel)
-      CERR << CLOCK()*1e-6 << " begin final check, checking that " << finalchecks << " initial generators belongs to the ideal" << '\n';
     G.resize(Wi.size());
     for (j=0;j<Wi.size();++j)
       G[j]=j;
+    if (eps>0 && gbasis_modular_final_check){
+      if (debug_infolevel)
+        CERR << CLOCK()*1e-6 << " final check over Q skipped (proba_epsilon>0), the basis will be checked modulo an additional prime" << '\n';
+      return true;
+    }
+    if (debug_infolevel)
+      CERR << CLOCK()*1e-6 << " begin final check, checking that " << finalchecks << " initial generators belongs to the ideal" << '\n';
     vector<bool> Gused(G.size());
     for (j=0;j<finalchecks;++j){
       if (debug_infolevel)
@@ -17012,6 +17947,9 @@ void G_idn(vector<unsigned> & G,size_t s){
     vector< vectpoly8<tdeg_t> > V; // list of (chinrem reconstructed) modular groebner basis
     vector< vectpoly8<tdeg_t> > W; // list of rational reconstructed groebner basis
     vector< vectpoly8<tdeg_t> > Wlast;
+    // gbasis_recon_skip: per element, coefficient where the reconstruction failed,
+    // lcm of the denominators before it, prime count of the last full attempt, bits of P then
+    vector<int> recon_fail,recon_fullat,recon_pbits; vector<gen> recon_failL;
     int dim=0; vectpoly8<tdeg_t> Wrur; // rur reconstruction part
     vecteur P; // list of associate (product of) modulo
     // variables for rational univar. reconstr.
@@ -17633,6 +18571,8 @@ void G_idn(vector<unsigned> & G,size_t s){
                 dobrk=true;
                 break;
               }
+              if (gbasis_recon_chain)
+                break; // spot checks need the symmetric bound, fracmod checks each coefficient
 	      Vijs=chks[chk];
 	      if (Vijs && V[i][jpos].coord[Vijs].g.type==_ZINT){
 		if (!in_fracmod(P[i],V[i][jpos].coord[Vijs].g,
@@ -17659,9 +18599,38 @@ void G_idn(vector<unsigned> & G,size_t s){
 	      }
 	      break;
 	    }
-            int chkfrac=fracmod(V[i][jpos],P[i],
-                                zd,zd1,zabsd1,zu,zu1,zur,zq,zr,zsqrtm,ztmp,
-                                poly8tmp,&gbmod[jpos],pcur);
+            int chkfrac=-1;
+            bool reconskip=gbasis_recon_skip && gbasis_recon_chain && P[i].type==_ZINT;
+            int pbitscur=reconskip?int(mpz_sizeinbase(*P[i]._ZINTptr,2)):0;
+            if (reconskip){
+              if (recon_fail.size()<gbmod.size()){
+                recon_fail.resize(gbmod.size(),-1);
+                recon_fullat.resize(gbmod.size(),0);
+                recon_pbits.resize(gbmod.size(),0);
+                recon_failL.resize(gbmod.size(),1);
+              }
+              int fi=recon_fail[jpos];
+              if (fi>=0 && fi<int(V[i][jpos].coord.size()) && recon_pbits[jpos]<pbitscur && primecount-recon_fullat[jpos]<1+primecount/16){
+                // test the coefficient that failed first
+                if (!fracmod_chain_coeff(V[i][jpos].coord[fi].g,P[i],recon_failL[jpos],zd,zd1,zu,zu1,zq,zr,ztmp))
+                  chkfrac=2;
+              }
+            }
+            if (chkfrac<0){
+              int failidx=-1; gen failL;
+              chkfrac=fracmod(V[i][jpos],P[i],
+                              zd,zd1,zabsd1,zu,zu1,zur,zq,zr,zsqrtm,ztmp,
+                              poly8tmp,&gbmod[jpos],pcur,gbasis_recon_chain,reconskip?&failidx:0,&failL);
+              if (reconskip){
+                recon_fullat[jpos]=primecount;
+                recon_pbits[jpos]=pbitscur;
+                recon_fail[jpos]=chkfrac==2?failidx:-1;
+                if (chkfrac==2 && failidx>=0)
+                  recon_failL[jpos]=failL;
+                else
+                  recon_failL[jpos]=1;
+              }
+            }
 	    if (chkfrac==0){
 	      rechecked=0;
 	      CERR << CLOCK()*1e-6 << " reconstruction failure at position " << jpos << '\n';
@@ -17814,7 +18783,12 @@ void G_idn(vector<unsigned> & G,size_t s){
 	if (jpos<gbmod.size()){
 	  if (debug_infolevel)
 	    CERR << CLOCK()*1e-6 << " i=" << i << " begin chinese remaindering " << pcur << " (" << primecount << ")" << '\n';
-	  int r=chinrem(V[i],P[i],gbmod,pcur,poly8tmp,recon_added,nthreads);// was jpos_start); but fails for cyclic7 // IMPROVE: maybe start at jpos in V[i]? at least start at recon_added
+	  // elements before jpos_start are reconstructed and stable for the last 3 primes,
+	  // they are never checked again (jpos_start does not decrease): do not lift them anymore
+	  int crt_start=recon_added;
+	  if (gbasis_crt_freeze && rur>=0 && eps>1e-20 && jpos_start>crt_start && jpos_start<=int(Wlast[i].size()))
+	    crt_start=jpos_start;
+	  int r=chinrem(V[i],P[i],gbmod,pcur,poly8tmp,crt_start,nthreads);// was recon_added
 	  if (debug_infolevel)
 	    CERR << CLOCK()*1e-6 << " end chinese remaindering" << '\n';
 	  if (r==-1){
@@ -17827,6 +18801,12 @@ void G_idn(vector<unsigned> & G,size_t s){
 	else if (Wrur.size()<dim+4) { // was dim+2, but dim+4 required if gbasis_par.gbasis is true
           // final check
 	  W[i]=Wlast[i];
+	  if (rur_gbasis && rur>0 && !gbasis_par.gbasis && int(W[i].size())==gbasis_size){
+	    // gbasis and rur reconstructed at the same prime (possible with gbasis_recon_chain):
+	    // the rur part is in Wrur, rur_certify below expects it after the gbasis
+	    for (size_t k=0;k<Wrur.size();++k)
+	      W[i].push_back(Wrur[k]);
+	  }
 	  if (!rur && !coeffsmodptr){
 	    if (debug_infolevel)
 	      CERR << CLOCK()*1e-6 << " stable, clearing denominators " << '\n';
@@ -17886,8 +18866,14 @@ void G_idn(vector<unsigned> & G,size_t s){
 	  // first verify that the initial generators reduce to 0
 	  if (!eliminate_flag && chk_initial_generator && !check_initial_generators(res,W[i],G,eps))
 	    continue;
-	  if (int(W[i].size())<=GBASIS_DETERMINISTIC)
-	    eps=0;
+	  if (int(W[i].size())<=GBASIS_DETERMINISTIC){
+	    // exact certification only if the basis has few terms
+	    double terms=0;
+	    for (unsigned k=0;k<W[i].size();++k)
+	      terms += W[i][k].coord.size();
+	    if (terms<=GBASIS_DETERMINISTIC_TERMS)
+	      eps=0;
+	  }
 	  if (eliminate_flag && eps==0)
 	    eps=1e-7;
 	  double eps2=std::pow(double(pcur),double(rechecked))*eps;
@@ -17914,7 +18900,10 @@ void G_idn(vector<unsigned> & G,size_t s){
                << " probability is less than " << eps << gettext(" and is estimated to be less than 10^-") << epsp << gettext(". Use proba_epsilon:=0 to certify (this takes more time).") << '\n';
 	  }
 	  G.clear();
-	  if (eps<1.01e-10){
+	  // proba_epsilon>0 and modular_final_check: the basis was compared with
+	  // the basis modulo an additional prime, the 2 checks below are skipped
+	  bool skipchecks=eps>0 && gbasis_modular_final_check;
+	  if (eps<1.01e-10 && !skipchecks){
 	    // check modulo another prime that W[i] is a gbasis
 	    vector<unsigned> G;
 	    vectpoly8<tdeg_t> res_(W[i]);
@@ -17934,7 +18923,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 	    if (debug_infolevel)
 	      CERR << CLOCK()*1e-6 << " Check successful mod " << p << '\n';
 	  }
-	  if (eps2<1 && !is_gbasis(W[i],eps2,modularcheck)){
+	  if (eps2<1 && !skipchecks && !is_gbasis(W[i],eps2,modularcheck)){
 	    ok=false;
 	    continue; // in_gbasis(W[i],G,0,true);
 	  }
@@ -18066,8 +19055,14 @@ void G_idn(vector<unsigned> & G,size_t s){
 	     Journal of Symbolic Computation 35 (2003) 403–419)
 	  */
 #if 1
-	  if (int(W[i].size())<=GBASIS_DETERMINISTIC)
-	    eps=0;
+	  if (int(W[i].size())<=GBASIS_DETERMINISTIC){
+	    // exact certification only if the basis has few terms
+	    double terms=0;
+	    for (unsigned k=0;k<W[i].size();++k)
+	      terms += W[i][k].coord.size();
+	    if (terms<=GBASIS_DETERMINISTIC_TERMS)
+	      eps=0;
+	  }
 	  if (eps>0){
 	    double terms=0;
 	    int termsmin=RAND_MAX; // estimate of the number of terms of a reduced non-0 spoly
@@ -19853,6 +20848,7 @@ void G_idn(vector<unsigned> & G,size_t s){
   }
 
   bool gbasis8(const vectpoly & v,order_t & order,vectpoly & newres,environment * env,bool modularalgo,bool modularcheck,int & rur,GIAC_CONTEXT,gbasis_param_t gbasis_param,vector<vectpoly> * coeffsptr){
+    gbasis_combos_eps=proba_epsilon(contextptr);
     bool & eliminate_flag=gbasis_param.eliminate_flag;
     if (gbasis_param.buchberger_select_strategy==-1 && !v.empty()){
       if (GBASIS_COEFF_STRATEGY)

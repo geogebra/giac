@@ -1540,12 +1540,13 @@ namespace giac {
 	  gen b=e0._SYMBptr->feuille[1];
 	  b=limit(b,x,testval,0,contextptr);
 	  test=e0._SYMBptr->sommet(gen(makevecteur(a,b),_SEQ__VECT),contextptr);
-	  if (is_undef(test))
+	  if (is_undef(test)){
 	    a=limit(e0._SYMBptr->feuille[0]-e0._SYMBptr->feuille[1],x,testval,0,contextptr);
-	  test=e0._SYMBptr->sommet(gen(makevecteur(a,0),_SEQ__VECT),contextptr);
+            test=e0._SYMBptr->sommet(gen(makevecteur(a,0),_SEQ__VECT),contextptr);
+          }
 	}
 	if (is_undef(test))
-	  return vecteur(1,gensizeerr(gettext("Unable to check test at x=")+test.print()));
+	  return vecteur(1,gensizeerr(gettext("Unable to check test at x=")+testval.print()));
       }
       if (test!=1){
 	if (!equalposcomp(already_added,l) && equalposcomp(veq_not_singu,l)){
@@ -1697,8 +1698,10 @@ namespace giac {
       singu[i]=ratnormal(singu[i],contextptr);
       if (equalposcomp(veq_not_singu,singu[i])){
 	gen tmp=subst(e0,x,singu[i],false,contextptr);
-	if (eval(tmp,1,contextptr)==1)
+	if (eval(tmp,1,contextptr)==1){
 	  singu.erase(singu.begin()+i);
+          --i;
+        }
       }
     }
     for (unsigned i=0;i<veq_not_singu.size();++i)
@@ -2011,7 +2014,7 @@ namespace giac {
 	if (arg1.type!=_VECT)
 	  continue;
 	vecteur & v=*arg1._VECTptr;
-	if ( (v.size()!=2) || (v[1].type!=_SYMB) || (v[1]._SYMBptr->sommet==at_inv) )
+	if ( (v.size()!=2) || (v[1].type!=_SYMB) || (v[1]._SYMBptr->sommet!=at_inv) )
 	  continue;
 	expnum=v[0];
 	expden=v[1]._SYMBptr->feuille;
@@ -7872,7 +7875,7 @@ namespace giac {
 #if !defined GIAC_HAS_STO_38 && !defined FXCG && !defined KHICAS && !defined SDL_KHICAS // CAS38_DISABLED
     if (
 #ifdef GIAC_64VARS
-	1 || 
+	res.front().dim<=255 || // order_t::dim is an unsigned char
 #endif
 	 res.front().dim<=GROEBNER_VARS+1-(order!=_PLEX_ORDER)){
       vectpoly tmp;
@@ -8301,10 +8304,11 @@ namespace giac {
 	  if (curvvar.type==_VECT && curvvar._VECTptr->size()==1){
 	    gen curvar= curvvar._VECTptr->front();
 	    int varn=equalposcomp(var,curvar);
-	    var.erase(var.begin()+varn-1);
 	    vecteur sol=solve(eq[i],curvar,complexmode,contextptr);
 	    vecteur res;
-	    if (!is_undef(res)){
+            // previous test was if (!is_undef(res)){ without var.erase
+            if (varn && !is_undef(sol)){
+              var.erase(var.begin()+varn-1);
 	      eq.erase(eq.begin()+i);
 	      for (unsigned j=0;j<sol.size();++j){
 		gen eq1=subst(eq,curvar,sol[j],false,contextptr),tmp; eq1=ratnormal(eq1);
@@ -8316,7 +8320,9 @@ namespace giac {
 		}
 		else
 		  tmp=solve(eq1,var,complexmode,contextptr);
-		if (tmp.type==_VECT){
+                if (is_undef(tmp))
+		  return gen2vecteur(tmp);
+                if (tmp.type==_VECT){
 		  for (unsigned k=0;k<tmp._VECTptr->size();++k){
 		    vecteur solv=gen2vecteur((*tmp._VECTptr)[k]);
 		    if (int(solv.size())<varn-1)
@@ -8327,7 +8333,7 @@ namespace giac {
 		}
 	      } // for j (solutions in the single variable)
 	      return res;
-	    } // end if !is_undef(res)
+	    } // end if !is_undef(sol)
 	  } // end curvar size==1
 	} // end for on all equations
       } // end if evalf_after | 4 == 0
@@ -9280,14 +9286,606 @@ namespace giac {
   static define_unary_function_eval (__syzygy,&_syzygy,_syzygy_s);
   define_unary_function_ptr5( at_syzygy ,alias_at_syzygy,&__syzygy,0,true);
 
+  // ---------------------------------------------------------------------
+  // Interface with grobx (Groebner basis library written in Rust, C entry
+  // grobx_groebner_polys). The library is loaded at runtime with dlopen,
+  // so that giac does not depend on grobx at build time.
+  // Library name: grobx("/path/to/libgrobxc.so"), or environment variable
+  // GROBX_LIB, or libgrobxc.so (resp. .dylib) in the dynamic loader path.
+  // grobx(args) takes the same arguments as gbasis(args),
+  // gbasis(args,grobx) is the same as grobx(args).
+  extern const unary_function_ptr * const at_grobx;
+#if defined HAVE_LIBDL && !defined USE_GMP_REPLACEMENTS && !defined EMCC && !defined EMCC2 && !defined KHICAS && !defined GIAC_HAS_STO_38 && !defined FXCG && !defined NSPIRE
+#define GIAC_GROBX
+#endif
+
+#ifdef GIAC_GROBX
+} // namespace giac
+#include <dlfcn.h>
+#if defined HAVE_SYS_TIME_H && !defined HAVE_NO_SYS_TIMES_H
+#include <sys/time.h>
+#endif
+#include <stdint.h>
+#ifdef HAVE_LIBPTHREAD
+#include <pthread.h>
+#include <unistd.h>
+#endif
+namespace giac {
+  // Copy of the declarations of grobx.h (grobx 0.202.2) that are used here
+  // (giac does not need grobx.h to compile)
+  enum grobx_consts {
+    GIAC_GROBX_OK=0,
+    GIAC_GROBX_STOPPED=18,
+    GIAC_GROBX_GREVLEX=0,
+    GIAC_GROBX_LEX=1,
+    GIAC_GROBX_BLOCK=2,
+    GIAC_GROBX_DEGLEX=3,
+    GIAC_GROBX_STOP_CANCEL=2
+  };
+  static const uint64_t GIAC_GROBX_COFACTORS=1;
+  static const uint64_t GIAC_GROBX_REPORT=2;
+  struct giac_grobx_params {
+    uint32_t order;
+    const size_t *blocks;
+    size_t nblocks;
+    size_t threads;
+    uint64_t seed;
+    uint64_t deadline;
+    void *cancel;
+    uint64_t memory;
+    uint32_t checker;
+    double error;
+    uint64_t flags;
+  };
+  struct giac_grobx_polys {
+    size_t npolys;
+    size_t nvars;
+    const size_t *ends;
+    const uint32_t *exponents;
+    const int32_t *sizes;
+    const uint64_t *limbs;
+    const int32_t *den_sizes;
+    const uint64_t *den_limbs;
+  };
+  struct giac_grobx_polys_result {
+    giac_grobx_polys basis;
+    giac_grobx_polys cofactors;
+    int stopped;
+    char *flaw;
+    char *error;
+    char *report;
+    uint64_t flags;
+    void *store;
+  };
+  extern "C" {
+    typedef giac_grobx_params (*grobx_params_new_t)(uint32_t order,size_t threads,uint64_t seed);
+    typedef int (*grobx_groebner_polys_t)(const giac_grobx_polys *gens,uint64_t characteristic,const giac_grobx_params *params,giac_grobx_polys_result *result);
+    typedef void (*grobx_polys_result_free_t)(giac_grobx_polys_result *result);
+    typedef const char * (*grobx_version_t)(void);
+    typedef void * (*grobx_cancel_new_t)(void);
+    typedef void (*grobx_cancel_set_t)(void *cancel);
+    typedef void (*grobx_cancel_free_t)(void *cancel);
+  }
+
+  static void * grobx_handle=0;
+  static string grobx_libname;
+  static grobx_params_new_t grobx_params_new_ptr=0;
+  static grobx_groebner_polys_t grobx_groebner_polys_ptr=0;
+  static grobx_polys_result_free_t grobx_polys_result_free_ptr=0;
+  static grobx_version_t grobx_version_ptr=0;
+  static grobx_cancel_new_t grobx_cancel_new_ptr=0;
+  static grobx_cancel_set_t grobx_cancel_set_ptr=0;
+  static grobx_cancel_free_t grobx_cancel_free_ptr=0;
+
+  static void grobx_unload(){
+    if (grobx_handle)
+      dlclose(grobx_handle);
+    grobx_handle=0;
+    grobx_params_new_ptr=0; grobx_groebner_polys_ptr=0; grobx_polys_result_free_ptr=0; grobx_version_ptr=0;
+    grobx_cancel_new_ptr=0; grobx_cancel_set_ptr=0; grobx_cancel_free_ptr=0;
+  }
+
+  // wall clock time in seconds (CLOCK() is the CPU time of all threads)
+  static double grobx_realtime(){
+#if defined HAVE_SYS_TIME_H && !defined HAVE_NO_SYS_TIMES_H
+    struct timeval t;
+    gettimeofday(&t,0);
+    return t.tv_sec+1e-6*t.tv_usec;
+#else
+    return CLOCK()*1e-6;
+#endif
+  }
+
+  // print the grobx timings (explicit grobx calls, or debug_infolevel)
+  static bool grobx_print_timing=true;
+
+  static bool grobx_load(string & err){
+    if (grobx_handle)
+      return true;
+    vector<string> names;
+    if (!grobx_libname.empty())
+      names.push_back(grobx_libname);
+    else {
+      const char * env=getenv("GROBX_LIB");
+      if (env && *env)
+        names.push_back(env);
+#ifdef __APPLE__
+      names.push_back("libgrobxc.dylib");
+#endif
+      names.push_back("libgrobxc.so");
+    }
+    void * h=0;
+    for (size_t i=0;i<names.size() && !h;++i){
+      h=dlopen(names[i].c_str(),RTLD_NOW|RTLD_LOCAL);
+      if (!h){
+        const char * e=dlerror();
+        err += string(e?e:names[i].c_str())+"\n";
+      }
+    }
+    if (!h){
+      err="grobx: unable to load the grobx library, use grobx(\"/path/to/libgrobxc.so\") or set GROBX_LIB\n"+err;
+      return false;
+    }
+    grobx_handle=h;
+    grobx_params_new_ptr=(grobx_params_new_t) dlsym(h,"grobx_params_new");
+    grobx_groebner_polys_ptr=(grobx_groebner_polys_t) dlsym(h,"grobx_groebner_polys");
+    grobx_polys_result_free_ptr=(grobx_polys_result_free_t) dlsym(h,"grobx_polys_result_free");
+    grobx_version_ptr=(grobx_version_t) dlsym(h,"grobx_version");
+    grobx_cancel_new_ptr=(grobx_cancel_new_t) dlsym(h,"grobx_cancel_new");
+    grobx_cancel_set_ptr=(grobx_cancel_set_t) dlsym(h,"grobx_cancel_set");
+    grobx_cancel_free_ptr=(grobx_cancel_free_t) dlsym(h,"grobx_cancel_free");
+    if (!grobx_params_new_ptr || !grobx_groebner_polys_ptr || !grobx_polys_result_free_ptr || !grobx_version_ptr){
+      grobx_unload();
+      err="grobx: the library does not export grobx_groebner_polys (grobx>=0.202.2 required)";
+      return false;
+    }
+    return true;
+  }
+
+  // integer coefficient -> sign*number of 64 bits words + words
+  static bool grobx_push_int(vector<int32_t> & sizes,vector<uint64_t> & limbs,const gen & c){
+    if (c.type==_INT_){
+      long long v=c.val;
+      sizes.push_back(v<0?-1:(v?1:0));
+      if (v)
+        limbs.push_back(uint64_t(v<0?-v:v));
+      return true;
+    }
+    if (c.type==_ZINT){
+      mpz_srcptr z=*c._ZINTptr;
+      size_t count=(mpz_sizeinbase(z,2)+63)/64,pos=limbs.size(),written=0;
+      limbs.resize(pos+count);
+      mpz_export(&limbs[pos],&written,-1,sizeof(uint64_t),0,0,z);
+      limbs.resize(pos+written);
+      sizes.push_back(mpz_sgn(z)<0?-int32_t(written):int32_t(written));
+      return true;
+    }
+    return false;
+  }
+
+  static gen grobx_int(int32_t s,const uint64_t * l){
+    if (s==0)
+      return 0;
+    size_t n=s<0?-size_t(s):size_t(s);
+    if (n==1 && l[0]<(uint64_t(1)<<31)){
+      int v=int(l[0]);
+      return s<0?-v:v;
+    }
+    mpz_t z;
+    mpz_init(z);
+    mpz_import(z,n,-1,sizeof(uint64_t),0,0,l);
+    if (s<0)
+      mpz_neg(z,z);
+    gen res(z);
+    mpz_clear(z);
+    return res;
+  }
+
+  struct grobx_flat {
+    vector<size_t> ends;
+    vector<uint32_t> exponents;
+    vector<int32_t> sizes,den_sizes;
+    vector<uint64_t> limbs,den_limbs;
+    bool hasden;
+    grobx_flat():hasden(false){}
+  };
+
+  static bool grobx_to_flat(const vectpoly & v,grobx_flat & f,string & err){
+    for (size_t k=0;k<v.size();++k){
+      const polynome & p=v[k];
+      vector< monomial<gen> >::const_iterator it=p.coord.begin(),itend=p.coord.end();
+      for (;it!=itend;++it){
+        index_t::const_iterator jt=it->index.begin(),jtend=it->index.end();
+        for (;jt!=jtend;++jt){
+          if (*jt<0){
+            err="grobx: negative exponent";
+            return false;
+          }
+          f.exponents.push_back(uint32_t(*jt));
+        }
+        const gen & c=it->value;
+        if (c.type==_FRAC){
+          if (!grobx_push_int(f.sizes,f.limbs,c._FRACptr->num) || !grobx_push_int(f.den_sizes,f.den_limbs,c._FRACptr->den) || f.den_sizes.back()<0){
+            err="grobx: coefficients must be rational numbers";
+            return false;
+          }
+          f.hasden=true;
+          continue;
+        }
+        if (!grobx_push_int(f.sizes,f.limbs,c)){
+          err="grobx: coefficients must be rational numbers, got "+c.print(context0);
+          return false;
+        }
+        f.den_sizes.push_back(1);
+        f.den_limbs.push_back(1);
+      }
+      f.ends.push_back(f.sizes.size());
+    }
+    return true;
+  }
+
+  // grobx -> giac, res[k] has the same monomial ordering than ref
+  // resort==false: keep grobx term order (e.g. block order not available in giac)
+  static bool grobx_from_polys(const giac_grobx_polys & b,const polynome & ref,vectpoly & res,bool resort,string & err){
+    int dim=ref.dim;
+    if (b.nvars!=size_t(dim) && b.npolys){
+      err="grobx: unexpected number of variables in result";
+      return false;
+    }
+    res.clear();
+    res.reserve(b.npolys);
+    size_t t=0,at=0,dat=0;
+    for (size_t k=0;k<b.npolys;k++){
+      polynome p(dim);
+      p.is_strictly_greater=ref.is_strictly_greater;
+      p.m_is_strictly_greater=ref.m_is_strictly_greater;
+      p.coord.reserve(b.ends[k]-t);
+      for (;t<b.ends[k];t++){
+        index_t idx(dim);
+        const uint32_t * e=b.exponents+t*dim;
+        for (int j=0;j<dim;++j){
+          if (e[j]>32767){
+            err="grobx: exponent too large for giac";
+            return false;
+          }
+          idx[j]=deg_t(e[j]);
+        }
+        int32_t s=b.sizes[t];
+        gen c=grobx_int(s,b.limbs+at);
+        at += s<0?-size_t(s):size_t(s);
+        if (b.den_sizes){
+          int32_t ds=b.den_sizes[t];
+          gen d=grobx_int(ds,b.den_limbs+dat);
+          dat += size_t(ds);
+          if (!is_one(d) && !is_zero(d))
+            c=rdiv(c,d,context0);
+        }
+        p.coord.push_back(monomial<gen>(c,index_m(idx)));
+      }
+      if (resort)
+        p.tsort();
+      res.push_back(p);
+    }
+    return true;
+  }
+
+  // giac order -> grobx order
+  // nmain = number of variables, the dim-nmain remaining are parameters
+  static bool grobx_order(int order,int nmain,int dim,uint32_t & gorder,vector<size_t> & blocks){
+    blocks.clear();
+    switch (order){
+    case 0: case _PLEX_ORDER:
+      gorder=GIAC_GROBX_LEX;
+      return true;
+    case _TDEG_ORDER:
+      gorder=GIAC_GROBX_DEGLEX;
+      return true;
+    case _REVLEX_ORDER:
+      gorder=GIAC_GROBX_GREVLEX;
+      if (nmain>0 && nmain<dim){ // revlex on variables, then revlex on parameters
+        gorder=GIAC_GROBX_BLOCK;
+        blocks.push_back(nmain);
+      }
+      return true;
+    case _3VAR_ORDER: case _7VAR_ORDER: case _11VAR_ORDER: case _16VAR_ORDER: case _32VAR_ORDER: case _64VAR_ORDER:
+      gorder=GIAC_GROBX_GREVLEX;
+      if (order<dim){
+        gorder=GIAC_GROBX_BLOCK;
+        blocks.push_back(order);
+      }
+      return true;
+    }
+    return false;
+  }
+
+#ifdef HAVE_LIBPTHREAD
+  // watch ctrl-C during a grobx computation
+  struct grobx_watch_t {
+    volatile bool done;
+    void * cancel;
+  };
+  static void * grobx_watch(void * arg){
+    grobx_watch_t * w=(grobx_watch_t *) arg;
+    while (!w->done){
+      if (ctrl_c || interrupted){
+        grobx_cancel_set_ptr(w->cancel);
+        break;
+      }
+      usleep(20000);
+    }
+    return 0;
+  }
+#endif
+
+  static void grobx_smod(polynome & p,const gen & m){
+    vector< monomial<gen> >::iterator it=p.coord.begin(),itend=p.coord.end();
+    for (;it!=itend;++it)
+      it->value=smod(it->value,m);
+  }
+
+  static bool grobx_gbasis(const vectpoly & eqp,int order,int nmain,const environment & env,vectpoly & res,vector<vectpoly> * coeffsptr,string & err,GIAC_CONTEXT){
+    if (!grobx_load(err))
+      return false;
+    res.clear();
+    if (eqp.empty())
+      return true;
+    int dim=eqp.front().dim;
+    uint64_t charac=0;
+    if (env.moduloon){
+      const gen & m=env.modulo;
+      if (m.type==_INT_ && m.val>1)
+        charac=m.val;
+      else {
+        if (m.type==_ZINT && mpz_sgn(*m._ZINTptr)>0 && mpz_sizeinbase(*m._ZINTptr,2)<=64){
+          size_t c=0;
+          uint64_t w=0;
+          mpz_export(&w,&c,-1,sizeof(uint64_t),0,0,*m._ZINTptr);
+          charac=w;
+        }
+        else {
+          err="grobx: the modulus must be a prime < 2^64";
+          return false;
+        }
+      }
+    }
+    uint32_t gorder;
+    vector<size_t> blocks;
+    if (!grobx_order(order,nmain,dim,gorder,blocks)){
+      err=order<0?"grobx: rur is not implemented yet with grobx":"grobx: unsupported monomial order";
+      return false;
+    }
+    double t0r=grobx_realtime(),t0c=CLOCK()*1e-6;
+    grobx_flat f;
+    if (!grobx_to_flat(eqp,f,err))
+      return false;
+    giac_grobx_polys g={eqp.size(),size_t(dim),f.ends.empty()?0:&f.ends.front(),f.exponents.empty()?0:&f.exponents.front(),f.sizes.empty()?0:&f.sizes.front(),f.limbs.empty()?0:&f.limbs.front(),0,0};
+    if (f.hasden){
+      g.den_sizes=f.den_sizes.empty()?0:&f.den_sizes.front();
+      g.den_limbs=f.den_limbs.empty()?0:&f.den_limbs.front();
+    }
+    size_t nthreads=threads_allowed?(threads>0?threads:0):1;
+    giac_grobx_params prm=grobx_params_new_ptr(gorder,nthreads,uint64_t(giac_rand(contextptr)));
+    if (!blocks.empty()){
+      prm.blocks=&blocks.front();
+      prm.nblocks=blocks.size();
+    }
+    if (coeffsptr)
+      prm.flags |= GIAC_GROBX_COFACTORS;
+    if (debug_infolevel)
+      prm.flags |= GIAC_GROBX_REPORT;
+    void * cancel=0;
+    if (grobx_cancel_new_ptr && grobx_cancel_set_ptr && grobx_cancel_free_ptr)
+      cancel=grobx_cancel_new_ptr();
+    prm.cancel=cancel;
+#ifdef HAVE_LIBPTHREAD
+    grobx_watch_t watch={false,cancel};
+    pthread_t watcher;
+    bool watching=cancel && pthread_create(&watcher,0,grobx_watch,&watch)==0;
+#endif
+    if (debug_infolevel)
+      CERR << CLOCK()*1e-6 << " grobx " << grobx_version_ptr() << " begin, " << eqp.size() << " polynomials, " << dim << " variables, characteristic " << charac << ", order " << gorder << (blocks.empty()?"":" block ") << (blocks.empty()?0:blocks.front()) << '\n';
+    giac_grobx_polys_result r;
+    double t1r=grobx_realtime(),t1c=CLOCK()*1e-6;
+    int st=grobx_groebner_polys_ptr(&g,charac,&prm,&r);
+    double t2r=grobx_realtime(),t2c=CLOCK()*1e-6;
+    if (grobx_print_timing) CERR << "// grobx computation: CPU " << t2c-t1c << " s, real " << t2r-t1r << " s (giac->grobx conversion: CPU " << t1c-t0c << " s, real " << t1r-t0r << " s)" << '\n';
+#ifdef HAVE_LIBPTHREAD
+    if (watching){
+      watch.done=true;
+      pthread_join(watcher,0);
+    }
+#endif
+    if (cancel)
+      grobx_cancel_free_ptr(cancel);
+    if (debug_infolevel){
+      CERR << CLOCK()*1e-6 << " grobx end, status " << st << '\n';
+      if (r.report)
+        CERR << r.report << '\n';
+    }
+    bool ok=st==GIAC_GROBX_OK;
+    if (!ok){
+      if (st==GIAC_GROBX_STOPPED && r.stopped==GIAC_GROBX_STOP_CANCEL)
+        err="grobx: interrupted";
+      else
+        err=string("grobx error ")+print_INT_(st)+": "+(r.error?r.error:(r.flaw?r.flaw:""));
+    }
+    if (ok){
+      ok=grobx_from_polys(r.basis,eqp.front(),res,gorder!=GIAC_GROBX_BLOCK,err);
+      double t3r=grobx_realtime(),t3c=CLOCK()*1e-6;
+      if (grobx_print_timing) CERR << "// grobx->giac conversion: CPU " << t3c-t2c << " s, real " << t3r-t2r << " s, basis size " << res.size() << '\n';
+    }
+    if (ok && coeffsptr){
+      vectpoly c;
+      ok=grobx_from_polys(r.cofactors,eqp.front(),c,gorder!=GIAC_GROBX_BLOCK,err);
+      if (ok){
+        size_t ngens=eqp.size();
+        if (c.size()!=res.size()*ngens){
+          err="grobx: unexpected cofactors size";
+          ok=false;
+        }
+        else {
+          coeffsptr->clear();
+          coeffsptr->resize(res.size());
+          for (size_t i=0;i<res.size();++i){
+            vectpoly & row=(*coeffsptr)[i];
+            row.clear();
+            for (size_t j=0;j<ngens;++j)
+              row.push_back(c[i*ngens+j]);
+          }
+        }
+      }
+    }
+    grobx_polys_result_free_ptr(&r);
+    if (!ok)
+      return false;
+    if (env.moduloon){ // symmetric representation, like gbasis
+      for (size_t i=0;i<res.size();++i)
+        grobx_smod(res[i],env.modulo);
+      if (coeffsptr){
+        for (size_t i=0;i<coeffsptr->size();++i){
+          for (size_t j=0;j<(*coeffsptr)[i].size();++j)
+            grobx_smod((*coeffsptr)[i][j],env.modulo);
+        }
+      }
+    }
+    // grobx sorts by increasing leading monomial, gbasis by decreasing
+    reverse(res.begin(),res.end());
+    if (coeffsptr)
+      reverse(coeffsptr->begin(),coeffsptr->end());
+    if (increasing_power(contextptr)){
+      reverse(res.begin(),res.end());
+      if (coeffsptr)
+        reverse(coeffsptr->begin(),coeffsptr->end());
+    }
+    return true;
+  }
+#endif // GIAC_GROBX
+
+  // grobx(args): same arguments as gbasis, computed by the grobx library
+  // grobx("path/to/libgrobxc.so") loads the library, grobx() returns version
+  gen _grobx(const gen & args,GIAC_CONTEXT){
+    if (args.type==_STRNG && args.subtype==-1) return args;
+#ifndef GIAC_GROBX
+    return gensizeerr(gettext("grobx is not available on this platform"));
+#else
+    string err;
+    if (args.type==_STRNG){
+      grobx_unload();
+      grobx_libname=*args._STRNGptr;
+      if (!grobx_load(err))
+        return gensizeerr(err);
+      return string2gen(grobx_version_ptr(),false);
+    }
+    if (args.type==_VECT && args._VECTptr->empty() && args.subtype==_SEQ__VECT){
+      if (!grobx_load(err))
+        return gensizeerr(err);
+      return string2gen(grobx_version_ptr(),false);
+    }
+    vecteur v;
+    if (args.type==_VECT && args.subtype==_SEQ__VECT && args._VECTptr->size()>=2 && (*args._VECTptr)[1].type==_VECT)
+      v=*args._VECTptr;
+    else
+      v=vecteur(1,args.type==_VECT?change_subtype(args,0):args);
+    if (v[0].type!=_VECT)
+      return gensizeerr(contextptr);
+    v.push_back(at_grobx); // gbasis computed by grobx
+    gen res=_gbasis(gen(v,_SEQ__VECT),contextptr);
+    sto(res,gen("lastgb",contextptr),contextptr);
+    return res;
+#endif
+  }
+  static const char _grobx_s []="grobx";
+  static define_unary_function_eval (__grobx,&_grobx,_grobx_s);
+  define_unary_function_ptr5( at_grobx ,alias_at_grobx,&__grobx,0,true);
+
+  // grobx_on(1): gbasis computes with grobx by default (if the library can be
+  // loaded and the call is supported by grobx, else with giac), grobx_on(0):
+  // with giac; grobx_on() returns the current mode.
+  // gbasis(...,grobx=false) (resp. grobx=true) forces giac (resp. grobx).
+  bool gbasis_grobx_default=false;
+  gen _grobx_on(const gen & g,GIAC_CONTEXT){
+    if ( g.type==_STRNG &&  g.subtype==-1) return  g;
+    gen args(g);
+    if (g.type==_DOUBLE_)
+      args=int(g._DOUBLE_val);
+    if (args.type!=_INT_)
+      return gbasis_grobx_default?1:0;
+    gbasis_grobx_default=args.val!=0;
+#ifdef GIAC_GROBX
+    if (gbasis_grobx_default){
+      string err;
+      if (!grobx_load(err))
+        *logptr(contextptr) << "grobx_on: " << (err.empty() || err[err.size()-1]!='\n'?err:err.substr(0,err.size()-1)) << ", gbasis will compute with giac\n";
+    }
+#endif
+    return args;
+  }
+  static const char _grobx_on_s []="grobx_on";
+  static define_unary_function_eval (__grobx_on,&_grobx_on,_grobx_on_s);
+  define_unary_function_ptr5( at_grobx_on ,alias_at_grobx_on,&__grobx_on,0,true);
+
+  // save and restore the options of the multimodular algorithm over Q
+  struct gbasis_lift_options {
+    bool crt_freeze,recon_chain,symbolic_hash,random_combos,keep_shape,modular_final_check,echelon_generators,fast_update,recon_skip;
+    gbasis_lift_options():crt_freeze(gbasis_crt_freeze),recon_chain(gbasis_recon_chain),symbolic_hash(gbasis_symbolic_hash),random_combos(gbasis_random_combos),keep_shape(gbasis_keep_shape),modular_final_check(gbasis_modular_final_check),echelon_generators(gbasis_echelon_generators),fast_update(gbasis_fast_update),recon_skip(gbasis_recon_skip){}
+    ~gbasis_lift_options(){ gbasis_crt_freeze=crt_freeze; gbasis_recon_chain=recon_chain; gbasis_symbolic_hash=symbolic_hash; gbasis_random_combos=random_combos; gbasis_keep_shape=keep_shape; gbasis_modular_final_check=modular_final_check; gbasis_echelon_generators=echelon_generators; gbasis_fast_update=fast_update; gbasis_recon_skip=recon_skip; }
+  };
+
   // gbasis([Pi],[vars]) -> [Pi']
   gen _gbasis(const gen & args,GIAC_CONTEXT){
     if ( args.type==_STRNG && args.subtype==-1) return  args;
     vecteur v;
+    bool use_grobx=false; // gbasis(args,grobx): compute with grobx
+    bool grobx_explicit=false,grobx_implicit=false; // grobx_implicit: default mode set by grobx_on(1)
+    gbasis_lift_options lift_options; // restores gbasis_crt_freeze/gbasis_recon_chain at exit
     if (args.type==_VECT && args.subtype==_SEQ__VECT){
       v=*args._VECTptr;
+      for (int i=1;i<int(v.size());++i){
+        if (v[i]==at_grobx){
+          use_grobx=grobx_explicit=true;
+          v.erase(v.begin()+i);
+          --i;
+          continue;
+        }
+        // gbasis(...,grobx=false) or grobx=true
+        if (is_equal(v[i]) && v[i]._SYMBptr->feuille.type==_VECT && v[i]._SYMBptr->feuille._VECTptr->size()==2 && v[i]._SYMBptr->feuille._VECTptr->front()==at_grobx){
+          use_grobx=!is_zero(v[i]._SYMBptr->feuille._VECTptr->back());
+          grobx_explicit=true;
+          v.erase(v.begin()+i);
+          --i;
+          continue;
+        }
+        // gbasis(...,crt_freeze=false), gbasis(...,recon_chain=false)
+        if (is_equal(v[i]) && v[i]._SYMBptr->feuille.type==_VECT && v[i]._SYMBptr->feuille._VECTptr->size()==2){
+          gen a=v[i]._SYMBptr->feuille._VECTptr->front(),b=v[i]._SYMBptr->feuille._VECTptr->back();
+          string key=a.type==_STRNG?*a._STRNGptr:(a.type==_IDNT?a.print(contextptr):"");
+          if (key=="crt_freeze" || key=="recon_chain" || key=="symbolic_hash" || key=="random_combos" || key=="keep_shape" || key=="modular_final_check" || key=="echelon_generators" || key=="fast_update" || key=="recon_skip"){
+            bool val=!is_zero(b);
+            if (key=="crt_freeze")
+              gbasis_crt_freeze=val;
+            else if (key=="recon_chain")
+              gbasis_recon_chain=val;
+            else if (key=="symbolic_hash")
+              gbasis_symbolic_hash=val;
+            else if (key=="random_combos")
+              gbasis_random_combos=val;
+            else if (key=="modular_final_check")
+              gbasis_modular_final_check=val;
+            else if (key=="echelon_generators")
+              gbasis_echelon_generators=val;
+            else if (key=="fast_update")
+              gbasis_fast_update=val;
+            else if (key=="recon_skip")
+              gbasis_recon_skip=val;
+            else
+              gbasis_keep_shape=val;
+            v.erase(v.begin()+i);
+            --i;
+          }
+        }
+      }
       if (v.size()>=2 && v[1].type!=_VECT)
-        v=vecteur(1,change_subtype(args,0));
+        v=vecteur(1,gen(v,0));
     }
     else
       v=vecteur(1,args);
@@ -9317,6 +9915,19 @@ namespace giac {
     vecteur l0;
     if (s>2 && v[2].type==_VECT)
       lidnt(v[2],l0,true); // ordering for remaining variables
+#ifdef GIAC_GROBX
+    if (!grobx_explicit && gbasis_grobx_default){
+      // default mode grobx: not for a rur, and only if the library is there
+      bool rur=false;
+      for (int i=2;i<int(v.size());++i){
+        if (v[i]==_RUR_REVLEX || (is_equal(v[i])&&v[i]._SYMBptr->feuille[0]==_RUR_REVLEX))
+          rur=true;
+      }
+      string err;
+      if (!rur && grobx_load(err))
+        use_grobx=grobx_implicit=true;
+    }
+#endif
     bool rurparam=false;
     for (int i=0;i<s;++i){
       if (v[i]==_RUR_REVLEX || (is_equal(v[i])&&v[i]._SYMBptr->feuille[0]==_RUR_REVLEX)){
@@ -9401,7 +10012,7 @@ namespace giac {
 	l.push_back(l1[i]);
     }
     l0=lidnt_with_at(makevecteur(l,l0)); // this sorts l0 with l variables first
-    int faken=revlex_parametrize(l,l0,order.val),lsize=int(l.size());
+    int faken=use_grobx?int(l.size()):revlex_parametrize(l,l0,order.val),lsize=int(l.size());
     gen v0=v[0];
     if (ckmatrix(v0)){
       // gbasis for a module
@@ -9446,6 +10057,7 @@ namespace giac {
       }
       v0=w;
     }
+    int nmain=int(l.size()); // number of variables, (grobx: the others are parameters)
     l=vecteur(1,l);
     if (s>2 && v[2].type==_VECT)
       alg_lvar(v[2],l); // ordering for remaining variables
@@ -9499,7 +10111,25 @@ namespace giac {
     if (!with_cocoa)
       change_monomial_order(eqp,abs(order,contextptr));
     int rur=0;
-    vectpoly eqpr(gbasis(eqp,order,with_cocoa,with_cocoa?with_f5:modular,&env,rur,contextptr,gbasis_param,coeffsptr));
+    vectpoly eqpr;
+    if (use_grobx){
+#ifdef GIAC_GROBX
+      string err;
+      grobx_print_timing=!grobx_implicit || debug_infolevel;
+      bool grobx_ok=order.type==_INT_ && grobx_gbasis(eqp,order.val,nmain,env,eqpr,coeffsptr,err,contextptr);
+      grobx_print_timing=true;
+      if (!grobx_ok){
+        if (!grobx_implicit)
+          return gensizeerr(err.empty()?string("grobx: unsupported order"):err);
+        // default mode: giac computes what grobx can not
+        eqpr=gbasis(eqp,order,with_cocoa,with_cocoa?with_f5:modular,&env,rur,contextptr,gbasis_param,coeffsptr);
+      }
+#else
+      return gensizeerr(gettext("grobx is not available on this platform"));
+#endif
+    }
+    else
+      eqpr=gbasis(eqp,order,with_cocoa,with_cocoa?with_f5:modular,&env,rur,contextptr,gbasis_param,coeffsptr);
     if (debug_infolevel)
       CERR << CLOCK()*1e-6 << " gbasis symbolic conversion begin\n";
     vecteur res,coeffs;
@@ -9778,7 +10408,29 @@ namespace giac {
 
   // eliminate/algsubs (very first version adapted from Reinhard Oldenburg user code)
   // eliminate(eqs,vars)
-  gen _eliminate(const gen & args,GIAC_CONTEXT){
+  // add the grobx option to an eliminate call sequence
+  static gen grobx_add(const gen & seq,bool use_grobx){
+    if (!use_grobx || seq.type!=_VECT)
+      return seq;
+    vecteur w=*seq._VECTptr;
+    w.push_back(at_grobx);
+    return gen(w,_SEQ__VECT);
+  }
+  gen _eliminate(const gen & args_,GIAC_CONTEXT){
+    gen args(args_);
+    bool use_grobx=false; // eliminate(eqs,vars,grobx): Groebner basis computed by grobx
+    if (args.type==_VECT){
+      vecteur w=*args._VECTptr;
+      for (int i=1;i<int(w.size());++i){
+        if (w[i]==at_grobx){
+          use_grobx=true;
+          w.erase(w.begin()+i);
+          --i;
+        }
+      }
+      if (use_grobx)
+        args=gen(w,args.subtype);
+    }
     if (args.type!=_VECT || args._VECTptr->size()<2)
       return gensizeerr(contextptr);
     int returngb=0;
@@ -9868,12 +10520,12 @@ namespace giac {
 	    }
 	    elim.erase(elim.begin()+j);
             gen seq=guess?makesequence(eqs,elim,symb_equal(at_irem,modular),symb_equal(at_eliminate,gbasis_param.eliminate_flag)):makesequence(eqs,elim,remainvars,symb_equal(at_irem,modular),symb_equal(at_eliminate,gbasis_param.eliminate_flag));
-	    gen res=_eliminate(seq,contextptr);
+	    gen res=_eliminate(grobx_add(seq,use_grobx),contextptr);
 	    // additional check for 
 	    // eliminate([v49+-1*v49*v48+-1*v47+v50*v47,-1*v49+-1*v49*v48+v47+v50*v47,v59+-1*v55,v60+-1*v56,2*v63+-1*v59,-1+v50,v48,-1+2*v64+-1*v60,-4*v56+v55^2,-1*v47,-1*v49],revlist([v47,v48,v49,v50,v55,v56,v59,v60]));
 	    // eliminate([-2+2*v7+-1*v5,-4+2*v8+-1*v6,4*v6+-1*v6^2+2*v5+-1*v5^2,-4*v6+v6^2+-2*v5+v5^2],revlist([v5,v6]));
 	    if (elim.empty())
-	      res= _eliminate(makesequence(res,gen2vecteur((*args._VECTptr)[1])),contextptr);
+	      res= _eliminate(grobx_add(makesequence(res,gen2vecteur((*args._VECTptr)[1])),use_grobx),contextptr);
 	    return res;
 	  }
 	}
@@ -10012,7 +10664,7 @@ namespace giac {
 	  // recursive call
 	  if (newelim.empty())
 	    return neweq;
-	  gen res=_eliminate(makesequence(neweq,newelim,at_resultant),contextptr);
+	  gen res=_eliminate(grobx_add(makesequence(neweq,newelim,at_resultant),use_grobx),contextptr);
 	  return res;
 	}
       }
@@ -10038,9 +10690,9 @@ namespace giac {
       if (1 
 	  // ||(l.size()+3-(i%4)<=14)
 	  ){
-	for (;i%4<3;++i)
+	for (;!use_grobx && i%4<3;++i)
 	  l.insert(l.begin()+i,0);
-	if (l.size()>=
+	if (!use_grobx && l.size()>=
 #ifdef GIAC_CHARDEGTYPE
 	    15
 #else
@@ -10063,8 +10715,9 @@ namespace giac {
 	    l.insert(l.begin()+i,0);
 	  if (lim<16) i--;
 	}
-	if (l.size()==15) l.insert(l.begin()+i,0); // insure that the fast algo in cocoa.cc is not called because it would fail
-	order = i; // double revlex ordering of type 3/7/11/16/32/64
+	if (!use_grobx && l.size()==15) l.insert(l.begin()+i,0); // insure that the fast algo in cocoa.cc is not called because it would fail
+	int nelimvars=i; // number of variables to eliminate (including fake variables)
+	order = use_grobx?int(_REVLEX_ORDER):int(i); // double revlex ordering of type 3/7/11/16/32/64
 	l=vecteur(1,l);
 	alg_lvar(eqs,l);
 	// convert eq to polynomial
@@ -10109,12 +10762,38 @@ namespace giac {
 	  CERR << "eliminate revlex/revlex with " << order << " variables " << '\n';
 	int rur=0;
 	vectpoly eqpr;
-	if (gbasis_param.eliminate_flag && !eqp.empty() && eqp.front().dim==order+1){
-	  rur=2;
-	  eqpr=gbasis(eqp,makevecteur(_REVLEX_ORDER,0),false,modular,&env,rur,contextptr,gbasis_param);
+	if (use_grobx){ // revlex on the nelimvars first variables, then revlex
+#ifdef GIAC_GROBX
+	  string err;
+	  if (!grobx_gbasis(eqp,_REVLEX_ORDER,nelimvars,env,eqpr,0,err,contextptr))
+	    return gensizeerr(err);
+	  // keep only the elimination ideal, like gbasis with a double revlex order
+	  vectpoly tmp;
+	  for (size_t k=0;k<eqpr.size();++k){
+	    if (eqpr[k].coord.empty())
+	      continue;
+	    const index_m & idx=eqpr[k].coord.front().index;
+	    int j=0;
+	    for (;j<nelimvars;++j){
+	      if (idx[j]!=0)
+		break;
+	    }
+	    if (j==nelimvars)
+	      tmp.push_back(eqpr[k]);
+	  }
+	  eqpr.swap(tmp);
+#else
+	  return gensizeerr(gettext("grobx is not available on this platform"));
+#endif
 	}
-	if (rur==0)
-	  eqpr=gbasis(eqp,makevecteur(order,lexvars),false,modular,&env,rur,contextptr,gbasis_param);
+	else {
+	  if (gbasis_param.eliminate_flag && !eqp.empty() && eqp.front().dim==order+1){
+	    rur=2;
+	    eqpr=gbasis(eqp,makevecteur(_REVLEX_ORDER,0),false,modular,&env,rur,contextptr,gbasis_param);
+	  }
+	  if (rur==0)
+	    eqpr=gbasis(eqp,makevecteur(order,lexvars),false,modular,&env,rur,contextptr,gbasis_param);
+	}
 	vectpoly::const_iterator it=eqpr.begin(),itend=eqpr.end();
 	gb.reserve(itend-it);
 	if (returngb && returngb!=3){
@@ -10128,7 +10807,7 @@ namespace giac {
 	    if (it->coord.empty())
 	      continue;
 	    const index_m & i=it->coord.front().index;
-	    index_t::const_iterator jt=i.begin(),jtend=jt+order;
+	    index_t::const_iterator jt=i.begin(),jtend=jt+nelimvars;
 	    for (;jt!=jtend;++jt){
 	      if (*jt!=0)
 		break;
@@ -10147,7 +10826,7 @@ namespace giac {
     }
 #endif
     if (order==_PLEX_ORDER)
-      gb=gen2vecteur(_gbasis(gen(makevecteur(eqs,l,change_subtype(order,_INT_GROEBNER)),_SEQ__VECT),contextptr));
+      gb=gen2vecteur(_gbasis(grobx_add(gen(makevecteur(eqs,l,change_subtype(order,_INT_GROEBNER)),_SEQ__VECT),use_grobx),contextptr));
     // keep in gb values that do not depend on elim
     for (unsigned i=0;i<gb.size();++i){
       vecteur v=lidnt_with_at(gb[i]);

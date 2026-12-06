@@ -2946,7 +2946,9 @@ namespace giac {
 	}
 	fu=ratnormal(recursive_ratnormal(fu,contextptr),contextptr);
 	fu=eval(fu,1,contextptr);
-	if ((is_undef(fu) || is_inf(fu)) && is_zero(ratnormal(df,contextptr)) && !has_op(u,*at_floor)){
+	if ((is_undef(fu) || is_inf(fu)) && is_zero(ratnormal(df,contextptr))
+            && !has_op(u,*at_floor)
+            ){
 	  // u is constant -> find the value
 	  tmprem=subst(u,gen_x,zero,false,contextptr);
 	  e=subst(e,u,tmprem,false,contextptr);

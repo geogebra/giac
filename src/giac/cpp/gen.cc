@@ -2,7 +2,7 @@
 #include "giacPCH.h"
 #if defined KHICAS || defined SDL_KHICAS
 #include "kdisplay.h"
-#if defined DEVICE && !defined NUMWORKS_SLOTAB && !defined NUMWORKS_SLOTB && !defined NSPIRE_NEWLIB 
+#if defined DEVICE && !defined HPG1 && !defined HPG2 && !defined NUMWORKS_SLOTAB && !defined NUMWORKS_SLOTB && !defined NSPIRE_NEWLIB // (HP Prime G2, TARGET_ARM: DEVICE too, its heap is above 0x20036000)
 size_t stackptr=0x20036000;
 #else
 #if 1 // defined x86_64
@@ -6928,12 +6928,16 @@ namespace giac {
       int nd=nd0+extra;
       set_decimal_digits(nd,contextptr);
       gen q;
+#ifndef NO_STDEXCEPT
       try {
+#endif
 	q=evalf(x,1,contextptr);
+#ifndef NO_STDEXCEPT
       } catch (...) {
 	set_decimal_digits(save_decimal_digits,contextptr);
 	throw;
       }
+#endif
       set_decimal_digits(save_decimal_digits,contextptr);
       if (q.type!=_REAL && q.type!=_DOUBLE_)
 	return false;
@@ -7054,7 +7058,7 @@ namespace giac {
       mpfr_init2(t,mpfr_get_prec(e._REALptr->inf)+1);
       mpfr_mul_2ui(t,e._REALptr->inf,1,MPFR_RNDN); // exact
       int n=0;
-      if (mpfr_integer_p(t) && mpfr_cmpabs_ui(t,1048576)<0){
+      if (mpfr_integer_p(t) && mpfr_cmp_ui(t,1048576)<0 && mpfr_cmp_si(t,-1048576)>0){ // |t|<2^20 (mpfr_cmpabs_ui: MPFR 4.1 or later)
         long m=mpfr_get_si(t,MPFR_RNDN);
         if (m%2) n=int(m);
       }

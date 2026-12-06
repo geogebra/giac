@@ -68,7 +68,9 @@ int shell_x=0,shell_y=0,
 
 #ifdef HPG1
 #define QRHELP
+#ifndef HPG2
 extern "C" void PrintfXY(short x, short y, const char *format, ...);
+#endif
 #endif
 
 
@@ -195,6 +197,9 @@ const int xwaspy_shift=33; // must be between 32 and 63, reflect in xcas.js and 
 #define COLOR_BLACK 0
 #define COLOR_WHITE 65535
 #endif
+#if defined SDL_KHICAS || defined HPG2
+extern "C" int sdl_pushed; // the screen touched (k_csdk.c): a release, not a move
+#endif
 
 //giac::context * contextptr=0;
 #if defined NUMWORKS_SLOTBFR || defined NUMWORKS_SLOTBEN
@@ -237,7 +242,20 @@ void python_free(){
   python_heap=0;
 }
 
+#if defined NUMWORKS && defined DEVICE
+// .data/.bss at the bottom of the stack (n0*.ld): MicroPython's stack limit kept above them
+extern "C" char _bss_section_end_ram;
+size_t python_stacktop=0; // the stack at console_main, where mp_stack_ctrl_init set MicroPython's top
+#endif
+
 int python_init(int stack_size,int heap_size){
+#if defined NUMWORKS && defined DEVICE
+  if (python_stacktop){
+    const size_t lim=(size_t)&_bss_section_end_ram;
+    if (python_stacktop>lim+8192 && python_stacktop<lim+0x8000 && size_t(stack_size)>python_stacktop-lim-4096)
+      stack_size=python_stacktop-lim-4096; // 4 KB for the frames between MicroPython's checks
+  }
+#endif
 #if 1 // defined NUMWORKS
   python_free();
   python_heap=micropy_init(stack_size,heap_size);
@@ -290,6 +308,10 @@ int micropy_ck_eval(const char *line){
 using namespace std;
 using namespace giac;
 
+#ifdef HPG2 // k_csdk.c (src/k_csdk.h: an older copy, without them)
+extern "C" void (*autosave_handler)(const void *);
+extern "C" const void * autosave_param;
+#endif
 #ifdef HP39
 const int LCD_WIDTH_PX=256;
 const int LCD_HEIGHT_PX=127;
@@ -302,8 +324,36 @@ extern "C" short _amkdir(const char *);
 #undef LCD_WIDTH_PX
 #undef LCD_HEIGHT_PX
 #endif
+#if defined HPG2 && !defined TARGET_ARM // simulators: the width 320 or more (k_csdk.c, --width)
+#define LCD_WIDTH_PX sdk_lcd_width
+#else
 const int LCD_WIDTH_PX=320;
-const int LCD_HEIGHT_PX=222;
+#endif
+const int LCD_HEIGHT_PX_HPG=222; // below the status area
+#if defined HPG2 && !defined TARGET_ARM // simulators: more rows when the virtual keyboard is hidden
+#define LCD_HEIGHT_PX (sdk_lcd_height-18)
+#else
+const int LCD_HEIGHT_PX=LCD_HEIGHT_PX_HPG;
+#endif
+#endif
+#if defined HPG2 && !defined TARGET_ARM // the menu line, lower when the virtual keyboard is hidden
+#define Y205 (LCD_HEIGHT_PX-17)
+#else
+#define Y205 205
+#endif
+#if defined HPG2 && !defined TARGET_ARM
+extern "C" int sdk_keyboard_layout(void); // k_csdk.c
+// family of the virtual keyboard of the simulator: 0 HP Prime, 1 Numworks, 2 Casio, 3 TI
+static int sim_kbd_family(){
+  switch (sdk_keyboard_layout()){
+  case 1: return 1; // KBD_NUMWORKS
+  case 2: case 5: return 2; // KBD_CASIO, KBD_GRAPH90
+  case 3: case 4: return 3; // KBD_TI84, KBD_TI83
+  }
+  return 0;
+}
+#else
+static int sim_kbd_family(){ return 0; }
 #endif
 
 char* fmenu_cfg=0;
@@ -343,6 +393,17 @@ int get_free_memory(){
     lock_alpha();
     return 0;
   }
+#endif
+#ifdef HPG1
+namespace xcas {
+  // touchscreen: in the text area ta_click (not editable), a tap on element i < 8 returns the key
+  // ta_clickkey[i] if not 0 (the help: an example chosen with the finger); ta_y0, ta_y1: the rows
+  // where the elements were drawn (display)
+  static textArea * ta_click=0;
+  static const char * ta_menu=0; // the text area not editable (the help of a command): its F1..F6 (HPG2)
+  static int ta_clickkey[8];
+  static short ta_y0[8],ta_y1[8];
+}
 #endif
 // Numworks Logo commands
 #ifndef NO_NAMESPACE_GIAC
@@ -434,6 +495,20 @@ namespace giac {
         return -1;
       if (key==KEY_CTRL_OK || key==KEY_CTRL_EXE)
         return cur;
+#if defined KEY_MOUSE_PUSH && !defined HP39
+      if (key==KEY_MOUSE_PUSH){ // a char touched: selected, or copied if it was selected; the line EXE: copied
+        const int x=prime_pushx,y=int(prime_pushy)-prime_statusarea-2;
+        const int r=(y-20)/20,c=x/20;
+        if (y>=20 && r>=0 && r<6 && c>=0 && c<16){
+          if (r==row && c==col)
+            return cur;
+          row=r; col=c;
+        }
+        else if (y>=180 && y<200)
+          return cur;
+        continue;
+      }
+#endif
       if (key==KEY_CTRL_LEFT)
         --col;
       if (key==KEY_CTRL_RIGHT)
@@ -447,6 +522,9 @@ namespace giac {
 
   void delete_clipboard(){}
 
+#if defined HPG2 && !defined TARGET_ARM // simulators (PC, web): copy to the system clipboard too
+  extern "C" int sdk_clipboard_set(const char * s); // k_csdk.c
+#endif
   bool clip_pasted=true;
   
   string * clipboard(){
@@ -465,6 +543,9 @@ namespace giac {
       *clipboard()=s;
     else
       *clipboard()+=s;
+#if defined HPG2 && !defined TARGET_ARM
+    sdk_clipboard_set(clipboard()->c_str());
+#endif
 #endif
     clip_pasted=false;
     if (status){
@@ -484,19 +565,20 @@ namespace giac {
 
 
   int print_msg12(const char * msg1,const char * msg2,int textY=40){
-    drawRectangle(0, textY+10, LCD_WIDTH_PX, 44, COLOR_WHITE);
-    drawRectangle(3,textY+10,316,3, COLOR_BLACK);
-    drawRectangle(3,textY+10,3,44, COLOR_BLACK);
-    drawRectangle(316,textY+10,3,44, COLOR_BLACK);
-    drawRectangle(3,textY+54,316,3, COLOR_BLACK);
-    int textX=30;
+    const int x0=LCD_X0; // centered on a wider screen
+    drawRectangle(x0, textY+10, 320, 44, COLOR_WHITE);
+    drawRectangle(x0+3,textY+10,316,3, COLOR_BLACK);
+    drawRectangle(x0+3,textY+10,3,44, COLOR_BLACK);
+    drawRectangle(x0+316,textY+10,3,44, COLOR_BLACK);
+    drawRectangle(x0+3,textY+54,316,3, COLOR_BLACK);
+    int textX=x0+30;
     if (msg1){
       if (strlen(msg1)>=30)
 	os_draw_string_small_(textX,textY+15,msg1);
       else
 	os_draw_string_(textX,textY+15,msg1);
     }
-    textX=10;
+    textX=x0+10;
     textY+=33;
     if (msg2){
       if (strlen(msg2)>=30)
@@ -666,6 +748,7 @@ namespace giac {
     if(menu->selection-1 < menu->scroll)
       menu->scroll = menu->selection -1;
     bool absolute=true;
+    int push_selection=-1; // the selection when the screen was touched
     while(1) {
       // Cursor_SetFlashOff();
       if (menu->selection <=1)
@@ -811,7 +894,9 @@ namespace giac {
       GetKey(&key); // menu touchscreen
       if (key==KEY_MOUSE_PUSH){
 	absolute=true;
+	push_selection=menu->selection; // a tap on the selected item: EXE (below)
       }
+#if defined HPG1 || defined SDL_KHICAS // touchscreen
       if (key==KEY_MOUSE_MOVE){
 	int newx=prime_mousex;
 	int newy=prime_mousey;
@@ -821,6 +906,11 @@ namespace giac {
 	if (absolute && mousedy>-C18 && mousedy<C18){ // about the same position
 	  // absolute, no scroll
 	  int item=(prime_mousey-prime_statusarea+C18/2)/C18-(showtitle?1:0);
+#if defined SDL_KHICAS || defined HPG2
+	  // released on the item already selected when pushed: open it (as EXE)
+	  if (!sdl_pushed && item>=1 && menu->scroll+item==push_selection && push_selection<=menu->numitems && menu->numitems>0)
+	    return KEY_CTRL_EXE;
+#endif
 	  menu->selection=menu->scroll+item;
 	  if (menu->selection>menu->numitems)
 	    menu->selection=menu->numitems;
@@ -846,6 +936,7 @@ namespace giac {
 	}
 	continue;
       }
+#endif
       if (key==KEY_SHUTDOWN)
 	return key;
       if (key==KEY_CTRL_MENU){
@@ -1499,6 +1590,7 @@ namespace giac {
     {"scatterplot(Xlist,Ylist)", 0, "Nuage de points (scatter en Python)", "[1,2,3,4,5],[0,1,3,4,4]", 0, CAT_CATEGORY_STATS| (CAT_CATEGORY_PLOT<<8)},
     {"segment(A,B)", 0, "Segment", "1,2+i", "[1,2,1],[-1,3,2]", CAT_CATEGORY_PROGCMD | (CAT_CATEGORY_2D << 8) | XCAS_ONLY},
     {"seq(expr,var,a,b[,pas])", 0, "Liste de terme general donne.","j^2,j,1,10", "j^2,j,1,10,2", CAT_CATEGORY_LIST | XCAS_ONLY},
+    {"showsteps(calcul)", 0, "Les etapes d'un calcul (derivee, primitive, limite, somme, equation, factorisation) sur un ecran a part (haut/bas : etape precedente/suivante), puis le resultat.", "diff(x^2*sin(x),x)", "integrate(x*exp(x),x)", CAT_CATEGORY_CALCULUS | XCAS_ONLY},
     {"si (test Xcas)", "si  alors  sinon  fsi;", "Test.", "#f(x):=si x>0 alors x; sinon -x; fsi;", 0, CAT_CATEGORY_PROG | XCAS_ONLY},
     {"sign(x)", 0, "Renvoie -1 si x est negatif, 0 si x est nul et 1 si x est positif.", 0, 0, CAT_CATEGORY_REAL | XCAS_ONLY},
     {"similitude(centre,rapport,angle,objet)", 0, "Image de l'objet par similitude", "0,2,pi/2,circle(1,1)", 0, CAT_CATEGORY_2D },
@@ -1910,6 +2002,7 @@ const catalogFunc completeCaten[] = { // list of all functions (including some n
   {"scatterplot(Xlist,Ylist)", 0, "Draws points", "[1,2,3,4,5],[0,1,3,4,4]", 0, CAT_CATEGORY_STATS},
   {"segment(A,B)", 0, "Segment", "1,2+i", "[1,2,1],[-1,3,2]", CAT_CATEGORY_PROGCMD | (CAT_CATEGORY_2D << 8) | XCAS_ONLY},
   {"seq(expr,var,a,b)", 0, "Generates a list from an expression.","j^2,j,1,10", 0, CAT_CATEGORY_PROGCMD},
+  {"showsteps(calculation)", 0, "The steps of a calculation (derivative, antiderivative, limit, sum, equation, factorization) on a screen of their own (up/down: step before/after), then the result.", "diff(x^2*sin(x),x)", "integrate(x*exp(x),x)", CAT_CATEGORY_CALCULUS | XCAS_ONLY},
   //{"si", "si  alors  sinon  fsi;", "Test.", "#f(x):=si x>0 alors x; sinon -x; fsi;// valeur absolue", 0, CAT_CATEGORY_PROG},
   {"sign(x)", 0, "Returns -1 if x is negative, 0 if x is zero and 1 if x is positive.", 0, 0, CAT_CATEGORY_REAL|XCAS_ONLY},
   {"similarity(center,ratio,angle,object)", 0, "Image of object by similarity", "0,2,pi/2,circle(1,1)", 0, CAT_CATEGORY_2D },
@@ -2040,9 +2133,20 @@ const catalogFunc completeCaten[] = { // list of all functions (including some n
     menuitems[CAT_CATEGORY_3D].text = (char*)((lang==1)?"3D (()":"3D (()");
     menuitems[CAT_CATEGORY_LOGO].text = (char*)((lang==1)?"Tortue ())":"Turtle ())");
   
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+    // the assistant first (a theme, a command, its arguments in a form: the command made)
+    const int wiz=xcas::wizard_available() && !preselect?1:0;
+    MenuItem allitems[CAT_CATEGORY_LOGO+2];
+    allitems[0].text=(char *)"Assistant";
+    for (int i=0;i<=CAT_CATEGORY_LOGO;++i)
+      allitems[i+wiz]=menuitems[i];
+#else
+    const int wiz=0;
+    MenuItem * allitems=menuitems;
+#endif
     Menu menu;
-    menu.items=menuitems;
-    menu.numitems=sizeof(menuitems)/sizeof(MenuItem);
+    menu.items=allitems;
+    menu.numitems=CAT_CATEGORY_LOGO+1+wiz;
     menu.height=MENUHEIGHT;
     menu.scrollout=1;
     menu.title = (char*)((lang==1)?"Liste de commandes":"Commands list");
@@ -2052,13 +2156,28 @@ const catalogFunc completeCaten[] = { // list of all functions (including some n
         menu.selection=preselect;
       else {
         if (menupos>0)
-          menu.selection=menupos;
+          menu.selection=menupos+wiz;
+#if defined HPG2
+        displaymenu("      |      |      |      |      |      ",65055); // (no F1..F6 here: not the console's)
+#endif
         int sres = doMenu(&menu);
         if (sres != MENU_RETURN_SELECTION && sres!=KEY_CTRL_EXE)
           return 0;
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+        if (wiz && menu.selection==1){ // the assistant: its command
+          std::string cmd;
+          if (xcas::wizard_command(cmd,contextptr)==1){
+            strncpy(insertText,cmd.c_str(),511);
+            insertText[511]=0;
+            return 1;
+          }
+          continue;
+        }
+#endif
       }
+      const int cat=preselect?menu.selection-1:menu.selection-1-wiz;
       // puts("catalog 3");
-      if(doCatalogMenu(insertText, menuitems[menu.selection-1].text, menu.selection-1,contextptr)) 
+      if(doCatalogMenu(insertText, menuitems[cat].text, cat,contextptr)) 
         return 1;
       if (preselect)
         return 0;
@@ -2107,7 +2226,7 @@ const catalogFunc completeCaten[] = { // list of all functions (including some n
     return r;
   }
 
-#if 0 // def NUMWORKS
+#ifdef NUMWORKS // the full catalog (more than 1500 items) on the heap, not on the stack
 #define MENUITEM_MALLOC
 #endif
 
@@ -4703,6 +4822,10 @@ string longhelp(const char * s){
     int l=strlen(cmdline);
     char buf[l+1];
     strcpy(buf,cmdline);
+    if (l>=2 && buf[l-2]=='(' && buf[l-1]==')'){ // f(): the help of f (its () replaced)
+      buf[--l]=0;
+      ++back;
+    }
     bool openpar=l && buf[l-1]=='(';
     if (openpar){
       buf[l-1]=0;
@@ -4889,8 +5012,15 @@ string longhelp(const char * s){
         else
           elem.pop_back();
       }
+#ifdef HPG1
+      xcas::ta_click=&text; // a tap on an example: as 1 or 2
+      memset(xcas::ta_clickkey,0,sizeof(xcas::ta_clickkey));
+      xcas::ta_clickkey[3]='1';
+      xcas::ta_clickkey[4]='2';
+#endif
       exec=doTextArea(&text,contextptr);
 #ifdef HPG1
+      xcas::ta_click=0;
       if (exec==KEY_CTRL_EXE)
 	exec=MENU_RETURN_SELECTION;
       if (exec=='1' || exec=='y')
@@ -4903,8 +5033,8 @@ string longhelp(const char * s){
       if (exec=='\t' || exec==KEY_CHAR_EXPN10 || exec==KEY_CTRL_SETUP){
         string url=fourier_url;
         url += "giac/doc";
-        url += (lang==1?"/fr/cascmd_fr/":"en/cascmd_en/")+longhelp(elem[0].s.c_str());
-        xcas::QRdisp(url.c_str(),(string("Xcas doc qrcode ")+elem[0].s).c_str());
+        url += (lang==1?"/fr/cascmd_fr/":"/en/cascmd_en/")+longhelp(elem[0].s.c_str());
+        xcas::doc_show(url,elem[0].s);
       }
 #endif
     }
@@ -4967,9 +5097,7 @@ string longhelp(const char * s){
       const int CAT_COMPLETE_COUNT=((lang==1)?CAT_COMPLETE_COUNT_FR:CAT_COMPLETE_COUNT_EN);
       int nitems = isall? allcmds:(isopt?allopts:CAT_COMPLETE_COUNT);
 #ifdef MENUITEM_MALLOC
-      int memsize=sizeof(MenuItem)*nitems;
-      *logptr(contextptr) << "malloc " << memsize << ' ' << (size_t) &memsize << '\n';
-      MenuItem *menuitems=(MenuItem *) malloc(memsize);
+      MenuItem *menuitems=(MenuItem *) calloc(nitems,sizeof(MenuItem)); // 0: MENUITEM_NORMAL, MENUITEM_VALUE_NONE
       if (!menuitems)
         return 0;
 #else
@@ -5050,6 +5178,9 @@ string longhelp(const char * s){
 	drawRectangle(0,200,LCD_WIDTH_PX,22,SDK_WHITE);
 #ifdef NSPIRE_NEWLIB
 	PrintMini7(0,200,(category==CAT_CATEGORY_ALL?"menu: help | ret: ex1 | tab: ex2 | calc: QRcode":"menu: help | ret: ex1 | tab: ex2 | calc: QRcode"),4,33333,SDK_WHITE,false);
+#elif defined HPG2 // the legends of F1..F6 (a click there: its key)
+	drawRectangle(0,0,LCD_WIDTH_PX,LCD_HEIGHT_PX-18,SDK_WHITE); // (the list of the categories: not left below)
+	displaymenu(lang==1?"entrer| ex1  | ex2  |      | doc  | aide ":"input | ex1  | ex2  |      | doc  | help ",65055);
 #elif defined HPG1
 	PrintMini7(0,200,"input | ex1 | ex2 |     |  QR  | help  ",4,33333,SDK_WHITE,false);
 #else
@@ -5079,8 +5210,8 @@ string longhelp(const char * s){
           const char * fcmdname=menuitems[menu.selection-1].text;
           string url=fourier_url;
           url += "giac/doc";
-          url += (lang==1?"/fr/cascmd_fr/":"en/cascmd_en/")+longhelp(fcmdname);
-          xcas::QRdisp(url.c_str(),(string("Xcas doc qrcode ")+fcmdname).c_str());
+          url += (lang==1?"/fr/cascmd_fr/":"/en/cascmd_en/")+longhelp(fcmdname);
+          xcas::doc_show(url,fcmdname);
         }
 #endif
 	if (sres == KEY_CTRL_CATALOG || sres==KEY_BOOK || sres==KEY_CTRL_F6) {
@@ -5196,13 +5327,29 @@ string longhelp(const char * s){
 	    else
 	      elem.pop_back();
 	  }
+#ifdef HPG1
+	  xcas::ta_click=&text; // a tap on an example: as EXE or Ans
+	  memset(xcas::ta_clickkey,0,sizeof(xcas::ta_clickkey));
+	  xcas::ta_clickkey[2]=KEY_CTRL_EXE;
+	  xcas::ta_clickkey[3]=KEY_CHAR_ANS;
+#endif
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+	  xcas::ta_menu=lang==1?"entrer| ex1  | ex2  |      | doc  |retour":"input | ex1  | ex2  |      | doc  | back ";
+#endif
 	  sres=doTextArea(&text,contextptr);
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+	  xcas::ta_menu=0;
+#endif
+#ifdef HPG1
+	  xcas::ta_click=0;
+#endif
 #ifdef QRHELP
           if (sres==KEY_CHAR_EXPN10 || sres==KEY_CTRL_SETUP){
             string url=fourier_url;
             url += "giac/doc";
-            url += (lang==1?"/fr/cascmd_fr/":"en/cascmd_en/")+longhelp(elem[0].s.c_str());
-            xcas::QRdisp(url.c_str(),(string("Xcas doc qrcode ")+elem[0].s).c_str());
+            const std::string nm=elem[0].s.substr(0,elem[0].s.find(' ')); // (without " (Xcas only)")
+            url += (lang==1?"/fr/cascmd_fr/":"/en/cascmd_en/")+longhelp(nm.c_str());
+            xcas::doc_show(url,nm);
           }
 #endif
 	}
@@ -5268,6 +5415,9 @@ string longhelp(const char * s){
 	  return 1;
 	}
       }
+#ifdef MENUITEM_MALLOC
+      free(menuitems);
+#endif
       title="CATALOG";
       category=0;
     } // end endless for
@@ -5515,6 +5665,52 @@ string longhelp(const char * s){
     return v[smallmenu.selection-1];
   }
   
+#ifdef KEY_CTRL_TRIG
+  // TI-83 Premium CE trig key: a small menu at the bottom right (cyan on black), 0 if cancelled
+  const char * trig_menu(){
+    static const char * items[6]={"sin(","cos(","tan(","asin(","acos(","atan("};
+    const int w=72,ih=14,h=6*ih+4,x0=LCD_WIDTH_PX-w,y0=Y205-h; // above the menu line
+    int sel=0;
+    for (;;){
+      drawRectangle(x0,y0,w,h,SDK_BLACK);
+      for (int i=0;i<6;++i){
+        char buf[16];
+        sprintf(buf,"%d:%s",i+1,items[i]);
+        buf[strlen(buf)-1]=0; // no (
+        const int fg=i==sel?SDK_BLACK:COLOR_CYAN,bg=i==sel?COLOR_CYAN:SDK_BLACK;
+        drawRectangle(x0+2,y0+2+i*ih,w-4,ih,bg);
+        os_draw_string_small(x0+4,y0+3+i*ih,fg,bg,buf,false);
+      }
+      int key;
+      GetKey(&key);
+      if (key>='1' && key<='6')
+        return items[key-'1'];
+      if (key==KEY_CTRL_UP)
+        sel=(sel+5)%6;
+      else if (key==KEY_CTRL_DOWN)
+        sel=(sel+1)%6;
+      else if (key==KEY_CTRL_EXE || key==KEY_CTRL_OK)
+        return items[sel];
+      else if (key==KEY_MOUSE_PUSH){
+        const int mx=prime_mousex,my=prime_mousey-prime_statusarea;
+        wait_key_released(1000);
+        if (mx>=x0 && my>=y0+2 && my<y0+2+6*ih)
+          return items[(my-y0-2)/ih];
+        return 0;
+      }
+      else if (key==KEY_CTRL_EXIT || key==KEY_CTRL_AC || key==KEY_SHUTDOWN || key==KEY_CTRL_TRIG)
+        return 0;
+    }
+  }
+#endif
+
+#if defined HPG2 && !defined TARGET_ARM
+#ifndef KEY_HW_TEXT
+#define KEY_HW_TEXT 31130 // k_csdk.h: a text written in the handwriting band of the simulators
+#endif
+
+  extern "C" const char * sdk_hw_text(void);
+#endif
   const char * keytostring(int key,int keyflag,bool py,const giac::context * contextptr){
     const int textsize=512;
     static char text[textsize];
@@ -5524,6 +5720,10 @@ string longhelp(const char * s){
       return text;
     }
     switch (key){
+#if defined HPG2 && !defined TARGET_ARM
+    case KEY_AFFECT: // shift -> of the Casio keyboard of the simulators
+      return ":=";
+#endif
     case KEY_CHAR_PLUS:
       return "+";
     case KEY_CHAR_MINUS:
@@ -5549,8 +5749,8 @@ string longhelp(const char * s){
 #ifndef NUMWORKS
     case KEY_CHAR_CUBEROOT:
       return py?"**(1/3)":"^(1/3)";
-    case KEY_CHAR_THETA:
-      return "arg(";
+    case KEY_CHAR_THETA: // the theta key (Casio: ALPHA ^, TI: ALPHA 3): the variable theta (polar), as on the calculators
+      return "theta";
     case KEY_CHAR_VALR:
       return "abs(";
     case KEY_CHAR_ANGLE:
@@ -5651,6 +5851,16 @@ string longhelp(const char * s){
       if(showCatalog(text,20,contextptr))
 	return text;
       return "";
+#ifdef KEY_CTRL_TRIG
+    case KEY_CTRL_TRIG: { // TI-83 Premium CE trig key: sin cos tan asin acos atan
+      const char * t=trig_menu();
+      return t?t:"";
+    }
+    case KEY_CTRL_SOLVE: // TI-83 Premium CE resol key: solve commands
+      if(showCatalog(text,CAT_CATEGORY_SOLVE+1,0,contextptr))
+	return text;
+      return "";
+#endif
     case KEY_CTRL_PASTE:
       return paste_clipboard();
     case KEY_CHAR_DQUATE:
@@ -5659,6 +5869,10 @@ string longhelp(const char * s){
       return "factor(";
     case KEY_CHAR_NORMAL:
       return "normal(";
+#ifdef KEY_HW_TEXT
+    case KEY_HW_TEXT: // handwriting band of the simulators: integrate(, sum(
+      return sdk_hw_text();
+#endif
     }
     return 0;
   }
@@ -5730,6 +5944,7 @@ string longhelp(const char * s){
       if (key==KEY_MOUSE_PUSH){
 	continue;
       }
+#if defined HPG1 || defined SDL_KHICAS // touchscreen
       if (key==KEY_MOUSE_MOVE){
 	int newx=prime_mousex;
 	int newy=prime_mousey;
@@ -5746,6 +5961,7 @@ string longhelp(const char * s){
         if (beg<0) beg=0;
         continue;        
       } // MOUSE_MOVE
+#endif
       // if (!giac::freeze) set_xcas_status();    
       if (key==KEY_CTRL_EXE || key==KEY_CTRL_OK || key==KEY_CHAR_CR){
         reset_kbd();
@@ -10351,8 +10567,8 @@ namespace xcas {
     }
     bool do_ortho=ortho;
     if (!do_ortho){
-      double w=LCD_WIDTH_PX;
-      double h=LCD_HEIGHT_PX-STATUS_AREA_PX;
+      double w=pix_w();
+      double h=pix_h();
       double window_w=window_xmax-window_xmin,window_h=window_ymax-window_ymin;
       double tst=h/w*window_w/window_h;
       double tst2=(window_xmax-window_zmin)/window_h;
@@ -10369,8 +10585,8 @@ namespace xcas {
 
   void Graph2d::orthonormalize(bool doupdate){
     // Center of the directions, orthonormalize
-    double w=LCD_WIDTH_PX;
-    double h=LCD_HEIGHT_PX-STATUS_AREA_PX;
+    double w=pix_w();
+    double h=pix_h();
     double window_w=window_xmax-window_xmin,window_h=window_ymax-window_ymin;
     if (is3d){
       double window_xcenter=(window_xmin+window_xmax)/2;
@@ -10413,8 +10629,8 @@ namespace xcas {
       z_scale=(LCD_HEIGHT_PX-STATUS_AREA_PX)/(window_zmax-window_zmin);    
     }
     else {
-      x_scale=LCD_WIDTH_PX/(window_xmax-window_xmin);    
-      y_scale=(LCD_HEIGHT_PX-STATUS_AREA_PX)/(window_ymax-window_ymin);    
+      x_scale=pix_w()/(window_xmax-window_xmin);    
+      y_scale=pix_h()/(window_ymax-window_ymin);    
     }
   }
 
@@ -11098,7 +11314,7 @@ namespace xcas {
     if (g._SYMBptr->feuille.type!=_VECT)
       return;
     vecteur f=*g._SYMBptr->feuille._VECTptr;
-    int mxw=LCD_WIDTH_PX,myw=LCD_HEIGHT_PX-STATUS_AREA_PX;
+    int mxw=Mon_image.pix_w(),myw=Mon_image.pix_h();
     double i0,j0,i0save,j0save,i1,j1;
     int fs=f.size();
     if (fs>=4 && s==at_parameter && f[0].type==_IDNT){
@@ -11501,19 +11717,19 @@ namespace xcas {
 
   bool Graph2d::find_dxdy(double & dx, double & dy) const {
     double xmin=window_xmin,xmax=window_xmax;
-    int hp=LCD_WIDTH_PX-1;
+    int hp=pix_w()-1;
     dx=(xmax-xmin)/hp;
     double ymin=window_ymin,ymax=window_ymax;
-    int vp=LCD_HEIGHT_PX-1;
+    int vp=pix_h()-1;
     dy=(ymax-ymin)/vp;
     return abs(dx-dy) < 0.000001;
   }
 
   void Graph2d::find_xy(double i,double j,double & x,double & y) const {
     double xmin=window_xmin,xmax=window_xmax;
-    x=xmin+i*(xmax-xmin)/LCD_WIDTH_PX;
+    x=xmin+i*(xmax-xmin)/pix_w();
     double ymin=window_ymin,ymax=window_ymax;
-    y=ymax-j*(ymax-ymin)/LCD_HEIGHT_PX;
+    y=ymax-j*(ymax-ymin)/pix_h();
   }
 
   void Graph2d::round_xy(double & x, double & y) const {
@@ -11610,10 +11826,10 @@ namespace xcas {
 	else
 	  os_draw_string_small_(LCD_WIDTH_PX-fl_width(s),0,s);	  
 	if (!tracemode_disp.empty())
-	  fltk_draw(*this,tracemode_disp,x_scale,y_scale,0,0,LCD_WIDTH_PX,LCD_HEIGHT_PX,contextptr);
+	  fltk_draw(*this,tracemode_disp,x_scale,y_scale,0,0,pix_w(),pix_h(),contextptr);
       }
       else
-	os_draw_string_small_(LCD_WIDTH_PX-fl_width(s),LCD_HEIGHT_PX-14,s);
+	os_draw_string_small_(LCD_WIDTH_PX-fl_width(s),pix_h()-14,s);
     }
     if (mode && title.size()<100 && (!title.empty() || !is_zero(title_tmp))){
       std::string mytitle;
@@ -11629,7 +11845,7 @@ namespace xcas {
 	int dt=int(fl_width(mytitle.c_str()));
 	if (dt>LCD_WIDTH_PX)
 	  dt=LCD_WIDTH_PX;
-	os_draw_string_small_((LCD_WIDTH_PX-dt)/2,LCD_HEIGHT_PX-14,mytitle.c_str());
+	os_draw_string_small_((LCD_WIDTH_PX-dt)/2,pix_h()-14,mytitle.c_str());
       }
     }
     if (hp || tracemode){ // draw cursor at current_i,current_j
@@ -11688,7 +11904,9 @@ namespace xcas {
     if (hp) history_plot(contextptr).clear();
 #ifndef BW
     if (is3d){
-      if (lang==1)
+      if (sim_kbd_family()==2) // simulator, Casio keyboard: F1 (as on the calculator)
+        statuslinemsg(lang==1?"F1: aide":"F1: help");
+      else if (lang==1)
         statuslinemsg("Toolbox: aide");
       else
         statuslinemsg("Toolbox: help");
@@ -12049,7 +12267,7 @@ namespace xcas {
 #endif //BW
     int save_clip_ymin=clip_ymin;
     clip_ymin=STATUS_AREA_PX;
-    int horizontal_pixels=LCD_WIDTH_PX,vertical_pixels=LCD_HEIGHT_PX-STATUS_AREA_PX,deltax=0,deltay=STATUS_AREA_PX,clip_x=0,clip_y=0,clip_w=horizontal_pixels,clip_h=vertical_pixels;
+    int horizontal_pixels=pix_w(),vertical_pixels=pix_h(),deltax=0,deltay=STATUS_AREA_PX,clip_x=0,clip_y=0,clip_w=horizontal_pixels,clip_h=vertical_pixels;
     drawRectangle(0, STATUS_AREA_PX, horizontal_pixels, vertical_pixels,COLOR_WHITE);
     // Draw axis
     double I0,J0;
@@ -12644,7 +12862,56 @@ namespace xcas {
     
   }  
   
+  // check_do_graph asks for a thumbnail of the graph as it is when the user leaves it
+  // (mathinput_glue.cc), for the history; kept in mi_graph_thumb (malloc'ed)
+  bool mi_graph_thumb_req=false;
+  char * mi_graph_thumb=0;
+  static bool mi_graph_thumb_done=false; // (displaygraph_: a 2D graph, drawn at the thumbnail's size)
+  int displaygraph_(const giac::gen & ge,const gen & gs,GIAC_CONTEXT);
   int displaygraph(const giac::gen & ge,const gen & gs,GIAC_CONTEXT){
+    mi_graph_thumb_done=false;
+    int r=displaygraph_(ge,gs,contextptr);
+    if (mi_graph_thumb_req && r!=KEY_SHUTDOWN && !mi_graph_thumb_done){
+      free(mi_graph_thumb);
+      mi_graph_thumb=mi_thumb_capture(); // (3D) the middle of the screen, nothing drawn again
+    }
+    return r;
+  }
+  // the thumbnail of graph gr for the history: drawn again at the thumbnail's size (the window as
+  // the user left it, orthonormal kept orthonormal at the thumbnail's ratio), its graduations in
+  // their normal font, read a pixel for a pixel
+  static char * graph_thumb(Graph2d & gr){
+    const int W=mi_thumb_w(),H=mi_thumb_h();
+    const double xmin=gr.window_xmin,xmax=gr.window_xmax,ymin=gr.window_ymin,ymax=gr.window_ymax;
+    const double xs=std::abs(gr.x_scale),ys=std::abs(gr.y_scale);
+    const bool ortho=xs>0 && ys>0 && std::abs(xs-ys)<=0.02*std::max(xs,ys);
+    const int tm=gr.tracemode;
+    xcas::textArea * hp=gr.hp;
+    gr.view_w=W;
+    gr.view_h=H;
+    if (ortho)
+      gr.orthonormalize(false);
+    gr.update_scales();
+    gr.tracemode=0; // (no trace, no title: the decorations)
+    gr.hp=0;
+    // the graph left with Esc, the key still down: giac's evaluations (the graduations, the origin)
+    // would be interrupted (control_c: back_key_pressed), the axes misplaced; the key released
+    // first (a second at most), the interruption forgotten
+    for (int i=0;i<100 && back_key_pressed();++i)
+      wait_1ms(10);
+    sdk_ctrl_c=0;
+    ctrl_c=interrupted=kbd_interrupted=false;
+    gr.draw();
+    ctrl_c=interrupted=kbd_interrupted=false;
+    char * th=mi_thumb_capture_rect(W,H);
+    gr.view_w=gr.view_h=0;
+    gr.window_xmin=xmin; gr.window_xmax=xmax; gr.window_ymin=ymin; gr.window_ymax=ymax;
+    gr.tracemode=tm;
+    gr.hp=hp;
+    gr.update_scales();
+    return th;
+  }
+  int displaygraph_(const giac::gen & ge,const gen & gs,GIAC_CONTEXT){
     // graph display
     //if (aborttimer > 0) { Timer_Stop(aborttimer); Timer_Deinstall(aborttimer);}
     xcas::Graph2d gr(ge,contextptr);
@@ -12693,7 +12960,13 @@ namespace xcas {
 	}
       }
     }
-    return gr.ui();
+    int r=gr.ui();
+    if (mi_graph_thumb_req && r!=KEY_SHUTDOWN && !gr.is3d){
+      free(mi_graph_thumb);
+      mi_graph_thumb=graph_thumb(gr);
+      mi_graph_thumb_done=true;
+    }
+    return r;
   }
 
   vecteur Graph2d::get_current_animation() const {
@@ -12836,8 +13109,8 @@ namespace xcas {
     }
     else {
       z=k;
-      x=window_xmin+i*(window_xmax-window_xmin)/LCD_WIDTH_PX;
-      y=window_ymax-j*(window_ymax-window_ymin)/LCD_HEIGHT_PX;
+      x=window_xmin+i*(window_xmax-window_xmin)/pix_w();
+      y=window_ymax-j*(window_ymax-window_ymin)/pix_h();
     }
   }
 
@@ -14067,6 +14340,13 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
     text.title = (char*)((lang==1)?"Aide":"Help");
     text.allowF1=false;
     text.python=false;
+    if (sim_kbd_family()==2){ // simulator, Casio keyboard: its keys (F1..F6, EXE, EXIT)
+      add(&text,lang==1?
+          "F1: cette aide\nF2: info courbe, objet\nF3: tangente, pente\nF4: normale (graphe), change le mode (geometrie)\nF5: cercle osculateur\nF6: menu (fenetre, zoom, sauvegarde...)\nXthT: etude courbe\nhaut/bas/droit/gauche: deplace pointeur ou change point de vue\nalpha-haut/bas/droit/gauche: modifie fenetre\ny^x ou e^x: trace 3d precis\nEXIT: quitte ou interrompt le trace 3d en cours\n( et ): modifie le rendu des surfaces raides 3d\n0: surfaces cachees 3d ON/OFF\n.: remplissage surface 3d raide ON/OFF\n5 reset 3d view\n7,8,9,1,2,3: deplacement 3d\n\nGeometrie\nF4: change le mode\nLe mode repere (shift F1) permet de changer le point de vue\nLe mode pointeur (shift F2) permet de bouger un objet et les objets dependants avec EXE et les touches de deplacement\nPoint (shift F3), cercle (shift F4), triangle (shift F5), les autres modes (F4) permettent de creer des objets\nEXIT: permet de passer en vue symbolique et de creer/modifier des objets par des commandes, taper EXE pour revenir en vue graphique\n4,6: modifie la profondeur du clic":
+          "F1: this help\nF2: curve, object info\nF3: tangent, slope\nF4: normal (graph), change mode (geometry)\nF5: osculating circle\nF6: menu (window, zoom, save...)\nXthT: curve study\nup/down/right/left: move pointer or modify viewpoint\nalpha-up/down/right/left: move window\nEXIT: leave or interrupt 3d rendering\ny^x or e^x: precise 3d\n( and ): modify stiff surfaces 3d rendering\n0: hidden 3d surfaces ON/OFF\n.: fill stiff 3d surfaces ON/OFF\n5 reset 3d view\n7,8,9,1,2,3: move 3d view\n\nGeometry\nF4: change geometry mode\nFrame mode (shift F1): modify viewpoint\nPointer mode (shift F2): select an object and move it with EXE and cursor keys\nPoint (shift F3), circle (shift F4), triangle (shift F5), other modes (F4): create an object\nEXIT: go to symbolic view where you can create/modify objects with commands, press EXE to go back to graphic view\n4,6: modify the depth of the click");
+      doTextArea(&text,contextptr);
+      return;
+    }
     add(&text,lang==1?
 	"x,n,t ou tab: etude courbe\nshift-2: info courbe\nshift-3: tangente, pente\nshift-4: normale\nshift-5: cercle osculateur\nshift-7: infos courbe on/off\nhaut/bas/droit/gauche: deplace pointeur ou change point de vue\nalpha-haut/bas/droit/gauche: modifie fenetre\ny^x ou e^x: trace 3d precis\nEsc/Back: quitte ou interrompt le trace 3d en cours\n( et ): modifie le rendu des surfaces raides 3d\n0: surfaces cachees 3d ON/OFF\n.: remplissage surface 3d raide ON/OFF\n5 reset 3d view\n7,8,9,1,2,3: deplacement 3d\n\nGeometrie\nToolbox: change le mode\nLe mode repere (shift 7) permet de changer le point de vue\nLe mode pointeur (shift 8) permet de bouger un objet et les objets dependants avec enter/OK et les touches de deplacement\nLes autres modes permettent de creer des objets\nEsc/Back: permet de passer en vue symbolique et de creer/modifier des objets par des commandes, taper enter/OK pour revenir en vue graphique\n4,6: modifie la profondeur du clic":
 	"x,n,t or tab: curve study\nshift-2: curve info\nshift-3: tangent, slope\nshift-4: normal\nshift-5: osculating circle\nshift-7: curve infos on/off\nup/down/right/left: move pointer or modify viewpoint\nalpha-up/down/right/left: move window\nEsc/Back: leave or interrupt 3d rendering\ny^x or e^x: precise 3d\n( and ): modify stiff surfaces 3d rendering\n0: hidden 3d surfaces ON/OFF\n.: fill stiff 3d surfacesON/OFF\n5 reset 3d view\n7,8,9,1,2,3: move 3d view\n\nGeometry\nToolbox: change geometry mode\nFrame mode (shift F1): modify viewpoint\nPointer mode (shift F2): select an object and move it with enter/OK and cursor keys\nOther modes: create an object\nEsc/Back: go to symbolic view where you can create/modify objects with commands, press enter/OK to go back to graphic view");
@@ -14218,7 +14498,28 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
       tracemode_set(choix-1);
   }
 
+  // an error of giac in the graph or the geometry (with exceptions, wasm: an interrupt, Esc of the
+  // PC keyboard still down during the evaluation after EXIT in pointer mode) caught here, the
+  // graph shown again (it left the application: a crash, an uncaught exception)
   int Graph2d::ui(){
+#ifdef NO_STDEXCEPT
+    return ui_();
+#else
+    for (;;){
+      try {
+        return ui_();
+      }
+      catch (std::runtime_error & e){
+        giac::ctrl_c=giac::interrupted=false;
+        sdk_ctrl_c=kbd_interrupted=false;
+        moving=moving_frame=moving_param=pushed=false;
+        update_g();
+      }
+    }
+#endif
+  }
+
+  int Graph2d::ui_(){
     Graph2d & gr=*this;
     if (!hp && 
         gr.symbolic_instructions.size()==1 &&
@@ -14252,7 +14553,10 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
 #if defined NUMWORKS_SLOTB || defined NUMWORKS_SLOTAB
       DefineStatusMessage((char*)"shift-1: help|-EXE: menu|back: quit", 1, 0, 0);
 #elif defined HPG1
-      DefineStatusMessage((char*)"Toolbox/help/menu|ESC: quit", 1, 0, 0);
+      if (sim_kbd_family()==2) // simulator, Casio keyboard
+        DefineStatusMessage((char*)(lang==1?"F1:aide F6:menu EXIT:quitter":"F1:help F6:menu EXIT:quit"), 1, 0, 0);
+      else
+        DefineStatusMessage((char*)"Toolbox/help/menu|ESC: quit", 1, 0, 0);
 #else
       DefineStatusMessage((char*)"shift-1: help, home: menu, back: quit", 1, 0, 0);
 #endif
@@ -14267,7 +14571,7 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
         gr.draw();
       if (hp){
 #ifdef HPG1
-        string msg=hp->filename+":"+(mode==255?" Frame. Toolbox":modestr);
+        string msg=hp->filename+":"+(mode==255?(sim_kbd_family()==2?(lang==1?" Frame. F1:aide F4:mode F6:menu":" Frame. F1:help F4:mode F6:menu"):" Frame. Toolbox"):modestr);
 #else
         string msg=hp->filename+":"+(mode==255?" Frame. Shift-1: help":modestr);
 #endif
@@ -14354,7 +14658,10 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
 	    if (gr.precision>9) gr.precision=9;
 	    while (1){
 	      gr.q=quaternion_double(0,mousedx,0)*gr.q; // + left - right
-	      gr.q=rotation_2_quaternion_double(0.707,0.707,0,mousedy)*gr.q;// + up - down
+	      // the finger down: the top comes down (the surface follows the finger, as horizontally): a
+	      // rotation around the screen's horizontal axis, (-1,1,0) in the view ((1,1,0) points to the
+	      // viewer: the top moved sideways, a roll)
+	      gr.q=rotation_2_quaternion_double(-0.707,0.707,0,mousedy)*gr.q;
 	      gr.update_rotation();
 	      gr.draw();
 	      gr.must_redraw=gr.solid3d;
@@ -14409,6 +14716,8 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
         tracemode_set();
         continue;
       }
+      if (hp && key==KEY_CTRL_F4 && sim_kbd_family()==2)
+        key=KEY_CTRL_CATALOG; // simulator, Casio keyboard: F4, the modes of the geometry (as on the calculator)
       if (key==KEY_CTRL_F4){
         if (tracemode & 4)
           tracemode &= ~4;
@@ -14518,7 +14827,7 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
           lang==1?"Mode repere":"Frame mode", // 0
           lang==1?"Pointeur":"Pointer",
           lang==1?"Point":"Point", // 2
-          is3d?"Sphere":"Circle",
+          is3d?"Sphere":(lang==1?"Cercle":"Circle"),
           lang==1?"Triangle":"Triangle", // 4
           lang==1?"Points":"Points",
           lang==1?"Droites, plans":"Lines, planes", // 6
@@ -15075,7 +15384,7 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
             //normalize(X,Y,Z);
             //gr.q=rotation_2_quaternion_double(X,Y,Z,15)*gr.q;
             //gr.q=quaternion_double(15,0,15)*gr.q;
-            gr.q=rotation_2_quaternion_double(0.707,0.707,0,15)*gr.q;// quaternion_double(15,0,0)*gr.q;
+            gr.q=rotation_2_quaternion_double(-0.707,0.707,0,15)*gr.q; // (the screen's horizontal axis, as the finger)
             gr.update_rotation();
             gr.draw();
             gr.must_redraw=gr.solid3d;
@@ -15135,7 +15444,7 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
             //normalize(X,Y,Z);
             //gr.q=rotation_2_quaternion_double(X,Y,Z,-15)*gr.q;
             // gr.q=quaternion_double(-15,0,-15)*gr.q;
-            gr.q=rotation_2_quaternion_double(0.707,0.707,0,-15)*gr.q; // quaternion_double(-15,0,0)*gr.q;
+            gr.q=rotation_2_quaternion_double(-0.707,0.707,0,-15)*gr.q; // (the screen's horizontal axis, as the finger)
             gr.update_rotation();
             gr.draw();
             gr.must_redraw=gr.solid3d;
@@ -15577,8 +15886,8 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
       PrintMini(0,114,menu.c_str(),4);
 #else
       menu += "|3 undo|4 edt|5 +-|6 approx";
-      drawRectangle(0,205,LCD_WIDTH_PX,17,22222);
-      PrintMiniMini(0,205,menu.c_str(),0,SDK_BLACK,22222);
+      drawRectangle(0,Y205,LCD_WIDTH_PX,17,22222);
+      PrintMiniMini(0,Y205,menu.c_str(),0,SDK_BLACK,22222);
 #endif
       //draw_menu(2);
       clip_ymin=save_clip_ymin;
@@ -15592,7 +15901,18 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
 #ifdef HPG1 // console touchscreen
       statuslinemsg("Esc: exit, Enter: OK");
       set_xcas_status();
-      key=menu_getkey(1,"algb | calc | undo | edit |  +-  | evalf","matr | cplx | arit | edit | real | poly","list | prog | color|     | misc | geom",22222);
+	{
+	  const int kfam=sim_kbd_family();
+	  string m0="algb | calc | undo | edit |  +-  | evalf",m1="matr | cplx | arit | edit | real | poly",m2="list | prog | color|     | misc | geom";
+	  if (kfam==1) // Numworks: the help line
+	    m0=m1=m2=menu;
+	  if (kfam==3){ // TI: 5 F-keys
+	    m0=m0.substr(0,m0.rfind('|'));
+	    m1=m1.substr(0,m1.rfind('|'));
+	    m2=m2.substr(0,m2.rfind('|'));
+	  }
+	  key=menu_getkey(1,m0.c_str(),m1.c_str(),m2.c_str(),22222);
+	}
       if (key==KEY_CTRL_VIEW) key=KEY_CTRL_F4;
       // if (key!=KEY_MOUSE_PUSH) Printf("\fk=%i dx=%i+%i dy=%i+%i\n",key,dx,prime_mousex-prime_pushx,dy,prime_mousey-prime_pushy); OSSleep(1000); 
       if (key==KEY_MOUSE_MOVE){
@@ -16254,6 +16574,13 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
     Console_FMenu_Init(contextptr);
   }
 
+#if defined HPG2 && !defined __EMSCRIPTEN__ // (the native app, the calculator)
+  struct do_run_work { gen g,ge; const context * contextptr; };
+  static void do_run_worker(void * p){ // (sdk_run_worker's thread)
+    do_run_work * w=(do_run_work *)p;
+    w->ge=protecteval(w->g,1,w->contextptr);
+  }
+#endif
   void do_run(const char * s,gen & g,gen & ge,const context * & contextptr){
     warn_nr=true;
     sdk_ctrl_c=0;
@@ -16286,7 +16613,25 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
     giac::freeze=false;
     // execution_in_progress = 1;
     set_abort();
+#if defined HPG2 && !defined __EMSCRIPTEN__ // (the native app, the calculator)
+    { // in a thread of its own (k_csdk.c): AC/ON a break request, shift AC/ON cancels it
+      do_run_work w;
+      w.g=equaltosto(g,contextptr);
+      w.contextptr=contextptr;
+      const int k=sdk_run_worker(do_run_worker,&w);
+      ge=w.ge;
+      if (k){
+        clear_abort();
+        sdk_ctrl_c=esc_flag=ctrl_c=interrupted=kbd_interrupted=false;
+        ge=string2gen(lang==1?"Calcul arrete de force":"Computation killed",false);
+        if (k==1)
+          confirm(lang==1?"Arret force: sauvegardez,":"Killed: save the session,",lang==1?"quittez et relancez KhiCAS":"quit and start KhiCAS again");
+        return;
+      }
+    }
+#else
     ge=protecteval(equaltosto(g,contextptr),1,contextptr);
+#endif
     clear_abort();
     // execution_in_progress = 0;
     if (esc_flag || ctrl_c){
@@ -16692,9 +17037,9 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
     return ch;
   }
 #ifdef HPG1
-  const char conf_standard[] = "F1 algb\nsimplify(\nfactor(\npartfrac(\ntcollect(\ntexpand(\nsum(\noo\nproduct(\nF3 calc\n'\ndiff(\nintegrate(\nlimit(\nseries(\nsolve(\ndesolve(\nrsolve(\nF2 plot\nplot(\nplotseq(\nplotlist(\nplotparam(\nplotpolar(\nplotfield(\nhistogram(\nbarplot(\nF4 menu\nreserved\nF5 arit\n mod \nirem(\nifactor(\ngcd(\nisprime(\nnextprime(\npowmod(\niegcd(\nF6 poly\nproot(\npcoeff(\nquo(\nrem(\ngcd(\negcd(\nresultant(\nGF(\nF7 lin\nmatrix(\ndet(\nmatpow(\nranm(\nrref(\ntran(\negvl(\negv(\nF8 cplx\nabs(\narg(\nre(\nim(\nconj(\ncsolve(\ncfactor(\ncpartfrac(\nF9 regr\nlinear_regression_plot(\nlogarithmic_regression_plot(\nexponential_regression_plot(\npower_regression_plot(\npolynomial_regression_plot(\nsin_regression_plot(\nscatterplot(\nmatrix(\nF; real\nexact(\napprox(\nfloor(\nceil(\nround(\nsign(\nmax(\nmin(\nF< logo\navance\nrecule\ntourne_gauche\ntourne_droite\ncrayon\ndisque\nefface\nF= list\nmakelist(\nrange(\nseq(\nlen(\nappend(\nranv(\nsort(\napply(\nF> prog\n:\n&\n#\nhexprint(\nbinprint(\nf(x):=\ndebug(\npython(\nF@ color\ndisplay=\nfilled\nred\ncyan\ngreen\nblue\nmagenta\nyellow\nFA misc\n!\nrand(\nbinomial(\nnormald(\nexponentiald(\n and \n or \nperiodic_table\nFB geo\npoint(\nline(\ncircle(\nplane(\n";
+  const char conf_standard[] = "F1 algb\nsimplify(\nfactor(\npartfrac(\ntcollect(\ntexpand(\nsum(\noo\nshowsteps(\nF3 calc\n'\ndiff(\nintegrate(\nlimit(\nseries(\nsolve(\ndesolve(\nrsolve(\nF2 plot\nplot(\nplotseq(\nplotlist(\nplotparam(\nplotpolar(\nplotfield(\nhistogram(\nbarplot(\nF4 menu\nreserved\nF5 arit\n mod \nirem(\nifactor(\ngcd(\nisprime(\nnextprime(\npowmod(\niegcd(\nF6 poly\nproot(\npcoeff(\nquo(\nrem(\ngcd(\negcd(\nresultant(\nGF(\nF7 lin\nmatrix(\ndet(\nmatpow(\nranm(\nrref(\ntran(\negvl(\negv(\nF8 cplx\nabs(\narg(\nre(\nim(\nconj(\ncsolve(\ncfactor(\ncpartfrac(\nF9 regr\nlinear_regression_plot(\nlogarithmic_regression_plot(\nexponential_regression_plot(\npower_regression_plot(\npolynomial_regression_plot(\nsin_regression_plot(\nscatterplot(\nmatrix(\nF; real\nexact(\napprox(\nfloor(\nceil(\nround(\nsign(\nmax(\nmin(\nF< logo\navance\nrecule\ntourne_gauche\ntourne_droite\ncrayon\ndisque\nefface\nF= list\nmakelist(\nrange(\nseq(\nlen(\nappend(\nranv(\nsort(\napply(\nF> prog\n:\n&\n#\nhexprint(\nbinprint(\nf(x):=\ndebug(\npython(\nF@ color\ndisplay=\nfilled\nred\ncyan\ngreen\nblue\nmagenta\nyellow\nFA misc\n!\nrand(\nbinomial(\nnormald(\nexponentiald(\n and \n or \nperiodic_table\nFB geo\npoint(\nline(\ncircle(\nplane(\n";
 #else
-  const char conf_standard[] = "F1 algb\nsimplify(\nfactor(\npartfrac(\ntcollect(\ntexpand(\nsum(\noo\nproduct(\nF2 calc\n'\ndiff(\nintegrate(\nlimit(\nseries(\nsolve(\ndesolve(\nrsolve(\nF3 plot\nplot(\nplotseq(\nplotlist(\nplotparam(\nplotpolar(\nplotfield(\nhistogram(\nbarplot(\nF4 menu\nreserved\nF5 arit\n mod \nirem(\nifactor(\ngcd(\nisprime(\nnextprime(\npowmod(\niegcd(\nF6 poly\nproot(\npcoeff(\nquo(\nrem(\ngcd(\negcd(\nresultant(\nGF(\nF7 lin\nmatrix(\ndet(\nmatpow(\nranm(\nrref(\ntran(\negvl(\negv(\nF8 cplx\nabs(\narg(\nre(\nim(\nconj(\ncsolve(\ncfactor(\ncpartfrac(\nF9 regr\nlinear_regression_plot(\nlogarithmic_regression_plot(\nexponential_regression_plot(\npower_regression_plot(\npolynomial_regression_plot(\nsin_regression_plot(\nscatterplot(\nmatrix(\nF; real\nexact(\napprox(\nfloor(\nceil(\nround(\nsign(\nmax(\nmin(\nF< logo\navance\nrecule\ntourne_gauche\ntourne_droite\ncrayon\ndisque\nefface\nF= list\nmakelist(\nrange(\nseq(\nlen(\nappend(\nranv(\nsort(\napply(\nF> prog\n:\n&\n#\nhexprint(\nbinprint(\nf(x):=\ndebug(\npython(\nF@ color\ndisplay=\nfilled\nred\ncyan\ngreen\nblue\nmagenta\nyellow\nFA misc\n!\nrand(\nbinomial(\nnormald(\nexponentiald(\n and \n or \nperiodic_table\nFB geo\npoint(\nline(\ncircle(\nplane(\n";
+  const char conf_standard[] = "F1 algb\nsimplify(\nfactor(\npartfrac(\ntcollect(\ntexpand(\nsum(\noo\nshowsteps(\nF2 calc\n'\ndiff(\nintegrate(\nlimit(\nseries(\nsolve(\ndesolve(\nrsolve(\nF3 plot\nplot(\nplotseq(\nplotlist(\nplotparam(\nplotpolar(\nplotfield(\nhistogram(\nbarplot(\nF4 menu\nreserved\nF5 arit\n mod \nirem(\nifactor(\ngcd(\nisprime(\nnextprime(\npowmod(\niegcd(\nF6 poly\nproot(\npcoeff(\nquo(\nrem(\ngcd(\negcd(\nresultant(\nGF(\nF7 lin\nmatrix(\ndet(\nmatpow(\nranm(\nrref(\ntran(\negvl(\negv(\nF8 cplx\nabs(\narg(\nre(\nim(\nconj(\ncsolve(\ncfactor(\ncpartfrac(\nF9 regr\nlinear_regression_plot(\nlogarithmic_regression_plot(\nexponential_regression_plot(\npower_regression_plot(\npolynomial_regression_plot(\nsin_regression_plot(\nscatterplot(\nmatrix(\nF: arit\n mod \nirem(\nifactor(\ngcd(\nisprime(\nnextprime(\npowmod(\niegcd(\nF; real\nexact(\napprox(\nfloor(\nceil(\nround(\nsign(\nmax(\nmin(\nF< logo\navance\nrecule\ntourne_gauche\ntourne_droite\ncrayon\ndisque\nefface\nF= list\nmakelist(\nrange(\nseq(\nlen(\nappend(\nranv(\nsort(\napply(\nF> prog\n:\n&\n#\nhexprint(\nbinprint(\nf(x):=\ndebug(\npython(\nF@ color\ndisplay=\nfilled\nred\ncyan\ngreen\nblue\nmagenta\nyellow\nFA misc\n!\nrand(\nbinomial(\nnormald(\nexponentiald(\n and \n or \nperiodic_table\nFB geo\npoint(\nline(\ncircle(\nplane(\n";
 #endif
 
   const char python_conf_standard[] = "F1 misc\nprint(\ninput(\n;\n:\n[]\ndef f(x): return \ntime()\nfrom time import *\nF2 math\nfloor(\nceil(\nround(\nmin(\nmax(\nabs(\nsqrt(\nfrom math import *\nF3 c&rand\nrandint(\nrandom()\nchoice(\nfrom random import *\n.real\n.imag\nphase(\nfrom cmath import *;i=1j\nF4 menu\nreserved\nF5  2d\nreserved\nF6 tortue\nforward(\nbackward(\nleft(\nright(\npencolor(\ncircle(\nreset()\nfrom turtle import *\nF7 linalg\nmatrix(\nadd(\nsub(\nmul(\ninv(\nrref(\ntranspose(\nfrom linalg import *;i=1j\nF8 numpy\narray(\nreshape(\narange(\nlinspace(\nsolve(\neig(\ninv(\nfrom numpy import *;i=1j\nF9 arit\npow(\nisprime(\nnextprime(\nifactor(\ngcd(\nlcm(\niegcd(\nfrom arit import *\nF< color\nred\nblue\ngreen\ncyan\nyellow\nmagenta\nblack\nwhite\nF; draw\nclear_screen();\nshow_screen();\nset_pixel(\ndraw_line(\ndraw_rectangle(\n\ndraw_circle(\ndraw_string(\nfrom graphic import *\nF: plot\nclf()\nplot(\ntext(\narrow(\nscatter(\nbar(\nshow()\nfrom matplotl import *\nF= list\nlist(\nrange(\nlen(\nappend(\nzip(\nsorted(\nmap(\nreversed(\nF> prog\n|\n&\n#\nhex(\nbin(\ndebug(\nfrom cas import *\ncaseval(\"\")\n";
@@ -16841,7 +17186,10 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
       }
       if (ispnt(ge)){
 	if (do_logo_graph_eqw & 2){
-	  if (displaygraph(ge,gs,contextptr)==KEY_SHUTDOWN)
+	  mi_graph_thumb_req=true; // and its thumbnail for the history (run)
+	  const int r=displaygraph(ge,gs,contextptr);
+	  mi_graph_thumb_req=false;
+	  if (r==KEY_SHUTDOWN)
 	    return KEY_SHUTDOWN;
 	}
 	// aborttimer = Timer_Install(0, check_execution_abort, 100); if (aborttimer > 0) { Timer_Start(aborttimer); }
@@ -16851,8 +17199,18 @@ gen Graph2d::geometry_round(double x,double y,double z,double eps,gen & original
 	return 0;
       if (taille(ge,256)>=256 || ge.is_symb_of_sommet(at_program))
 	return 0; // sizeof(eqwdata)=44
-      gen tmp=eqw(ge,false,contextptr);
-      if (!is_undef(tmp) && tmp!=ge){
+      if (ge.type==_VECT){ // strings ("Done","Done" of a script): as text in the history, not in the 2D editor
+	const_iterateur it=ge._VECTptr->begin(),itend=ge._VECTptr->end();
+	for (;it!=itend && it->type==_STRNG;++it)
+	  ;
+	if (it==itend)
+	  return 0;
+      }
+      mi_contextptr=contextptr;
+      if (mi_hist_shows(ge.print(contextptr).c_str(),shell_fonth,LINE_DISP_MAX))
+	return 0; // drawn in 2D in the history: not shown in the 2D editor
+      gen tmp=ge; // the result in the 2D editor (mathinput_eval.cc); edited and accepted: it replaces ge
+      if (mi_eqw_result(tmp) && !is_undef(tmp) && tmp!=ge){
 	//dConsolePutChar(147);
 	*giac::logptr(contextptr) << ge.print(contextptr) << '\n';
 	ge=tmp;
@@ -17987,11 +18345,11 @@ void draw_editor_menu(bool textgr,bool textpython){
       PrintMiniMini(0,114,"tests|struct| undo| cmds| A<>a | File",4);
 #else
     waitforvblank();
-    drawRectangle(0,205,LCD_WIDTH_PX,17,44444);
+    drawRectangle(0,Y205,LCD_WIDTH_PX,17,44444);
     if (textgr)
-      PrintMiniMini(0,205,"shift-1 pnts|2 lines|3 undo|4 disp|5 +-|6 curves|7 triangle|8 polygon|9 solid",4,giac::_CYAN,SDK_BLACK);
+      PrintMiniMini(0,Y205,"shift-1 pnts|2 lines|3 undo|4 disp|5 +-|6 curves|7 triangle|8 polygon|9 solid",4,giac::_CYAN,SDK_BLACK);
     else
-      PrintMiniMini(0,205,
+      PrintMiniMini(0,Y205,
 #if defined NUMWORKS_SLOTB || defined NUMWORKS_SLOTAB
                     textpython>0?"shift-EXE menu|1 test|2 loop|3 undo|4 misc|5+-":"shift-EXE menu|1 test|2 loop|3 undo|4 misc|5+-",
 #else
@@ -18401,7 +18759,7 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
     //drawRectangle(text->x, text->y+24, text->width, LCD_HEIGHT_PX-24, COLOR_WHITE);
     // insure cursor is visible
     if (editable && !isFirstDraw){
-      int linesbefore=0,cur,scroll_linesbefore=172;
+      int linesbefore=0,cur,scroll_linesbefore=LCD_HEIGHT_PX-50; // was 172 (222-50): LCD_HEIGHT_PX changes on the simulators
       for (cur=0;cur<text->line;++cur){
 	linesbefore += (v[cur].newLine+(v[cur].nlines-1))*(text->lineHeight+v[cur].lineSpacing); //*logptr(contextptr) << cur << "," << v[cur].nlines << " ";
       }
@@ -18479,6 +18837,12 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 	  v[cur].lineSpacing=4;
 	textY=textY+text->lineHeight+v[cur].lineSpacing;
       }
+#ifdef HPG1
+      if (text==ta_click && cur<8){
+	ta_y0[cur]=textY;
+	ta_y1[cur]=-1;
+      }
+#endif
       if (!isFirstDraw && clipline==-1){
 	// check if we can skip directly to the next line
 	int y=textY+(v[cur].nlines-1)*(text->lineHeight+v[cur].lineSpacing);
@@ -18503,7 +18867,7 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 	}
 	drawRectangle(textX, textY, LCD_WIDTH_PX, dh, COLOR_WHITE);
       }
-      if (editable && textY>=(showtitle?24:0)){
+      if (editable && textY>=(showtitle?24:0) && textY+12<=LCD_HEIGHT_PX-17){ // (not below the edit area: the keyboard of the simulators)
 	char line_s[16];
 	giac::sprint_int(line_s,cur+1);
 	os_draw_string_small(textX,textY,COLOR_MAGENTA,_WHITE,line_s);
@@ -18722,7 +19086,11 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 	}
       } // end while (*src)
       // free(singleword);
-      v[cur].nlines=nlines; //if (cur<6) *logptr(contextptr) << cur << ":" << src << nlines << '\n';
+      v[cur].nlines=nlines;
+#ifdef HPG1
+      if (text==ta_click && cur<8)
+	ta_y1[cur]=textY+text->lineHeight;
+#endif //if (cur<6) *logptr(contextptr) << cur << ":" << src << nlines << '\n';
       if (isFirstDraw) 
         totalTextY = textY+(showtitle ? 0 : C24);
     } // end main draw loop (for cur<v.size())
@@ -18969,7 +19337,8 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
       giac::gen ge(protecteval(g,1,contextptr));
       if (g.type==giac::_IDNT){
 	if (ge.type==giac::_VECT){
-	  ge=eqw(ge,true,contextptr);
+	  mi_contextptr=contextptr;
+	  if (!mi_eqw_matrix(ge,false)) ge=giac::undef; // the 2D editor (mathinput_eval.cc)
 	  ge=protecteval(ge,1,contextptr);
 	  return input_matrix(g,ge,contextptr);
 	  if (ge.type==giac::_VECT)
@@ -18992,14 +19361,26 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 		inputline(tmp.c_str(),(lang==1)?"Colonnes:":"Columns:",*sptr,true,65,0);
 		c=strtol(sptr->c_str(),0,10);
 	      }
-	      if (c==0){
-		ge=giac::vecteur(l);
+	      // the 2D editor (mathinput_eval.cc) with empty cells (0 when validated), the caret in the
+	      // first one; a single cell: 0 ([] and [[]] are not drawn as a list, a matrix)
+	      std::string t="[";
+	      if (c>=0 && l*c<256){
+	        for (int i=0;i<l;++i){
+	          if (i) t+=',';
+	          if (c){ // a row
+	            t+='[';
+	            for (int j=1;j<c;++j) t+=',';
+	            if (c==1) t+='0';
+	            t+=']';
+	          }
+	        }
+	        if (c==0 && l==1) t+='0';
+	        t+=']';
 	      }
-	      else {
-		if (c>0 && l*c<256)
-		  ge=giac::_matrix(giac::makesequence(l,c),contextptr);
-	      }
-	      ge=eqw(ge,true,contextptr);
+	      else
+	        t="";
+	      mi_contextptr=contextptr;
+	      if (t.empty() ? !mi_eqw_matrix(ge,false) : !mi_eqw_new(ge,t.c_str(),c==0?1:2)) ge=giac::undef; // the 2D editor (mathinput_eval.cc)
 	      ge=protecteval(ge,1,contextptr);
 	      return input_matrix(g,ge,contextptr);
 	    } // l<256
@@ -19161,6 +19542,7 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
     bool keytooltip=false,absolute=false;
     const int interligne=16;
     while(1) {
+      scrollableHeight = LCD_HEIGHT_PX-24*(showtitle ? 2 : 1)-text->y; // the virtual keyboard may be hidden/shown
       if (text->line>=v.size())
 	text->line=0;
       if (!keytooltip)
@@ -19172,10 +19554,46 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
       if (editable){
 	if (text->gr)
 	  key=menu_getkey(1," pnts | line | undo | color | +-  | curve "," tria | polyg | 3d | trnsf | misc | mesur"," test | coord | ",44444); 
-	else if (xcas_python_eval==1)
-	  key=menu_getkey(1," test | loop | undo | misc | +-  | logo "," lin | numpy | arit | plot | graph | color"," list | misc | geom | color",44444); 
-	else
-	  key=menu_getkey(1," test | loop | undo | misc | +-  | logo ","matr | cplx | arit | misc| real plot "," list | misc | geom | color | ",44444);
+	else {
+	  // the menu line according to the calculator keyboard of the simulator
+	  const int kfam=sim_kbd_family();
+	  string m0=" test | loop | undo | misc | +-  | logo ";
+	  string m1=xcas_python_eval==1?" lin | numpy | arit | plot | graph | color":"matr | cplx | arit | misc| real plot ";
+	  string m2=xcas_python_eval==1?" list | misc | geom | color":" list | misc | geom | color | ";
+	  if (kfam==1) // Numworks
+	    m0=m1=m2="shift-EXE menu|1 test|2 loop|3 undo|4 misc|5 +-|6 logo";
+	  if (kfam==2) // Casio: F4 commands, F5 A<>a, F6 file menu
+	    m0=lang==1?" test | loop | undo | cmds | A<>a | Fich":" test | loop | undo | cmds | A<>a | File"; // (alpha: F13..F18, as the others)
+	  if (kfam==3){ // TI: 5 F-keys, F5 file menu
+	    m0=lang==1?" test | loop | undo | misc | Fichier":" test | loop | undo | misc | File";
+	    m1=m1.substr(0,m1.rfind('|'));
+	  }
+	  key=menu_getkey(1,m0.c_str(),m1.c_str(),m2.c_str(),44444);
+	  if (kfam==2){
+	    if (key==KEY_CTRL_F5){
+	      handle_f5();
+	      continue;
+	    }
+	    if (key==KEY_CTRL_F6)
+	      key=KEY_CTRL_MENU;
+	    if (key==KEY_CTRL_F4){
+	      char buf[512];
+	      if (showCatalog(buf,0,contextptr))
+		insert(text,buf,true);
+	      continue;
+	    }
+	  }
+	  if (kfam==3 && key==KEY_CTRL_F5)
+	    key=KEY_CTRL_MENU;
+	}
+      }
+      else if (ta_menu){ // the help of a command: F1 the command, F2 F3 its examples, F5 or QR its page
+	key=menu_getkey(1,ta_menu,ta_menu,ta_menu,65055);
+	if (key==KEY_CTRL_F1) return key;
+	if (key==KEY_CTRL_F2) key=KEY_CTRL_EXE;
+	else if (key==KEY_CTRL_F3) key=KEY_CHAR_ANS;
+	else if (key==KEY_CTRL_F5 || key==KEY_SESSION_QR) key=KEY_CHAR_EXPN10;
+	else if (key==KEY_CTRL_F6) key=KEY_CTRL_EXIT;
       }
       else
 	key=getkey(1);
@@ -19191,13 +19609,19 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 	text->pos=(newx-10)/8;
 	//Printf("\f%i %i %i\n",mousedy,shell_fonth,mousemove);loopsleep(500);
 	if (absolute && mousedy>-C18 && mousedy<C18){ // about the same position
+	  if (text==ta_click){ // a tap on an element that acts as a key
+	    const int my=newy-prime_statusarea;
+	    for (int i=0;i<8 && i<(int)v.size();++i)
+	      if (ta_clickkey[i] && my>=ta_y0[i] && my<ta_y1[i])
+		return ta_clickkey[i];
+	  }
 	  // absolute, no scroll
 	  int scrollmousepush= newy-prime_statusarea - (scroll + (showtitle ? C24 : 0) + text->y) ;
 	  text->line = scrollmousepush/C18;
 	  prime_pushx = newx;
 	  prime_pushy = newy;
 	}
-	else if (v.size()>=11){
+	else if (v.size()>=(unsigned)(LCD_HEIGHT_PX-24)/18){ // was 11
 	  // relative move: scroll + move selection
 	  bool texted=text->editable;
 	  text->editable=false;
@@ -19247,6 +19671,10 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 	return key;
 #else
       GetKey(&key);
+#endif
+#if defined HPG2 && !defined TARGET_ARM
+      if (key==KEY_PASTE_PRGM || key==KEY_PASTE_CMDS) // sent by the page (the PDF beside the simulator): at the cursor
+        key=KEY_CTRL_PASTE;
 #endif
 #ifdef HP39
       show_status(text,"","");
@@ -20407,9 +20835,11 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 #endif
       string heaps("Micropy/JS heap "+print_INT_(pythonjs_heap_size/1024)+"K");
       smallmenuitems[12].text = (char *) heaps.c_str();
-      string stacks("-------------");
+      string stacks((lang==1)?"Historique 2D":"2D history");
       // string stacks("Micropython stack "+print_INT_(pythonjs_stack_size/1024)+"K"); // enable in micropython mpconfig.h + call to pystack_init + remove continue below
       smallmenuitems[13].text = (char *) stacks.c_str();
+      smallmenuitems[13].type = MENUITEM_CHECKBOX;
+      smallmenuitems[13].value = mi_hist2d;
       int p=python_compat(contextptr);
       if (p<0){
 	smallmenuitems[1].text = (char*)"Change syntax (QuickJS)";
@@ -20674,6 +21104,11 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 	  }
 	  break;
 	}
+	if (smallmenu.selection==14){ // the history in 2D or as text (more lines visible)
+	  mi_hist2d=!mi_hist2d;
+	  console_relayout();
+	  continue;
+	}
 #if (defined MICROPY_LIB || defined QUICKJS) 
 	if (smallmenu.selection==13){
 	  double d=pythonjs_heap_size/1024;
@@ -20792,6 +21227,18 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
   const int max_lines_saved=50;
 
   int run(const char * s,int do_logo_graph_eqw,GIAC_CONTEXT){
+    { // tabvar: run in Xcas syntax, its table then reads y'=..., not equal(y',...) (Python syntax back after)
+      const char * t=s;
+      while (*t==' ')
+        ++t;
+      const int p=python_compat(contextptr);
+      if (p>0 && xcas_python_eval==0 && strncmp(t,"tabvar(",7)==0){
+        python_compat(0,contextptr);
+        const int r=run(s,do_logo_graph_eqw,contextptr); // p is 0 there: no recursion
+        python_compat(p,contextptr);
+        return r;
+      }
+    }
     if (strlen(s)>=2 && (s[0]=='#' ||
 			 (s[0]=='/' && (s[1]=='/' || s[1]=='*'))
 			 ))
@@ -20879,12 +21326,12 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
     if (ge.type==giac::_STRNG)
       s_='"'+*ge._STRNGptr+'"';
     else {
-      if (te>256)
+      if (ge.is_symb_of_sommet(giac::at_pnt) || (ge.type==giac::_VECT && !ge._VECTptr->empty() && ge._VECTptr->back().is_symb_of_sommet(giac::at_pnt)))
+	s_="Graphic object"; // a graph, whatever its size: its thumbnail in the history
+      else if (te>256)
 	s_="Object too large";
       else {
-	if (ge.is_symb_of_sommet(giac::at_pnt) || (ge.type==giac::_VECT && !ge._VECTptr->empty() && ge._VECTptr->back().is_symb_of_sommet(giac::at_pnt)))
-	  s_="Graphic object";
-	else {
+	{
 	  //do_tex=ge.type==giac::_SYMB && has_op(ge,*giac::at_inv);
 	  // tex support has been disabled!
 	  s_=ge.print(contextptr);
@@ -20894,15 +21341,20 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
     }
     //Printf("run 3\n"); loopsleep(500);
 #ifdef NUMWORKS
-    if (s_.size()>512)
-      s_=s_.substr(0,509)+"...";
+    if (s_.size()>1024) // as mathinput_glue.cc (mi_hist_k): a larger result is not drawn in 2D
+      s_=s_.substr(0,1021)+"...";
 #else
     if (s_.size()>8192)
       s_=s_.substr(0,8189)+"...";
 #endif
     char* edit_line = (char*)Console_GetEditLine();
     // Printf("run %s\n",s_.c_str()); loopsleep(500);
-    Console_Output((const char*)s_.c_str());
+    if (s_=="Graphic object") // the graph's thumbnail
+      console_output_thumb(s,mi_graph_thumb);
+    else
+      Console_Output((const char*)s_.c_str());
+    free(mi_graph_thumb);
+    mi_graph_thumb=0;
     //Printf("run 5\n"); loopsleep(500);
     return 0; 
   }
@@ -20936,7 +21388,7 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
     for (int i=0;i<v.size();++i){
       Console_Output((const char *)v[i].c_str());
       //int j=Last_Line;
-      Console_NewLine(LINE_TYPE_INPUT, 1);
+      console_newline2d(LINE_TYPE_INPUT);
       // Line[j].type=LINE_TYPE_INPUT;
       Console_Disp(1,contextptr); 
       run(v[i].c_str(),6,contextptr); /* show logo and graph but not eqw */
@@ -20946,7 +21398,7 @@ static void display(textArea *text, int &isFirstDraw, int &totalTextY, int &scro
 #endif
       Bdisp_PutDisp_DD();
       // j=Last_Line;
-      Console_NewLine(LINE_TYPE_OUTPUT, 1);    
+      console_newline2d(LINE_TYPE_OUTPUT);
       // Line[j].type=LINE_TYPE_OUTPUT;
     }
     //confirm("run session","end0");
@@ -21107,6 +21559,9 @@ static void qrlicense(bool force){
 
 
 // QR code 
+#ifdef SDL_KHICAS
+extern "C" int sdk_qr_shown; // k_csdk.c: the QR code of the session shown
+#endif
 static void do_QRdisp(const uint8_t qrcode[],const char * msg) {
   drawRectangle(0,0,LCD_WIDTH_PX,LCD_HEIGHT_PX,0xffff);
   int x=0,y=180;
@@ -21114,12 +21569,25 @@ static void do_QRdisp(const uint8_t qrcode[],const char * msg) {
   os_draw_string_small(210,100,0,0xffff,"QRCode generator");
   os_draw_string_small(210,115,0,0xffff,"(c) Project");
   os_draw_string_small(210,130,0,0xffff,"Nayuki");
+#ifdef SDL_KHICAS
+  if (sdk_qr_shown){ // the session's QR code: another one scanned (sdk_js_qrscan)
+    os_draw_string_small(210,155,0,0xffff,lang==1?"QR, Photo:":"QR, Photo:");
+    os_draw_string_small(210,170,0,0xffff,lang==1?"lire un QR code":"scan a QR code");
+  }
+#endif
   //"OK quit. QRCode generator (c) Project Nayuki.");
-  os_draw_string_medium(0,202,0,0xffff,msg);
+#ifdef HPG2
+  const int H=LCD_HEIGHT_PX-18; // the screen below the status bar (simulators: -h 222, 204 rows)
+#else
+  const int H=222;
+#endif
+  const int my=H-20<202?H-20:202; // the message at the bottom
+  os_draw_string_medium(0,my,0,0xffff,msg);
   int size = qrcodegen_getSize(qrcode);
   int border = 0;
   int sb=size+border;
-  int scale=177/sb;
+  int qh=my-15-5; // the code above it (from dy=15)
+  int scale=(qh<177?qh:177)/sb;
 #ifdef FXCG
   int dx=34, dy=7;
 #else
@@ -21133,6 +21601,16 @@ static void do_QRdisp(const uint8_t qrcode[],const char * msg) {
       }
     }
   }
+}
+
+// the help of a command (its page of the documentation): opened in the browser (the native app, the
+// web), else its QR code (the calculator)
+void doc_show(const std::string & url,const std::string & name){
+#if defined HPG2
+  if (sdk_open_url(url.c_str(),(std::string(lang==1?"Aide de ":"Help on ")+name).c_str()))
+    return;
+#endif
+  QRdisp(url.c_str(),("Xcas doc qrcode "+name).c_str());
 }
 
 bool QRdisp(const char * text,const char *msg){
@@ -21181,6 +21659,9 @@ string replace_html5(const string & s){
   return res;
 }
 
+#if defined HPG2 && !defined TARGET_ARM
+bool session_share=false;
+#endif
 bool save_console_state_smem(const char * filename,bool xwaspy,int qr,GIAC_CONTEXT){
 #if 0 // def NUMWORKS_SLOTB
   qr=false;
@@ -21201,7 +21682,10 @@ bool save_console_state_smem(const char * filename,bool xwaspy,int qr,GIAC_CONTE
   int start_row=Last_Line-max_lines_saved; 
   if (start_row<0) start_row=0;
   for (int i=start_row;i<=Last_Line;++i){
-    size += 2*sizeof(short)+2*sizeof(char)+strlen((const char *)Line[i].str)+1;
+    if (Line[i].type==LINE_TYPE_CONT) // the rows of a line in 2D are not saved
+      continue;
+    int tw,th; // a graph thumbnail is saved as "Graphic object": the session file stays text
+    size += 2*sizeof(short)+2*sizeof(char)+(mi_thumb_size((const char *)Line[i].str,&tw,&th)?14:strlen((const char *)Line[i].str))+1;
   }
   char savebuf[size+4];
 #ifdef NUMWORKS
@@ -21216,7 +21700,7 @@ bool save_console_state_smem(const char * filename,bool xwaspy,int qr,GIAC_CONTE
   Bfile_WriteFile_OS4(hFile, scriptsize);
   Bfile_WriteFile_OS(hFile, script.c_str(), scriptsize);
   // save console state
-  int pos=1;
+  int pos=1,ninputs=0; // (ninputs: the inputs that are not blank)
   // string qrs=lang?"https://www-fourier.univ-grenoble-alpes.fr/~parisse/xcasfr.html#":"https://www-fourier.univ-grenoble-alpes.fr/~parisse/xcasen.html#";//"https://xcas.univ-grenoble-alpes.fr/xcasjs/#";
   string qrs=fourier_url;
   qrs += "khicasg2/khicas.html#";
@@ -21227,14 +21711,20 @@ bool save_console_state_smem(const char * filename,bool xwaspy,int qr,GIAC_CONTE
   if (qr) qrs += "0,0,"+replace_html5(script)+'&';
   // save console state
   for (int i=start_row;i<=Last_Line;++i){
+    if (Line[i].type==LINE_TYPE_CONT)
+      continue;
     console_line & cur=Line[i];
-    unsigned short l=strlen((const char *)cur.str);
+    int tw,th;
+    const char * str=mi_thumb_size((const char *)cur.str,&tw,&th)?"Graphic object":(const char *)cur.str;
+    unsigned short l=strlen(str);
     Bfile_WriteFile_OS2(hFile, l);
     unsigned short s=cur.start_col;
     Bfile_WriteFile_OS2(hFile, s);
     unsigned char c=cur.type;
     Bfile_WriteFile_OS(hFile, &c, sizeof(c));
     if (qr && c==0){ // qrcode write input
+      if (strspn(str," \t\r\n")<strlen(str))
+        ++ninputs;
       string qrsadd = replace_html5((const char *)cur.str);
       int xpos=(pos%2)*400;
       int ypos=(pos/2)*400;
@@ -21247,7 +21737,7 @@ bool save_console_state_smem(const char * filename,bool xwaspy,int qr,GIAC_CONTE
     Bfile_WriteFile_OS(hFile, &c, sizeof(c));
     unsigned char buf[l+1];
     buf[l]=0;
-    strcpy((char *)buf,(const char*)cur.str); 
+    strcpy((char *)buf,str);
     unsigned char *ptr=buf,*strend=ptr+l;
     for (;ptr<strend;++ptr){
       if (*ptr==0x9c)
@@ -21255,6 +21745,8 @@ bool save_console_state_smem(const char * filename,bool xwaspy,int qr,GIAC_CONTE
     }
     Bfile_WriteFile_OS(hFile, buf, l);
   }
+  if (qr && !ninputs && script.find_first_not_of(" \t\r\n")==string::npos) // no input, no program:
+    qrs=string(fourier_url)+"khicasg2/khicas.html";                    // the page alone, no #...
   if (qr){
 #if defined EMCC || defined EMCC2 //|| defined KHICAS || defined SDL_KHICAS
     EM_ASM({
@@ -21265,7 +21757,20 @@ bool save_console_state_smem(const char * filename,bool xwaspy,int qr,GIAC_CONTE
 #endif
       if (qr==-1)
 	return 0;
-      QRdisp(qrs.c_str(),"Flash me to clone your session");
+#if defined HPG2 && !defined TARGET_ARM
+      if (session_share) // shift QR: the link shared (the share menu of the phone, or the clipboard)
+        sdk_share_url("KhiCAS",qrs.c_str());
+      else
+#endif
+      {
+#ifdef SDL_KHICAS
+        sdk_qr_shown=1; // (QR, Photo there: a QR code scanned, k_csdk.c)
+#endif
+        QRdisp(qrs.c_str(),"Flash me to clone your session");
+#ifdef SDL_KHICAS
+        sdk_qr_shown=0;
+#endif
+      }
     }
     char BUF[2]={0,0};
     Bfile_WriteFile_OS(hFile, BUF, sizeof(BUF));
@@ -21662,6 +22167,8 @@ int char2int(char c){
       char buf[l+1];
       Bfile_ReadFile_OS(hf,buf,l);
       buf[l]=0;
+      if (type==LINE_TYPE_CONT) // not saved any more
+	continue;
       if (pos==0 && execafter && !strcmp(buf,"python"))
 	parse_py=true;
       // ok line ready in buf
@@ -21678,6 +22185,7 @@ int char2int(char c){
       }
 #endif
     }
+    console_relayout(); // the lines drawn in 2D get their rows
     console_changed=0;
     console_log(parse_py?"parse py":"parse xcas");
     if (execafter){
@@ -22053,6 +22561,1958 @@ int char2int(char c){
     String input to the cursor, the cursor will automatically move.
   */
 
+#if defined HPG2 && !defined TARGET_ARM
+  int Console_Input(const char *str);
+  // ---- the Photo key of the native app (k_csdk.c: KEY_PHOTO_OCR): an image of the current folder
+  // (the most recent first) read (sdk_ocr_file, ocr/src/k_ocr_native.cc), shown with its formulas
+  // framed: a formula touched, a zone drawn (the formulas read there), the list (EXE, F1), the
+  // image turned (F2); then what to do with the formula (ocr_suggestions, as ocr/suggest.js),
+  // the command chosen put on the edit line (Console_Input's key); 0 if none
+  extern "C" int sdl_pushed; // the screen touched (k_csdk.c): a release, not a move
+  struct ocr_formula { std::string giac; bool doubtful; double x0,y0,x1,y1; };
+  // the formulas of the JSON of ocr_run
+  static std::vector<ocr_formula> ocr_formulas(const std::string & js){
+    std::vector<ocr_formula> v;
+    for (size_t p=0;(p=js.find("\"giac\":\"",p))!=std::string::npos;){
+      p+=8;
+      ocr_formula f;
+      for (;p<js.size() && js[p]!='"';++p){
+        if (js[p]=='\\' && p+1<js.size())
+          ++p;
+        f.giac+=js[p];
+      }
+      const size_t e=js.find('}',p);
+      const std::string o=js.substr(p,e==std::string::npos?std::string::npos:e-p);
+      f.doubtful=o.find("\"ok\":0")!=std::string::npos;
+      double * c[4]={&f.x0,&f.y0,&f.x1,&f.y1};
+      const char * k[4]={"\"x0\":","\"y0\":","\"x1\":","\"y1\":"};
+      for (int i=0;i<4;++i){
+        const size_t q=o.find(k[i]);
+        *c[i]=q==std::string::npos?0:atof(o.c_str()+q+5);
+      }
+      if (f.giac.find_first_not_of(" ")!=std::string::npos)
+        v.push_back(f);
+    }
+    return v;
+  }
+  // ---- what to do with a formula (as ocr/suggest.js: the same rules, from its text)
+  static std::vector<std::string> sug_others; // the other formulas of the page or the photo (x(t)= with y(t)=, u_0= with u_(n+1)=)
+  static bool sug_id(char c){ return isalnum((unsigned char)c) || c=='_'; }
+  static bool sug_alpha(char c){ return (c>='a' && c<='z') || (c>='A' && c<='Z'); }
+  static bool sug_has(const std::string & t,const char * w){ return t.find(w)!=std::string::npos; }
+  static std::string sug_trim(const std::string & s){
+    size_t a=0,b=s.size();
+    while (a<b && isspace((unsigned char)s[a])) ++a;
+    while (b>a && isspace((unsigned char)s[b-1])) --b;
+    return s.substr(a,b-a);
+  }
+  static const char * const sug_known[]={"sqrt","surd","integrate","sum","product","limit","abs","preval","diff","binomial","conj","re","im","inf","pi","e","i",
+    "sin","cos","tan","cot","ln","log","exp","lim","sinh","cosh","tanh","arcsin","arccos","arctan","asin","acos","atan","sh","ch","th","max","min",
+    "det","gcd","in","arg","sec","csc","coth","argsh","argch","argth","erf","sgn","floor","ceil",0};
+  static const char * const sug_greek[]={"alpha","beta","gamma","delta","epsilon","zeta","eta","theta","iota","kappa","lambda","mu","nu","xi","rho","sigma","tau",
+    "upsilon","phi","chi","psi","omega","Gamma","Delta","Theta","Lambda","Xi","Pi","Sigma","Phi","Psi","Omega",0};
+  static bool sug_in(const char * const * l,const std::string & s){ for (;*l;++l) if (s==*l) return true; return false; }
+  // the free variables of a giac text: its names that are not functions or constants, x first
+  static std::vector<std::string> sug_variables(const std::string & t){
+    std::vector<std::string> v;
+    for (size_t i=0;i<t.size();){
+      if (!sug_alpha(t[i]) && t[i]!='_'){ ++i; continue; }
+      size_t j=i;
+      while (j<t.size() && sug_id(t[j])) ++j;
+      const std::string n=t.substr(i,j-i);
+      const char next=j<t.size()?t[j]:0;
+      i=j;
+      if (sug_in(sug_known,n) || (next=='(' && !sug_in(sug_greek,n) && n.size()>1)) continue;
+      if (next=='(' && n.size()==1 && sug_alpha(n[0]) && !strchr("xyzt",n[0])) continue; // f(x): a function
+      if (std::find(v.begin(),v.end(),n)==v.end()) v.push_back(n);
+    }
+    static const char * const pref[]={"x","t","z","y","n","theta","u","k",0};
+    auto rank=[](const std::string & s){ for (int i=0;pref[i];++i) if (s==pref[i]) return i; return 99; };
+    std::stable_sort(v.begin(),v.end(),[&](const std::string & a,const std::string & b){ return rank(a)<rank(b); });
+    return v;
+  }
+  static std::string sug_join(const std::vector<std::string> & v,const char * sep=","){
+    std::string r;
+    for (size_t i=0;i<v.size();++i) r+=(i?sep:"")+v[i];
+    return r;
+  }
+  // the top level parts of a giac text split at c (outside brackets)
+  static std::vector<std::string> sug_split(const std::string & t,char c){
+    std::vector<std::string> r;
+    int d=0;
+    std::string cur;
+    for (char ch:t){
+      if (strchr("([{",ch)) ++d;
+      if (strchr(")]}",ch)) --d;
+      if (d==0 && ch==c){ r.push_back(cur); cur.clear(); }
+      else cur+=ch;
+    }
+    r.push_back(cur);
+    return r;
+  }
+  static std::string sug_relation(const std::string & t){ // a relation at the top level: = < > != (not := ->)
+    int d=0;
+    for (size_t k=0;k<t.size();++k){
+      const char ch=t[k],p=k?t[k-1]:0,n=k+1<t.size()?t[k+1]:0;
+      if (ch=='(' || ch=='[') ++d;
+      if (ch==')' || ch==']') --d;
+      if (d) continue;
+      if ((ch=='<' || ch=='>') && n!='-' && p!='-') return ch=='<'?"<":">";
+      if (ch=='=' && p!=':' && p!='!' && p!='<' && p!='>') return "=";
+      if (ch=='!' && n=='=') return "!=";
+    }
+    return "";
+  }
+  // f(v)=e: a letter, a name in parentheses
+  static bool sug_def(const std::string & t,std::string & f,std::string & v,std::string & e){
+    if (t.size()<6 || !sug_alpha(t[0]) || t[1]!='(') return false;
+    size_t j=2;
+    while (j<t.size() && sug_alpha(t[j])) ++j;
+    if (j==2 || j+2>=t.size() || t[j]!=')' || t[j+1]!='=') return false;
+    f=t.substr(0,1); v=t.substr(2,j-2); e=t.substr(j+2);
+    return true;
+  }
+  // f(x)=..., phi(t)=...: a name, a variable in parentheses (not sin(x)=..., not a relation)
+  static bool sug_fdef(const std::string & t,std::string & f,std::string & v,std::string & e){
+    if (t.empty() || !sug_alpha(t[0])) return false;
+    size_t j=1;
+    while (j<t.size() && sug_id(t[j])) ++j;
+    if (j>=t.size() || t[j]!='(' || j+1>=t.size() || !sug_alpha(t[j+1])) return false;
+    size_t k=j+2;
+    while (k<t.size() && sug_id(t[k])) ++k;
+    if (k+2>=t.size() || t[k]!=')' || t[k+1]!='=' || strchr("=<>",t[k+2])) return false;
+    f=t.substr(0,j); v=t.substr(j+1,k-j-1); e=t.substr(k+2);
+    return !sug_in(sug_known,f) && sug_relation(e).empty();
+  }
+  // a definition (as ocr/suggest.js): a=... (a name, a value without the name, not a relation) or
+  // f(x)=...; its name and its command a:=..., f(x):=...
+  static bool sug_definition(const std::string & t0,std::string & nm,std::string & cmd){
+    const std::string t=sug_trim(t0);
+    if (sug_has(t,"'")) return false; // (y'=...: a differential equation)
+    std::string f,v,e;
+    if (sug_fdef(t,f,v,e)){
+      nm=(f.size()==1 && strchr("xyz",f[0]))?f+"0":f; // x(t)=...: x0(t) (plotparam's notation), x and y stay free variables
+      cmd=nm+"("+v+"):="+sug_trim(e);
+      return true;
+    }
+    if (t.empty() || !sug_alpha(t[0])) return false;
+    size_t j=1;
+    while (j<t.size() && sug_id(t[j])) ++j;
+    if (j+1>=t.size() || t[j]!='=' || strchr("=<>",t[j+1])) return false;
+    nm=t.substr(0,j);
+    const std::string val=t.substr(j+1);
+    const std::vector<std::string> vv=sug_variables(val);
+    if (sug_in(sug_known,nm) || !sug_relation(val).empty() || std::find(vv.begin(),vv.end(),nm)!=vv.end()) return false;
+    cmd=nm+":="+sug_trim(val);
+    return true;
+  }
+  // another formula of the page whose text matches ok (x(t)= with y(t)=, u_0= with u_(n+1)=)
+  template<class F> static std::string sug_companion(F ok,const std::string & t){
+    for (const std::string & g:sug_others){
+      if (g!=t && ok(g)) return g;
+      std::vector<std::string> p=sug_split(g,','),q=sug_split(g,';');
+      p.insert(p.end(),q.begin(),q.end());
+      for (const std::string & s0:p){ const std::string s=sug_trim(s0); if (s!=t && ok(s)) return s; }
+    }
+    return "";
+  }
+  static bool sug_trig(const std::string & e){ return sug_has(e,"sin(") || sug_has(e,"cos(") || sug_has(e,"tan("); }
+  // a letter alone (not in a name): i, n
+  static bool sug_word(const std::string & t,char c,bool nocall){
+    for (size_t k=0;k<t.size();++k){
+      if (t[k]!=c) continue;
+      if (k && (sug_alpha(t[k-1]) || t[k-1]=='_')) continue;
+      const char n=k+1<t.size()?t[k+1]:0;
+      if (n && (sug_id(n) || (nocall && n=='('))) continue;
+      return true;
+    }
+    return false;
+  }
+  typedef std::vector<std::pair<std::string,std::string> > sug_list;
+  // a graph: its form (the assistant's, wiz_form) of the bounds, by command (the label ends with ...)
+  struct sug_form_spec { std::string title,tpl; std::vector<std::string> fields; }; // fields: type, label, default...
+  static std::vector<std::pair<std::string,sug_form_spec> > sug_forms;
+  static const sug_form_spec * sug_form_of(const std::string & cmd){
+    for (const std::pair<std::string,sug_form_spec> & f:sug_forms) if (f.first==cmd) return &f.second;
+    return 0;
+  }
+  static std::string sug_step_label(){ return lang==1?"pas (vide: auto)":"step (empty: auto)"; }
+  static sug_form_spec sug_wplot(const std::string & cmd,const std::string & e,const std::string & v,const std::string & lo,const std::string & hi,const std::string & step,const std::string & lab=""){ // plot, plotpolar: v from lo to hi
+    return sug_form_spec{cmd,cmd+"(@1,"+v+"=@2..@3{,"+step+"=@4})",{"e",lab.empty()?"f("+v+") =":lab,e,"n",v+" min",lo,"n",v+" max",hi,"n",sug_step_label(),""}};
+  }
+  static sug_form_spec sug_wparam(const std::string & X,const std::string & Y,const std::string & v,const std::string & lo,const std::string & hi){
+    return sug_form_spec{"plotparam","plotparam([@1,@2],"+v+"=@3..@4{,tstep=@5})",{"e","x("+v+") =",X,"e","y("+v+") =",Y,"n",v+" min",lo,"n",v+" max",hi,"n",sug_step_label(),""}};
+  }
+  static sug_form_spec sug_wseq(const std::string & f,const std::string & u0){
+    return sug_form_spec{"plotseq","plotseq(@1,x=[@2,@3,@4],@5)",{"e","u(n+1) = f(u(n)), f(x) =",f,"n",lang==1?"terme initial":"first term",u0,"n","x min","-5","n","x max","5","n",lang==1?"nombre de termes":"number of terms","10"}};
+  }
+  static sug_form_spec sug_wimplicit(const std::string & eq){
+    return sug_form_spec{"plotimplicit","plotimplicit(@1,[x=@2..@3,y=@4..@5]{,xstep=@6,ystep=@6})",{"e",lang==1?"equation":"equation",eq,"n","x min","-5","n","x max","5","n","y min","-5","n","y max","5","n",sug_step_label(),""}};
+  }
+  static sug_form_spec sug_wfield(const std::string & f,const std::string & v,const std::string & y){
+    return sug_form_spec{"plotfield","plotfield(@1,["+v+"=@2..@3,"+y+"=@4..@5]{,xstep=@6,ystep=@6})",{"e",y+"' =",f,"n",v+" min","-5","n",v+" max","5","n",y+" min","-5","n",y+" max","5","n",lang==1?"pas":"step","0.5"}};
+  }
+  static void sug_add(sug_list & S,const char * fr,const char * en,const std::string & c){ S.push_back(std::make_pair(std::string(lang==1?fr:en),c)); }
+  static void sug_add(sug_list & S,const std::string & fr,const std::string & en,const std::string & c){ S.push_back(std::make_pair(lang==1?fr:en,c)); }
+  static void sug_add(sug_list & S,const std::string & fr,const std::string & en,const std::string & c,const sug_form_spec & w){ // a graph: its form first
+    S.push_back(std::make_pair((lang==1?fr:en)+"...",c));
+    sug_forms.push_back(std::make_pair(c,w));
+  }
+  // the parametric curve of two definitions x(v)=..., y(v)=...
+  static bool sug_param(const std::string & a,const std::string & b,sug_list & S){
+    std::string fa,va,ea,fb,vb,eb;
+    if (!sug_def(a,fa,va,ea) || !sug_def(b,fb,vb,eb) || va!=vb || fa==fb) return false;
+    if (fa>fb){ std::swap(fa,fb); std::swap(ea,eb); }
+    auto nm=[](const std::string & c){ return strchr("xyz",c[0])?c+"0":c; }; // (x0, y0: x and y stay free variables)
+    sug_add(S,"Definir "+nm(fa)+", "+nm(fb),"Define "+nm(fa)+", "+nm(fb),nm(fa)+"("+va+"):="+ea+";"+nm(fb)+"("+va+"):="+eb);
+    const std::string XY="["+ea+","+eb+"]";
+    sug_add(S,"Tracer la courbe parametree","Plot the parametric curve","plotparam("+XY+","+va+")",sug_wparam(ea,eb,va,sug_trig(XY)?"0":"-5",sug_trig(XY)?"2*pi":"5"));
+    sug_add(S,"Variations de ("+fa+","+fb+")","Variations of ("+fa+","+fb+")","tabvar("+XY+","+va+")");
+    return true;
+  }
+  static std::vector<std::string> sug_unknowns(const std::vector<std::string> & vars,int neq){
+    static const char * const pref[]={"x","y","z","t","u","v","w",0};
+    auto rank=[](const std::string & s){ for (int i=0;pref[i];++i) if (s==pref[i]) return i; return 99; };
+    bool xyz=false;
+    for (const std::string & s:vars) if (s=="x" || s=="y" || s=="z") xyz=true;
+    std::vector<std::string> u;
+    for (const std::string & s:vars) if (!xyz || rank(s)<99) u.push_back(s);
+    std::stable_sort(u.begin(),u.end(),[&](const std::string & a,const std::string & b){ return rank(a)<rank(b); });
+    if (neq>0 && (int)u.size()>neq) u.resize(neq);
+    return u.empty()?vars:u;
+  }
+  // u_n u_(n) u[n] u(n) (or with 0) at p: its length, 0 if none
+  static size_t sug_term(const std::string & t,size_t p,char u,const char * idx,bool paren){
+    if (p>=t.size() || t[p]!=u) return 0;
+    const std::string I(idx);
+    const std::string alts[4]={"_"+I,"_("+I+")","["+I+"]","("+I+")"};
+    for (int a=0;a<(paren?4:3);++a)
+      if (t.compare(p+1,alts[a].size(),alts[a])==0) return 1+alts[a].size();
+    return 0;
+  }
+  static std::string sug_replace_term(const std::string & t,char u,const std::string & by,bool paren){
+    std::string r;
+    for (size_t p=0;p<t.size();){
+      const size_t l=sug_term(t,p,u,"n",paren);
+      if (l){ r+=by; p+=l; } else r+=t[p++];
+    }
+    return r;
+  }
+  static sug_list sug_suggestions1(const std::string & t){
+    sug_list S;
+    if (t.empty()) return S;
+    const std::vector<std::string> vars=sug_variables(t);
+    const std::string x=vars.empty()?"x":vars[0],vl="["+sug_join(vars)+"]";
+    const bool cplx=sug_word(t,'i',true);
+    // a list: a system (equations), a matrix (rows), a vector
+    if (t[0]=='[' && t.back()==']' && sug_split(t.substr(1,t.size()-2),';').size()==1){
+      const std::vector<std::string> items=sug_split(t.substr(1,t.size()-2),',');
+      bool rows=true;
+      int neq=0;
+      for (const std::string & r0:items){
+        const std::string r=sug_trim(r0);
+        if (!(r.size()>=2 && r[0]=='[' && r.back()==']')) rows=false;
+        if (!sug_relation(r0).empty()) ++neq;
+      }
+      if (neq){ // a system
+        const std::string ul="["+sug_join(sug_unknowns(vars,neq))+"]";
+        sug_add(S,"Resoudre le systeme","Solve the system","solve("+t+","+ul+")");
+        sug_add(S,"Systeme lineaire (linsolve)","Linear system (linsolve)","linsolve("+t+","+ul+")");
+        sug_add(S,"Matrice du systeme","Matrix of the system","syst2mat("+t+","+ul+")");
+        return S;
+      }
+      if (rows && items.size()>1){ // a matrix
+        const std::string r0=sug_trim(items[0]);
+        const size_t n=items.size(),p=sug_split(r0.substr(1,r0.size()-2),',').size();
+        if (n==p){
+          sug_add(S,"Determinant","Determinant","det("+t+")");
+          sug_add(S,"Inverse","Inverse","inv("+t+")");
+          sug_add(S,"Valeurs propres","Eigenvalues","eigenvals("+t+")");
+          sug_add(S,"Vecteurs propres","Eigenvectors","eigenvects("+t+")");
+          sug_add(S,"Diagonaliser (P,D)","Diagonalize (P,D)","jordan("+t+")");
+          sug_add(S,"Polynome caracteristique","Characteristic polynomial","charpoly("+t+","+x+")");
+        }
+        sug_add(S,"Reduire (rref)","Row reduce (rref)","rref("+t+")");
+        sug_add(S,"Rang","Rank","rank("+t+")");
+        sug_add(S,"Noyau","Kernel","ker("+t+")");
+        sug_add(S,"Image","Image","image("+t+")");
+        sug_add(S,"Transposee","Transpose","tran("+t+")");
+        return S;
+      }
+      if (!rows){ // a vector
+        sug_add(S,"Norme","Norm","l2norm("+t+")");
+        sug_add(S,"Somme","Sum","sum("+t+")");
+      }
+      return S;
+    }
+    // two definitions x(t)=...,y(t)=...: a parametric curve
+    for (char c:{',',';'}){
+      const std::vector<std::string> p=sug_split(t,c);
+      if (p.size()==2 && sug_param(sug_trim(p[0]),sug_trim(p[1]),S)) return S;
+    }
+    // several formulas: x'=x+cos(t);x(0)=1 (a differential equation and its initial condition)
+    const std::vector<std::string> parts=sug_split(t,';');
+    auto hasv=[&](const char * n){ return std::find(vars.begin(),vars.end(),std::string(n))!=vars.end(); };
+    if (parts.size()>1){
+      if (sug_has(t,"'")) sug_add(S,"Equation differentielle","Differential equation","desolve(["+sug_join(parts)+"],"+(hasv("t")?"t":"x")+","+(hasv("y")?"y":(hasv("x") && hasv("t")?"x":"y"))+")");
+      else sug_add(S,"Resoudre","Solve","solve(["+sug_join(parts)+"],"+vl+")");
+      return S;
+    }
+    const std::string rel=sug_relation(t);
+    // a function defined: f(x)=... (a letter, a variable in parentheses)
+    std::string f,v,e;
+    if (sug_fdef(t,f,v,e) && !sug_has(t,"'")){
+      // the other coordinate in another formula: x(t)= here, y(t)= there
+      const std::string other=sug_companion([&](const std::string & g){ std::string a,b,c; return sug_def(g,a,b,c) && b==v; },t);
+      if (!other.empty()) sug_param(t,other,S);
+      const std::string g=(f.size()==1 && strchr("xyz",f[0]))?f+"0":f; // x(t)=...: x0(t) (plotparam's notation), x and y stay free variables
+      sug_add(S,"Definir "+g,"Define "+g,g+"("+v+"):="+e);
+      sug_add(S,"Deriver","Derivative","diff("+e+","+v+")");
+      sug_add(S,"Variations","Variations","tabvar("+e+","+v+")");
+      if (v=="theta") sug_add(S,"Tracer (polaire)","Polar plot","plotpolar("+e+","+v+")",sug_wplot("plotpolar",e,v,"0","2*pi","tstep","r("+v+") ="));
+      else sug_add(S,"Tracer","Plot","plot("+e+","+v+")",sug_wplot("plot",e,v,"-5","5","xstep"));
+      sug_add(S,"Primitive","Antiderivative","integrate("+e+","+v+")");
+      return S;
+    }
+    // a differential equation: y'=..., x''+...
+    size_t ap=t.find('\'');
+    if (ap!=std::string::npos && ap>0 && sug_alpha(t[ap-1]) && rel=="="){
+      const std::string y=t.substr(ap-1,1);
+      std::string w;
+      for (const std::string & s:vars) if (s!=y && s.size()==1){ w=s; break; }
+      if (w.empty()) w=y=="x"?"t":"x";
+      sug_add(S,"Resoudre (desolve)","Solve (desolve)","desolve("+t+","+w+","+y+")");
+      if (t.compare(0,y.size()+2,y+"'=")==0){ // y'=f(v,y): its slope field
+        const std::string r=t.substr(y.size()+2);
+        if (!sug_has(r,"'")) sug_add(S,"Champ des tangentes","Slope field","plotfield("+r+",["+w+","+y+"])",sug_wfield(r,w,y));
+      }
+      return S;
+    }
+    // a sequence: u_(n+1)=... or u[n+1]=...
+    bool seq=false;
+    if (t.size()>3 && sug_alpha(t[0])){
+      for (const char * h:{"[n+1]=","_(n+1)=","_n+1=","_(n+1=","_n+1)="})
+        if (t.compare(1,strlen(h),h)==0) seq=true;
+    }
+    if (seq){
+      const char u=t[0];
+      const std::string rhs=t.substr(t.find('=')+1);
+      // the graph of the sequence: u_n as x, u_0 from another formula (otherwise 1)
+      const std::string fx=sug_replace_term(rhs,u,"x",true);
+      const std::string c0=sug_companion([&](const std::string & g){ const size_t l=sug_term(g,0,u,"0",true); return l && l<g.size() && g[l]=='='; },t);
+      const std::string u0=c0.empty()?"1":c0.substr(c0.find('=')+1);
+      if (!sug_word(fx,'n',false)) sug_add(S,"Tracer la suite (plotseq)","Plot the sequence (plotseq)","plotseq("+fx+",x=["+u0+",-5,5],10)",sug_wseq(fx,u0));
+      sug_add(S,"Terme general (rsolve)","General term (rsolve)","rsolve("+std::string(1,u)+"(n+1)="+sug_replace_term(rhs,u,std::string(1,u)+"(n)",false)+","+u+"(n)"+(c0.empty()?"":","+std::string(1,u)+"(0)="+u0)+")");
+      return S;
+    }
+    if (!rel.empty()){
+      const std::string z=cplx && !hasv("x")?(hasv("z")?"z":x):x;
+      if (rel=="=" && vars.size()==2 && hasv("x") && hasv("y") && !cplx) sug_add(S,"Tracer la courbe","Plot the curve","plotimplicit("+t+",[x,y])",sug_wimplicit(t));
+      if (rel=="=" && cplx) sug_add(S,"Resoudre dans C","Solve in C","csolve("+t+","+z+")");
+      sug_add(S,"Resoudre","Solve","solve("+t+","+x+")");
+      if (rel=="=" && !cplx) sug_add(S,"Valeurs approchees","Approximate solutions","fsolve("+t+","+x+")");
+      if (rel=="=" && vars.size()>1){ const std::string two=vars[0]+","+vars[1]; sug_add(S,"Resoudre pour "+two,"Solve for "+two,"solve("+t+",["+two+"])"); }
+      if (rel=="=" && vars.size()==1 && !cplx){ const std::vector<std::string> ab=sug_split(t,'='); if (ab.size()==2) sug_add(S,"Tracer les deux membres","Plot both sides","plot(["+ab[0]+","+ab[1]+"],"+x+")",sug_wplot("plot","["+ab[0]+","+ab[1]+"]",x,"-5","5","xstep",lang==1?"[membre gauche, membre droit]":"[left side, right side]")); }
+      return S;
+    }
+    // an expression
+    const bool calc=sug_has(t,"integrate(") || sug_has(t,"limit(") || sug_has(t,"sum(") || sug_has(t,"diff(") || sug_has(t,"product(");
+    if (vars.empty() || calc){ // a value
+      sug_add(S,"Valeur exacte","Exact value","simplify("+t+")");
+      sug_add(S,"Valeur approchee","Approximate value","evalf("+t+")");
+      if (cplx){ sug_add(S,"Forme algebrique","Rectangular form","evalc("+t+")"); sug_add(S,"Module","Modulus","abs("+t+")"); sug_add(S,"Argument","Argument","arg("+t+")"); }
+      return S;
+    }
+    bool funcs=false;
+    for (const char * fn:{"sin(","cos(","tan(","exp(","ln(","log(","sqrt(","abs(","atan(","asin(","acos(","sinh(","cosh(","tanh("}) if (sug_has(t,fn)) funcs=true;
+    bool frac=false; // a division by something with the variable (roughly)
+    for (size_t k=0;k+1<t.size();++k) if (t[k]=='/' && (t[k+1]=='(' || !isdigit((unsigned char)t[k+1]))) frac=true;
+    if (vars.size()==1 && !funcs){ // a polynomial or a rational fraction in x
+      sug_add(S,"Factoriser","Factor","factor("+t+")");
+      if (frac){
+        sug_add(S,"Simplifier","Simplify","simplify("+t+")");
+        sug_add(S,"Elements simples","Partial fractions","partfrac("+t+","+x+")");
+      }
+      else {
+        sug_add(S,"Developper","Expand","expand("+t+")");
+        sug_add(S,"Racines","Roots","solve("+t+"=0,"+x+")");
+        int deg=0; // x^2 (not in a name)
+        for (size_t k=0;(k=t.find(x+"^",k))!=std::string::npos;k+=x.size()){
+          if (k && (sug_alpha(t[k-1]) || t[k-1]=='_')) continue;
+          size_t q=k+x.size()+1;
+          if (q<t.size() && t[q]=='(') ++q;
+          if (q<t.size() && isdigit((unsigned char)t[q])) deg=std::max(deg,atoi(t.c_str()+q));
+        }
+        if (deg==2) sug_add(S,"Forme canonique","Canonical form","canonical_form("+t+","+x+")"); // (a trinomial)
+      }
+    }
+    else {
+      sug_add(S,"Simplifier","Simplify","simplify("+t+")");
+      if (!funcs) sug_add(S,"Factoriser","Factor","factor("+t+")");
+    }
+    sug_add(S,"Deriver","Derivative","diff("+t+","+x+")");
+    sug_add(S,"Primitive","Antiderivative","integrate("+t+","+x+")");
+    if (vars.size()==1){
+      sug_add(S,"Variations","Variations","tabvar("+t+","+x+")");
+      sug_add(S,"Tracer","Plot","plot("+t+","+x+")",sug_wplot("plot",t,x,"-5","5","xstep"));
+      if (funcs || frac) sug_add(S,"Limite en +inf","Limit at +inf","limit("+t+","+x+",+inf)");
+      if (funcs) sug_add(S,"Taylor en 0","Taylor at 0","taylor("+t+","+x+"=0,5)");
+    }
+    if (cplx) sug_add(S,"Forme algebrique","Rectangular form","evalc("+t+")");
+    return S;
+  }
+  // an assignment written in the statement (M=[[1,2],[3,4]], P=x^2+1: a capital name, or a
+  // matrix, a list): the value stored first, M:=..., then the command on its name, M:=...;det(M)
+  static sug_list sug_suggestions0(const std::string & t0){
+    const std::string t=sug_trim(t0);
+    // several definitions a=1,b=2 (or ;): a:=1;b:=2; (not two coordinates x(t)=...,y(t)=...: a curve)
+    for (char c:{',',';'}){
+      const std::vector<std::string> p=sug_split(t,c);
+      if (p.size()<2) continue;
+      std::string f,v,e,nm,cmd,names,cmds;
+      if (p.size()==2 && sug_def(sug_trim(p[0]),f,v,e) && sug_def(sug_trim(p[1]),f,v,e)) continue;
+      bool all=true;
+      for (const std::string & q:p){
+        if (!sug_definition(q,nm,cmd)){ all=false; break; }
+        names+=(names.empty()?"":", ")+nm;
+        cmds+=cmd+";";
+      }
+      if (all){
+        sug_list S;
+        sug_add(S,"Definir "+names,"Define "+names,cmds);
+        return S;
+      }
+    }
+    // a lower case name: Define, then what to do with the equation
+    {
+      std::string nm,cmd;
+      if (!t.empty() && t[0]>='a' && t[0]<='z' && sug_definition(t,nm,cmd) && !sug_has(cmd,"):=")){
+        const size_t k=cmd.find(":=");
+        if (k+2<cmd.size() && cmd[k+2]!='['){
+          sug_list S;
+          sug_add(S,"Definir "+nm,"Define "+nm,cmd);
+          const sug_list S1=sug_suggestions1(t);
+          S.insert(S.end(),S1.begin(),S1.end());
+          return S;
+        }
+      }
+    }
+    size_t j=0;
+    if (!t.empty() && sug_alpha(t[0])){
+      j=1;
+      while (j<t.size() && sug_id(t[j])) ++j;
+    }
+    if (j && j+1<t.size() && t[j]=='=' && !strchr("=<>",t[j+1])){
+      const std::string nm=t.substr(0,j),val=t.substr(j+1),v=sug_trim(val);
+      if (sug_relation(val).empty() && !sug_in(sug_known,nm) && ((nm[0]>='A' && nm[0]<='Z') || (!v.empty() && v[0]=='['))){
+        sug_list S;
+        sug_add(S,"Definir "+nm,"Define "+nm,nm+":="+v);
+        for (const std::pair<std::string,std::string> & s:sug_suggestions1(v)){
+          const size_t k=s.second.find(v);
+          S.push_back(std::make_pair(s.first,nm+":="+v+";"+(k!=std::string::npos?s.second.substr(0,k)+nm+s.second.substr(k+v.size()):s.second)));
+        }
+        return S;
+      }
+    }
+    return sug_suggestions1(t);
+  }
+  static bool sug_steps(const std::string & c){ // a calculation that showsteps details
+    for (const char * f:{"diff(","integrate(","limit(","sum(","solve(","factor(","rref(","desolve("}) if (c.compare(0,strlen(f),f)==0) return true; // (rref, desolve: giac's steps, gprintf)
+    return false;
+  }
+  // what to do with formula t: [label, command]..., the formula itself first; each derivative,
+  // integral, limit, sum, equation or factorization followed by the same with its steps
+  static sug_list ocr_suggestions(const std::string & t0,GIAC_CONTEXT){
+    sug_list R;
+    sug_forms.clear();
+    sug_add(R,"Inserer la formule","Insert the formula",t0);
+    const std::string t=sug_trim(t0);
+    bool name=!t.empty() && (sug_alpha(t[0]) || t[0]=='_'),nums=true;
+    for (size_t k=0;k<t.size();++k){
+      if (!(sug_id(t[k]) || (t[k]=='\'' && k))) name=false;
+      if (!strchr("+-0123456789., ()",t[k])) nums=false;
+    }
+    if (name || nums) // a name, numbers: nothing to do
+      return R;
+    const sug_list S=sug_suggestions0(t);
+    const bool calc=sug_has(t,"integrate(") || sug_has(t,"limit(") || sug_has(t,"sum(") || sug_has(t,"diff(");
+    if (calc && !sug_has(t,":=") && !sug_has(t,";") && !sug_steps(t)) // a calculation written in the statement
+      sug_add(R,"Calcul detaille (etapes)","Worked out (steps)","showsteps("+t+")");
+    for (const std::pair<std::string,std::string> & s:S){
+      if (sug_steps(t) && s.second=="simplify("+t+")") // the calculation itself: with its steps first
+        sug_add(R,"Calcul detaille (etapes)","Worked out (steps)","showsteps("+t+")");
+      R.push_back(s);
+      if (sug_steps(s.second) && !sug_has(s.second,":=") && !sug_has(s.second,";") && s.second.compare(0,5,"sum([")!=0)
+        R.push_back(std::make_pair(s.first+(lang==1?" (etapes)":" (steps)"),"showsteps("+s.second+")"));
+    }
+    return R;
+  }
+  static int sug_form(const sug_form_spec & w,std::string & cmd,GIAC_CONTEXT); // below (the assistant's form)
+  // formula t chosen: what to do with it; the key of Console_Input, -1 if nothing chosen (Esc:
+  // back to the image)
+  static int ocr_use(const std::string & t,GIAC_CONTEXT){
+    sug_list S=ocr_suggestions(t,contextptr);
+    std::vector<const char *> items(S.size()+1,(const char *)0);
+    for (size_t i=0;i<S.size();++i)
+      items[i]=S[i].first.c_str();
+    for (;;){
+      drawRectangle(0,0,LCD_WIDTH_PX,LCD_HEIGHT_PX,COLOR_WHITE); // (a list left: not left drawn)
+      const int j=select_item(&items[0],t.c_str(),true);
+      if (j<0)
+        return -1;
+      const sug_form_spec * w=sug_form_of(S[j].second);
+      if (!w)
+        return Console_Input(S[j].second.c_str());
+      std::string cmd; // a graph: its bounds in a form first (Esc: back to the list)
+      const int r=sug_form(*w,cmd,contextptr);
+      if (r==KEY_SHUTDOWN)
+        return r;
+      if (r==1)
+        return Console_Input(cmd.c_str());
+    }
+  }
+  // a list of formulas: the one chosen used (Esc in its menu: back to the list); -1 if none
+  static int ocr_choose(const std::vector<ocr_formula> & F,GIAC_CONTEXT){
+    if (F.empty()){
+      confirm(lang==1?"Aucune formule lue":"No formula read",lang==1?"(EXE)":"(EXE)");
+      return -1;
+    }
+    if (F.size()==1)
+      return ocr_use(F[0].giac,contextptr);
+    std::vector<std::string> lab;
+    for (const ocr_formula & f:F)
+      lab.push_back((f.doubtful?"? ":"")+f.giac);
+    std::vector<const char *> items(lab.size()+1,(const char *)0);
+    for (size_t i=0;i<lab.size();++i)
+      items[i]=lab[i].c_str();
+    for (;;){
+      const int j=select_item(&items[0],lang==1?"Formule":"Formula",true);
+      if (j<0)
+        return -1;
+      const int r=ocr_use(F[j].giac,contextptr);
+      if (r>=0)
+        return r;
+    }
+  }
+  // the image (w x h, gray) in the area [0,AW) x [0,AH) of the screen: its scale and offset
+  struct ocr_view { double sc; int ox,oy,AW,AH; };
+  static void ocr_draw(const unsigned char * im,int w,int h,const ocr_view & V,const std::vector<ocr_formula> & F,int sel,int rx0,int ry0,int rx1,int ry1){
+    drawRectangle(0,0,LCD_WIDTH_PX,V.AH,COLOR_WHITE);
+    const int dw=int(w*V.sc),dh=int(h*V.sc);
+    for (int y=0;y<dh;++y){
+      const int iy=int(y/V.sc);
+      for (int x=0;x<dw;++x){
+        const int ix=int(x/V.sc);
+        // the darkest of 2x2 samples of the pixel's square: thin strokes kept
+        int c=im[(size_t)iy*w+ix];
+        const int ix2=std::min(w-1,int((x+0.5)/V.sc)),iy2=std::min(h-1,int((y+0.5)/V.sc));
+        c=std::min(c,(int)im[(size_t)iy*w+ix2]);
+        c=std::min(c,(int)im[(size_t)iy2*w+ix]);
+        c=std::min(c,(int)im[(size_t)iy2*w+ix2]);
+        os_set_pixel(V.ox+x,V.oy+y,((c>>3)<<11)|((c>>2)<<5)|(c>>3));
+      }
+    }
+    for (size_t i=0;i<F.size();++i){ // the formulas read: framed (the one chosen last: in green, thick)
+      const ocr_formula & f=F[i];
+      const int a=V.ox+int(f.x0*V.sc),b=V.oy+int(f.y0*V.sc),c=V.ox+int(f.x1*V.sc),d=V.oy+int(f.y1*V.sc);
+      const bool s=int(i)==sel;
+      const int col=s?COLOR_GREEN:f.doubtful?COLOR_RED:COLOR_BLUE;
+      for (int e=0;e<(s?2:1);++e){
+        draw_line(a-e,b-e,c+e,b-e,col); draw_line(a-e,d+e,c+e,d+e,col); draw_line(a-e,b-e,a-e,d+e,col); draw_line(c+e,b-e,c+e,d+e,col);
+      }
+    }
+    if (rx0>=0){ // the zone being drawn
+      draw_line(rx0,ry0,rx1,ry0,COLOR_MAGENTA); draw_line(rx0,ry1,rx1,ry1,COLOR_MAGENTA);
+      draw_line(rx0,ry0,rx0,ry1,COLOR_MAGENTA); draw_line(rx1,ry0,rx1,ry1,COLOR_MAGENTA);
+    }
+  }
+  // ---- a PDF of the current folder (the Photo key, a .pdf chosen; sdk_pdf_open, sdk_pdf_page,
+  // sdk_pdf_rect: pdfmath/native/khicas_pdf.cc): its page drawn (the glyphs and lines read, not
+  // rendered: the boxes of the glyphs, their chars when large enough), its formulas framed; a
+  // formula touched, a zone drawn, the list; pages, zoom, scrolling
+  struct pdf_glyph { float x0,x1,top,bot,base,size; std::string ch; };
+  struct pdf_page_data { double w=595,h=842; std::vector<pdf_glyph> S; std::vector<ocr_formula> R,E; std::vector<bool> shown; };
+  static bool pdf_last=false; // the Photo key: the PDF read last (else the photo)
+  static std::string pdf_name;
+  static int pdf_npages=0,pdf_pageno=0,pdf_sel=-1;
+  static double pdf_zoom=1,pdf_sx=0,pdf_sy=0; // the zoom (1: the width of the page), the top left shown
+  static std::string pdf_unesc(const char * p,const char * e){
+    std::string s;
+    for (;p<e;++p){
+      if (*p=='\\' && p+1<e){ ++p; s+=*p=='n'?'\n':*p; }
+      else s+=*p;
+    }
+    return s;
+  }
+  static void pdf_parse(const char * t,pdf_page_data & P){
+    P=pdf_page_data();
+    for (const char * p=t;p && *p;){
+      const char * e=strchr(p,'\n');
+      if (!e) e=p+strlen(p);
+      char * q=0;
+      if (p[0]=='V'){ P.w=strtod(p+1,&q); P.h=strtod(q,&q); }
+      else if (p[0]=='S'){
+        pdf_glyph g;
+        g.x0=strtod(p+1,&q); g.x1=strtod(q,&q); g.top=strtod(q,&q); g.bot=strtod(q,&q); g.base=strtod(q,&q); g.size=strtod(q,&q);
+        if (q<e && *q==' ') ++q;
+        g.ch=pdf_unesc(q,e);
+        P.S.push_back(g);
+      }
+      else if (p[0]=='R'){
+        ocr_formula r;
+        r.x0=strtod(p+1,&q); r.x1=strtod(q,&q); r.y0=strtod(q,&q); r.y1=strtod(q,&q); r.doubtful=false;
+        P.R.push_back(r);
+      }
+      else if (p[0]=='E'){
+        ocr_formula f;
+        f.x0=strtod(p+1,&q); f.y0=strtod(q,&q); f.x1=strtod(q,&q); f.y1=strtod(q,&q);
+        const bool sh=strtol(q,&q,10)!=0;
+        if (q<e && *q==' ') ++q;
+        f.giac=pdf_unesc(q,e);
+        f.doubtful=false;
+        P.E.push_back(f);
+        P.shown.push_back(sh);
+      }
+      p=*e?e+1:e;
+    }
+    // an accent of a letter in 2 glyphs (OT1 fonts: e and ´ at the same place): the accent dropped
+    // (the letter is drawn without its accent)
+    std::vector<pdf_glyph> S;
+    for (size_t i=0;i<P.S.size();++i){
+      const pdf_glyph & g=P.S[i];
+      static const char * const acc[]={"\xc2\xb4","`","\xcb\x86","^","\xc2\xa8","\xcb\x9c","~","\xcb\x87","\xc2\xb8","\xcb\x98","\xcb\x9a","\xcb\x99","\xc2\xaf","\xcb\x8a","\xcb\x8b",0};
+      bool a=false;
+      for (int k=0;acc[k];++k) if (g.ch==acc[k]) a=true;
+      if (!a && g.ch.size()==2 && (unsigned char)g.ch[0]==0xcc) a=true; // (U+0300..U+033F: combining)
+      if (a){
+        bool over=false;
+        for (int d=-1;d<=1;d+=2){ // the previous or the next glyph under (or over) it
+          const int j=int(i)+d;
+          if (j<0 || j>=int(P.S.size())) continue;
+          const pdf_glyph & h=P.S[j];
+          const double w=std::min(g.x1-g.x0,h.x1-h.x0),o=std::min(g.x1,h.x1)-std::max(g.x0,h.x0);
+          if (w>0 && o>0.5*w && fabs(h.size-g.size)<0.3*g.size) over=true;
+        }
+        if (over) continue;
+      }
+      S.push_back(g);
+    }
+    P.S.swap(S);
+  }
+  // a char of a PDF drawn in ASCII (the fonts of the screen): an accented letter without its
+  // accent, a ligature in its letters, some symbols; "" if none
+  // the symbols drawn as one glyph (mi_symbol_glyph, as in the 2D history): their code in a word
+  // (pdf_ascii), 0x80+their index, their Unicode chars
+  static const struct { const char * name; unsigned u,u2; } pdf_syms[]={
+    {"alpha",0x3b1,0},{"beta",0x3b2,0x3d0},{"gamma",0x3b3,0},{"delta",0x3b4,0},{"epsilon",0x3b5,0x3f5},{"theta",0x3b8,0x3d1},
+    {"lambda",0x3bb,0},{"mu",0x3bc,0xb5},{"rho",0x3c1,0x3f1},{"sigma",0x3c3,0x3c2},{"tau",0x3c4,0},{"phi",0x3c6,0x3d5},
+    {"psi",0x3c8,0},{"omega",0x3c9,0},{"Gamma",0x393,0},{"Delta",0x394,0x2206},{"Theta",0x398,0},{"Lambda",0x39b,0},
+    {"Sigma",0x3a3,0x2211},{"Phi",0x3a6,0},{"Psi",0x3a8,0},{"Omega",0x3a9,0x2126},{"pi",0x3c0,0x3d6},{"oo",0x221e,0},
+    {"in",0x2208,0x220a},{"subset",0x2282,0x2286},{"cup",0x222a,0},{"cap",0x2229,0}};
+  static std::string pdf_ascii(const std::string & ch){
+    std::string r;
+    for (size_t i=0;i<ch.size();){
+      unsigned char c=ch[i];
+      unsigned u;
+      int n;
+      if (c<0x80){ u=c; n=1; }
+      else if ((c&0xe0)==0xc0){ u=c&31; n=2; }
+      else if ((c&0xf0)==0xe0){ u=c&15; n=3; }
+      else { u=c&7; n=4; }
+      for (int k=1;k<n && i+k<ch.size();++k) u=(u<<6)|(ch[i+k]&63);
+      i+=n;
+      if (u>' ' && u<127){ r+=char(u); continue; }
+      static const char * const lat="AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty"; // U+C0..U+FF
+      {
+        size_t k=0;
+        for (;k<sizeof(pdf_syms)/sizeof(pdf_syms[0]);++k) if (u==pdf_syms[k].u || u==pdf_syms[k].u2) break;
+        if (k<sizeof(pdf_syms)/sizeof(pdf_syms[0])){ r+=char(0x80+k); continue; } // (a glyph)
+      }
+      if (u>=0xc0 && u<=0xff){ r+=lat[u-0xc0]; continue; }
+      switch (u){
+      case 0x152: r+="OE"; continue; case 0x153: r+="oe"; continue;
+      case 0xfb00: r+="ff"; continue; case 0xfb01: r+="fi"; continue; case 0xfb02: r+="fl"; continue; case 0xfb03: r+="ffi"; continue; case 0xfb04: r+="ffl"; continue;
+      case 0x2212: case 0x2013: case 0x2014: case 0x2010: r+='-'; continue;
+      case 0x2018: case 0x2019: case 0x2032: r+='\''; continue;
+      case 0x201c: case 0x201d: r+='"'; continue;
+      case 0xb7: case 0x22c5: case 0x2022: r+='.'; continue;
+      case 0xd7: r+='x'; continue;
+      case 0x2264: r+='<'; continue; case 0x2265: r+='>'; continue;
+      case 0x2192: case 0x27f6: r+="->"; continue; case 0x21d2: case 0x27f9: r+="=>"; continue; case 0x21d4: case 0x27fa: r+="<=>"; continue;
+      case 0x3b7: r+="eta"; continue; case 0x3b6: r+="zeta"; continue; case 0x3be: r+="xi"; continue; case 0x3bd: r+="nu"; continue; // (no glyph)
+      case 0x3ba: r+="kappa"; continue; case 0x3c7: r+="chi"; continue; case 0x3b9: r+="iota"; continue; case 0x3c5: r+="upsilon"; continue;
+      case 0x3a0: r+="Pi"; continue; case 0x39e: r+="Xi"; continue; case 0x3a5: r+="Upsilon"; continue;
+      case 0x1b: case 0x0b: r+="ff"; continue; case 0x1c: case 0x0c: r+="fi"; continue; case 0x1d: case 0x0d: r+="fl"; continue; // (the ligatures of a T1 or OT1 font without
+      case 0x1e: case 0x0e: r+="ffi"; continue; case 0x1f: case 0x0f: r+="ffl"; continue; // ToUnicode)
+      case 0x131: r+='i'; continue; case 0x237: r+='j'; continue;
+      case 0x2223: r+='|'; continue;
+      }
+      return ""; // (Greek, math symbols: a box)
+    }
+    return r;
+  }
+  extern "C" void putchar_nock(int x0,int y0,char ch,int fg,int bg,int fontSize); // k_csdk.c
+  static void pdf_draw(const pdf_page_data & P,double s,int AH,int rx0,int ry0,int rx1,int ry1){
+    drawRectangle(0,0,LCD_WIDTH_PX,AH,COLOR_WHITE);
+    const int pw=int((P.w-pdf_sx)*s); // the right of the page
+    if (pw<LCD_WIDTH_PX) drawRectangle(std::max(0,pw),0,LCD_WIDTH_PX-std::max(0,pw),AH,50712); // (grey beyond the page)
+    // the glyphs: the words large enough in the screen's fonts (16 14 12 8 pixels high, fixed
+    // width), on their baseline; the font of a line: the largest one where its words fit (not
+    // larger than its glyphs), a word cut not to cover the next one; the others: their boxes
+    struct Word { int i,j; std::string a; int X0,B; double room,px,base,size; int fs; };
+    std::vector<Word> W;
+    std::vector<int> boxes;
+    const int n=P.S.size();
+    auto cwof=[](int fs){ return fs==16?8:fs==14?7:fs==12?6:5; };
+    for (int i=0;i<n;){
+      const pdf_glyph & g=P.S[i];
+      const double px=g.size*s; // its size on the screen
+      std::string a=pdf_ascii(g.ch);
+      if (a.empty() || px<9){ boxes.push_back(i++); continue; }
+      int j=i+1;
+      while (j<n){ // a word: the next glyphs on the same baseline, close
+        const pdf_glyph & h=P.S[j],& p=P.S[j-1];
+        if (fabs(h.base-g.base)>0.1*g.size || fabs(h.size-g.size)>0.05*g.size || h.x0<p.x1-0.3*g.size || h.x0-p.x1>0.2*g.size) break;
+        const std::string b=pdf_ascii(h.ch);
+        if (b.empty()) break;
+        if (h.x0-p.x1>0.12*g.size) a+=' '; // (a small space in the word: a space)
+        a+=b;
+        ++j;
+      }
+      // the room: up to the next glyph on this line
+      double xe=P.S[j-1].x1;
+      if (j<n && fabs(P.S[j].base-g.base)<0.3*g.size && P.S[j].x0>P.S[j-1].x1) xe=P.S[j].x0;
+      Word w;
+      w.i=i; w.j=j; w.a=a; w.X0=int((g.x0-pdf_sx)*s); w.B=int((g.base-pdf_sy)*s); w.room=(xe-pdf_sx)*s-w.X0; w.px=px; w.base=g.base; w.size=g.size;
+      w.fs=px>=15?16:px>=12.5?14:12;
+      while (w.fs>8 && int(w.a.size())*cwof(w.fs)>w.room+1) w.fs=w.fs==16?14:w.fs==14?12:8;
+      W.push_back(w);
+      i=j;
+    }
+    for (size_t k=0;k<W.size();){ // the lines: the smallest font of their words
+      size_t l=k+1;
+      int fs=W[k].fs;
+      while (l<W.size() && fabs(W[l].base-W[k].base)<0.3*W[k].size && fabs(W[l].size-W[k].size)<0.05*W[k].size){ fs=std::min(fs,W[l].fs); ++l; }
+      for (size_t m=k;m<l;++m) W[m].fs=fs;
+      k=l;
+    }
+    for (Word & w:W){
+      const int fs=w.fs,cw=cwof(fs),y=w.B-(fs==8?6:fs==12?9:fs==14?13:14);
+      if (y<0 || y+fs>AH || w.X0<0 || w.X0>=LCD_WIDTH_PX){ for (int k=w.i;k<w.j;++k) boxes.push_back(k); continue; }
+      std::string a=w.a;
+      const int room=std::max(1,int((w.room+1)/cw));
+      if (int(a.size())>room) a=a.substr(0,room);
+      if (int(a.size())*cw+w.X0>LCD_WIDTH_PX) a=a.substr(0,std::max(0,(LCD_WIDTH_PX-w.X0)/cw));
+      for (size_t k=0;k<a.size();){ // the ASCII parts, the symbols (a greek letter, pi, oo: one glyph)
+        const int X=w.X0+cw*int(k);
+        if ((unsigned char)a[k]>=0x80){
+          mi_symbol_glyph(pdf_syms[(unsigned char)a[k]-0x80].name,X,w.B,cw,fs<=12);
+          ++k;
+          continue;
+        }
+        size_t l=k;
+        while (l<a.size() && (unsigned char)a[l]<0x80) ++l;
+        const std::string b=a.substr(k,l-k);
+        if (fs==16) os_draw_string(X,y,COLOR_BLACK,COLOR_WHITE,b.c_str());
+        else if (fs==14) os_draw_string_medium(X,y,COLOR_BLACK,COLOR_WHITE,b.c_str());
+        else if (fs==12) os_draw_string_small(X,y,COLOR_BLACK,COLOR_WHITE,b.c_str());
+        else for (size_t m=0;m<b.size();++m) putchar_nock(X+5*int(m),y+prime_statusarea,b[m],0,0xffffff,8); // (5x8, RGB888 colors)
+        k=l;
+      }
+    }
+    for (int i:boxes){ // the box of a glyph (a char too small to be read: in grey; not ASCII: its outline)
+      const pdf_glyph & g=P.S[i];
+      const bool ascii=!pdf_ascii(g.ch).empty();
+      const int X0=int((g.x0-pdf_sx)*s),X1=int((g.x1-pdf_sx)*s),Y0=int((g.top-pdf_sy)*s),Y1=int((g.bot-pdf_sy)*s);
+      if (X1<0 || X0>=LCD_WIDTH_PX || Y1<0 || Y0>=AH) continue;
+      const int x0=std::max(0,X0),y0=std::max(0,Y0),x1=std::min(LCD_WIDTH_PX,std::max(X1,X0+1)),y1=std::min(AH,std::max(Y1,Y0+1));
+      if (pdf_ascii(g.ch)=="-"){ // a minus too small for a font (an exponent): a black line
+        const int ym=std::min(AH-1,std::max(0,(Y0+Y1)/2));
+        drawRectangle(x0,ym,std::max(2,x1-x0),std::max(1,int(g.size*s/12)),COLOR_BLACK);
+      }
+      else if (ascii || x1-x0<3 || y1-y0<3)
+        drawRectangle(x0,y0,std::max(1,x1-x0),std::max(1,y1-y0),ascii?50712:42292);
+      else {
+        drawRectangle(x0,y0,x1-x0,1,33808); drawRectangle(x0,y1-1,x1-x0,1,33808);
+        drawRectangle(x0,y0,1,y1-y0,33808); drawRectangle(x1-1,y0,1,y1-y0,33808);
+      }
+    }
+    for (const ocr_formula & r:P.R){ // the lines
+      const int X0=int((r.x0-pdf_sx)*s),X1=int((r.x1-pdf_sx)*s),Y0=int((r.y0-pdf_sy)*s),Y1=int((r.y1-pdf_sy)*s);
+      if (X1<0 || X0>=LCD_WIDTH_PX || Y1<0 || Y0>=AH) continue;
+      const int x0=std::max(0,X0),y0=std::max(0,Y0);
+      drawRectangle(x0,y0,std::max(1,std::min(LCD_WIDTH_PX,X1)-x0),std::max(1,std::min(AH,Y1)-y0),COLOR_BLACK);
+    }
+    for (size_t i=0;i<P.E.size();++i){ // the formulas: framed (the one chosen last: in green)
+      if (!P.shown[i]) continue;
+      const ocr_formula & f=P.E[i];
+      const int a=int((f.x0-pdf_sx)*s)-2,b=int((f.y0-pdf_sy)*s)-2,c=int((f.x1-pdf_sx)*s)+2,d=int((f.y1-pdf_sy)*s)+2;
+      if (c<0 || a>=LCD_WIDTH_PX || d<0 || b>=AH) continue;
+      const int col=int(i)==pdf_sel?COLOR_GREEN:COLOR_BLUE;
+      auto line=[&](int x0,int y0,int x1,int y1){
+        x0=std::max(0,std::min(LCD_WIDTH_PX-1,x0)); x1=std::max(0,std::min(LCD_WIDTH_PX-1,x1));
+        y0=std::max(0,std::min(AH-1,y0)); y1=std::max(0,std::min(AH-1,y1));
+        draw_line(x0,y0,x1,y1,col);
+      };
+      line(a,b,c,b); line(a,d,c,d); line(a,b,a,d); line(c,b,c,d);
+    }
+    if (rx0>=0){ // the zone being drawn
+      draw_line(rx0,ry0,rx1,ry0,COLOR_MAGENTA); draw_line(rx0,ry1,rx1,ry1,COLOR_MAGENTA);
+      draw_line(rx0,ry0,rx0,ry1,COLOR_MAGENTA); draw_line(rx1,ry0,rx1,ry1,COLOR_MAGENTA);
+    }
+  }
+  // ---- a LaTeX file (.tex): its formulas ($...$, \[...\], equation, align...) read as giac texts
+  struct tex_tok { int t; std::string s; }; // t: 0 a char, 1 a command (\name, \, \\ \{...)
+  static std::vector<tex_tok> tex_lex(const std::string & s){
+    std::vector<tex_tok> v;
+    for (size_t i=0;i<s.size();){
+      const char c=s[i];
+      if (c=='\\' && i+1<s.size()){
+        size_t j=i+1;
+        if (isalpha((unsigned char)s[j])){
+          while (j<s.size() && isalpha((unsigned char)s[j])) ++j;
+          v.push_back(tex_tok{1,s.substr(i+1,j-i-1)});
+          while (j<s.size() && s[j]==' ') ++j; // (the blanks after a command name)
+          i=j;
+        }
+        else { v.push_back(tex_tok{1,s.substr(j,1)}); i=j+1; }
+        continue;
+      }
+      if (isspace((unsigned char)c) || c=='~'){ ++i; continue; }
+      v.push_back(tex_tok{0,std::string(1,c)});
+      ++i;
+    }
+    return v;
+  }
+  struct tex_conv {
+    const std::vector<tex_tok> & T;
+    size_t i=0;
+    tex_conv(const std::vector<tex_tok> & t):T(t){}
+    bool ch(size_t k,const char * c) const { return k<T.size() && T[k].t==0 && T[k].s==c; }
+    bool cmd(size_t k,const char * c) const { return k<T.size() && T[k].t==1 && T[k].s==c; }
+    static bool atomic(const std::string & s){ // a name, a number, f(...), (...): no parentheses needed
+      if (s.empty()) return true;
+      int d=0;
+      for (size_t k=0;k<s.size();++k){
+        const char c=s[k];
+        if (c=='(' || c=='[') ++d;
+        else if (c==')' || c==']') --d;
+        else if (!d && !(isalnum((unsigned char)c) || c=='_' || c=='.' || c=='\'')) return false;
+      }
+      return true;
+    }
+    static std::string par(const std::string & s){ return atomic(s)?s:"("+s+")"; }
+    // the next argument: {...}, a command, a char
+    std::string arg(){
+      if (i>=T.size()) return "";
+      if (ch(i,"{")){ ++i; std::string r=seq(0); if (ch(i,"}")) ++i; return r; }
+      std::string r;
+      if (T[i].t==0 && isdigit((unsigned char)T[i].s[0])){ r=T[i].s; ++i; return r; } // (^23: 2, then 3)
+      return item();
+    }
+    std::string sub_or_sup(char c){ // _x ^x after a \sum, \int...: its text, "" if none
+      if (ch(i,c=='_'?"_":"^")){ ++i; return arg(); }
+      return "";
+    }
+    // a matrix environment, the rows of an array: [[a,b],[c,d]]
+    std::string rows(const std::string & env){
+      std::vector<std::vector<std::string> > R(1);
+      R.back().push_back("");
+      for (;i<T.size();){
+        if (cmd(i,"end")){ i+=2; while (i<T.size() && !ch(i,"}")) ++i; ++i; break; }
+        if (cmd(i,"\\")){ ++i; R.push_back(std::vector<std::string>(1,"")); continue; }
+        if (ch(i,"&")){ ++i; R.back().push_back(""); continue; }
+        R.back().back()+=seq(2);
+      }
+      while (!R.empty() && R.back().size()==1 && R.back()[0].empty()) R.pop_back();
+      std::string r="[";
+      bool one=env=="array";
+      for (size_t a=0;a<R.size();++a) if (R[a].size()!=1) one=false;
+      if (env=="cases" || one){ // a system: its equations (the conditions after & left out)
+        for (size_t a=0;a<R.size();++a) r+=(a?",":"")+R[a][0];
+        return r+"]";
+      }
+      for (size_t a=0;a<R.size();++a){
+        r+=a?",[":"[";
+        for (size_t b=0;b<R[a].size();++b) r+=(b?",":"")+R[a][b];
+        r+="]";
+      }
+      r+="]";
+      if (env=="vmatrix") return "det("+r+")";
+      return r;
+    }
+    // an item: a number, a letter, a group, a command and its arguments
+    std::string item(){
+      if (i>=T.size()) return "";
+      const tex_tok & k=T[i];
+      if (k.t==0){
+        const char c=k.s[0];
+        if (isdigit((unsigned char)c) || (c=='.' && i+1<T.size() && T[i+1].t==0 && isdigit((unsigned char)T[i+1].s[0]))){
+          std::string r;
+          while (i<T.size() && T[i].t==0 && (isdigit((unsigned char)T[i].s[0]) || (T[i].s=="." && i+1<T.size() && T[i+1].t==0 && isdigit((unsigned char)T[i+1].s[0])))){ r+=T[i].s; ++i; }
+          if (ch(i,"{") && ch(i+1,",") && ch(i+2,"}") && i+3<T.size() && T[i+3].t==0 && isdigit((unsigned char)T[i+3].s[0])){ // 3{,}5: 3.5
+            i+=3; r+=".";
+            while (i<T.size() && T[i].t==0 && isdigit((unsigned char)T[i].s[0])){ r+=T[i].s; ++i; }
+          }
+          return r;
+        }
+        if (isalpha((unsigned char)c)){ ++i; return k.s; }
+        if (c=='{'){ ++i; std::string r=seq(0); if (ch(i,"}")) ++i; return "("+r+")"; }
+        if (c=='(' || c=='['){
+          ++i;
+          std::string r=seq(c=='('?3:4);
+          if (ch(i,c=='('?")":"]")) ++i;
+          return (c=='('?"(":"[")+r+(c=='('?")":"]");
+        }
+        if (c=='|'){ ++i; std::string r=seq(5); if (ch(i,"|")) ++i; return "abs("+r+")"; }
+        return "";
+      }
+      const std::string & n=k.s;
+      ++i;
+      if (n=="frac" || n=="dfrac" || n=="tfrac" || n=="cfrac"){ const std::string a=arg(),b=arg(); return par(a)+"/"+par(b); }
+      if (n=="binom" || n=="dbinom" || n=="tbinom"){ const std::string a=arg(),b=arg(); return "binomial("+a+","+b+")"; }
+      if (n=="sqrt"){
+        std::string idx;
+        if (ch(i,"[")){ ++i; idx=seq(4); if (ch(i,"]")) ++i; }
+        const std::string a=arg();
+        return idx.empty()?"sqrt("+a+")":"surd("+a+","+idx+")";
+      }
+      if (n=="left" || n=="right" || n=="big" || n=="Big" || n=="bigg" || n=="Bigg" || n=="bigl" || n=="bigr" || n=="Bigl" || n=="Bigr"){
+        if (ch(i,".")){ ++i; return ""; }
+        if (n=="left" && (ch(i,"|") || cmd(i,"vert") || cmd(i,"lvert"))){ ++i; std::string r=seq(6); if (cmd(i,"right")) i+=2; return "abs("+r+")"; }
+        if (n=="left" && (cmd(i,"{") || cmd(i,"lbrace"))){ ++i; std::string r=seq(7); if (cmd(i,"right")) i+=2; return !r.empty() && r[0]=='['?r:"["+r+"]"; } // (a system: its list)
+        if (n=="left" && (ch(i,"(") || ch(i,"["))){ const char c=T[i].s[0]; ++i; std::string r=seq(7); if (cmd(i,"right")) i+=2; return c=='('?"("+r+")":"["+r+"]"; }
+        return ""; // (a delimiter alone: left as it is next)
+      }
+      if (n=="lvert" || n=="vert"){ std::string r=seq(6); if (cmd(i,"rvert") || cmd(i,"vert")) ++i; return "abs("+r+")"; }
+      if (n=="text" || n=="mbox" || n=="textrm" || n=="textbf" || n=="textit" || n=="label" || n=="tag" || n=="hspace" || n=="vspace" || n=="intertext"){ arg(); return ""; }
+      if (n=="mathrm" || n=="mathbf" || n=="mathit" || n=="mathbb" || n=="mathcal" || n=="boldsymbol" || n=="bm" || n=="vec" || n=="overrightarrow" || n=="overline" || n=="widehat" || n=="hat" || n=="tilde" || n=="operatorname" || n=="displaystyle" || n=="textstyle"){
+        if (n=="displaystyle" || n=="textstyle") return "";
+        std::string a=arg();
+        if (n=="mathrm" && a=="d") return "d"; // (\mathrm{d}x)
+        return a;
+      }
+      if (n=="begin"){
+        std::string env;
+        if (ch(i,"{")){ ++i; while (i<T.size() && !ch(i,"}")) env+=T[i++].s; ++i; }
+        if (env=="array" && ch(i,"{")){ int d=0; do { if (ch(i,"{")) ++d; if (ch(i,"}")) --d; ++i; } while (i<T.size() && d); }
+        return rows(env);
+      }
+      // \int, \sum, \prod, \lim and their bounds; the function names
+      if (n=="int" || n=="iint" || n=="oint"){
+        std::string a=sub_or_sup('_'),b=sub_or_sup('^');
+        if (a.empty()) a=sub_or_sup('_');
+        if (cmd(i,"limits")) ++i;
+        // the integrand: to d<letter> (dx, \,dx, \mathrm{d}x) at this level
+        size_t j=i,e=T.size();
+        int d=0;
+        for (;j<T.size();++j){
+          if (ch(j,"{") || ch(j,"(") || ch(j,"[")) ++d;
+          if (ch(j,"}") || ch(j,")") || ch(j,"]")){ if (!d) break; --d; }
+          if (d) continue;
+          if (ch(j,"d") && j+1<T.size() && T[j+1].t==0 && isalpha((unsigned char)T[j+1].s[0]) && !(j>i && T[j-1].t==0 && isalpha((unsigned char)T[j-1].s[0]))){ e=j; break; }
+          if (cmd(j,"mathrm") && ch(j+1,"{") && ch(j+2,"d") && ch(j+3,"}")){ e=j; break; }
+          if (ch(j,"=") || ch(j,"+") || ch(j,"-") || ch(j,"&")) break;
+        }
+        std::string var="x";
+        const size_t stop=e;
+        tex_conv c(T);
+        c.i=i;
+        std::string f;
+        while (c.i<stop) f+=c.next_piece(stop,f);
+        i=c.i;
+        if (e<T.size()){
+          if (cmd(e,"mathrm")){ i=e+4; }
+          else i=e+1;
+          if (i<T.size()) var=T[i++].s;
+        }
+        if (e>=T.size()){ // \int\frac{dx}{1+x^2}: d<letter> as the numerator
+          const size_t p=f.find("(d*");
+          if (p!=std::string::npos && p+5<f.size() && isalpha((unsigned char)f[p+3]) && f.compare(p+4,2,")/")==0){
+            var=f.substr(p+3,1);
+            f=f.substr(0,p)+"1/"+f.substr(p+6);
+          }
+        }
+        if (f.empty()) f="1";
+        return "integrate("+f+","+var+(a.empty()?"":","+a+","+b)+")";
+      }
+      if (n=="sum" || n=="prod"){
+        std::string a=sub_or_sup('_'),b=sub_or_sup('^');
+        if (a.empty()) a=sub_or_sup('_');
+        if (cmd(i,"limits")) ++i;
+        const std::string f=seq(8);
+        std::string k="k",a0="0";
+        const size_t p=a.find('=');
+        if (p!=std::string::npos){ k=a.substr(0,p); a0=a.substr(p+1); }
+        else if (!a.empty()) k=a;
+        return std::string(n=="sum"?"sum(":"product(")+f+","+k+","+a0+(b.empty()?",inf":","+b)+")";
+      }
+      if (n=="lim" || n=="limsup" || n=="liminf"){
+        std::string a=sub_or_sup('_');
+        if (cmd(i,"limits")) ++i;
+        const std::string f=seq(8);
+        std::string x="x",x0="inf";
+        const size_t p=a.find("->");
+        if (p!=std::string::npos){ x=a.substr(0,p); x0=a.substr(p+2); }
+        if (!x0.empty() && (x0.back()=='+' || x0.back()=='-')){ const char s=x0.back(); x0.pop_back(); return "limit("+f+","+x+","+x0+","+(s=='+'?"1":"-1")+")"; }
+        return "limit("+f+","+x+","+x0+")";
+      }
+      static const char * const fn[]={"sin","cos","tan","cot","sec","csc","arcsin","arccos","arctan","sinh","cosh","tanh","ln","log","exp","det","max","min","gcd","arg","sgn","deg",0};
+      for (int f=0;fn[f];++f){
+        if (n!=fn[f]) continue;
+        std::string name=n;
+        if (name=="arcsin") name="asin"; else if (name=="arccos") name="acos"; else if (name=="arctan") name="atan";
+        std::string pw;
+        if (ch(i,"^")){ ++i; pw=arg(); }
+        std::string a;
+        if (ch(i,"(")){ ++i; a=seq(3); if (ch(i,")")) ++i; }
+        else if (cmd(i,"left") && ch(i+1,"(")){ i+=2; a=seq(7); if (cmd(i,"right")) i+=2; }
+        else a=seq(8);
+        const std::string r=name+"("+a+")";
+        return pw.empty()?r:r+"^"+par(pw);
+      }
+      static const char * const sym[][2]={{"cdot","*"},{"times","*"},{"div","/"},{"pm","+"},{"mp","-"},{"le","<="},{"leq","<="},{"leqslant","<="},{"ge",">="},{"geq",">="},{"geqslant",">="},
+        {"neq","!="},{"ne","!="},{"approx","="},{"simeq","="},{"to","->"},{"rightarrow","->"},{"longrightarrow","->"},{"mapsto","->"},{"infty","inf"},{"in"," in "},
+        {"partial","partial"},{"ldots",""},{"cdots",""},{"dots",""},{",",""},{";",""},{":",""},{"!",""},{" ",""},{"quad",""},{"qquad",""},{"limits",""},{"nolimits",""},
+        {"{","["},{"}","]"},{"lbrace","["},{"rbrace","]"},{"langle","("},{"rangle",")"},{"lbrack","["},{"rbrack","]"},{"%","%"},{"_","_"},{"varepsilon","epsilon"},{"vartheta","theta"},
+        {"varphi","phi"},{"varrho","rho"},{"varsigma","sigma"},{"varpi","pi"},{"ell","l"},{"imath","i"},{"jmath","j"},{"nonumber",""},{"notag",""},{"N","N"},{"Z","Z"},{"R","R"},{"C","C"},{0,0}};
+      for (int s=0;sym[s][0];++s) if (n==sym[s][0]) return sym[s][1];
+      return n; // (alpha, beta..., pi: their names)
+    }
+    // the next piece of a sequence: an item, ^, _, an operator; implicit products (2x, xy)
+    std::string next_piece(size_t stop,const std::string & before){
+      (void)stop;
+      if (ch(i,"^")){ ++i; const std::string a=arg(); return "^"+par(a); }
+      if (ch(i,"_")){ // an index: u_n, x_{12} (a name), else left out
+        ++i;
+        const std::string a=arg();
+        size_t b=before.size();
+        while (b>0 && (isalnum((unsigned char)before[b-1]) || before[b-1]=='_')) --b;
+        if (!(b<before.size() && isalpha((unsigned char)before[b])) || a.empty()) return "";
+        bool simple=true;
+        for (char c:a) if (!isalnum((unsigned char)c)) simple=false;
+        return simple?"_"+a:"_("+a+")"; // (u_(n+1): a sequence's term)
+      }
+      if (ch(i,"'")){ ++i; return "'"; }
+      if (ch(i,"!")){ ++i; return "!"; }
+      if (i<T.size() && T[i].t==0 && strchr("+-=<>,*/;:",T[i].s[0])){ std::string r=T[i++].s; if (r==";") r=","; if (r==":") r=""; return r; }
+      const size_t i0=i;
+      std::string it=item();
+      if (i==i0){ ++i; return ""; } // (an unknown char)
+      if (it.empty()) return "";
+      // an implicit product: after a name, a number, ), ], ' and before a name, a number, (
+      const char p=before.empty()?0:before.back(),q=it[0];
+      const bool after=p && (isalnum((unsigned char)p) || p==')' || p==']' || p=='\'' || p=='!');
+      const bool call=q=='(' && b_is_function(before);
+      if (after && !call && (isalnum((unsigned char)q) || q=='(' || q=='_') && it!=" in ") return "*"+it;
+      return it;
+    }
+    static bool b_is_function(const std::string & before){ // f(x): a letter but x y z t (a product then)
+      size_t b=before.size();
+      while (b>0 && (isalnum((unsigned char)before[b-1]) || before[b-1]=='_' || before[b-1]=='\'')) --b;
+      const std::string n=before.substr(b);
+      if (n.empty() || !isalpha((unsigned char)n[0])) return false;
+      const char c=n[0];
+      if (n.size()==1 || n.find('_')!=std::string::npos || n.find('\'')!=std::string::npos) return strchr("fghuvwFGHPQR",c)!=0; // (n(n+1), a(b+c): products)
+      return true;
+    }
+    // a sequence: stop 0 }, 2 & \\ \end, 3 ), 4 ], 5 |, 6 \right| \rvert, 7 \right, 8 a term (+ - = , < > \to... at this level)
+    std::string seq(int stop){
+      std::string r;
+      for (;i<T.size();){
+        if (ch(i,"}") && stop!=8) break;
+        if (stop==2 && (ch(i,"&") || cmd(i,"\\") || cmd(i,"end"))) break;
+        if (stop==3 && ch(i,")")) break;
+        if (stop==4 && ch(i,"]")) break;
+        if (stop==5 && ch(i,"|")) break;
+        if (stop==6 && (cmd(i,"right") || cmd(i,"rvert") || cmd(i,"vert"))) break;
+        if (stop==7 && cmd(i,"right")) break;
+        if (stop==8){
+          if (ch(i,"}") || ch(i,")") || ch(i,"]") || ch(i,"&") || cmd(i,"\\") || cmd(i,"right") || cmd(i,"end")) break;
+          if (!r.empty() && i<T.size() && T[i].t==0 && strchr("+-=<>,;",T[i].s[0])) break;
+          if (cmd(i,"le") || cmd(i,"leq") || cmd(i,"ge") || cmd(i,"geq") || cmd(i,"neq") || cmd(i,"to") || cmd(i,"quad") || cmd(i,"text") || cmd(i,"int") || cmd(i,"sum")) break;
+        }
+        r+=next_piece(T.size(),r);
+      }
+      return r;
+    }
+  };
+  // a formula of LaTeX: its giac text
+  static std::string tex_to_giac(const std::string & s){
+    const std::vector<tex_tok> T=tex_lex(s);
+    tex_conv c(T);
+    std::string r;
+    while (c.i<T.size()){
+      const size_t i0=c.i;
+      r+=c.seq(2);
+      if (c.i<T.size() && (c.ch(c.i,"&") || c.cmd(c.i,"\\"))){ ++c.i; if (!r.empty() && r.back()!=',') r+=","; }
+      else if (c.i==i0) ++c.i; // (a } alone...)
+    }
+    while (!r.empty() && strchr(",.;",r.back())) r.pop_back();
+    return r;
+  }
+  // the formulas of LaTeX file f (giac texts, in their order, each once; an align: a formula by
+  // row); false if it cannot be read
+  // the formulas of a LaTeX file: text, its text (from \begin{document}, without the comments), S:
+  // its formulas ($...$, \[...\], the rows of equation, align...: [a,b) in text; a system, 2 rows or
+  // more each an equation: its environment too, env); code: a program or commands (verbatim,
+  // lstlisting, \verb|...|: giac, its text as it is), for the script editor or the history
+  struct tex_span { size_t a,b; std::string giac; bool env,code; };
+  // the code environments (verbatim...): the end of the \begin{env}[...]{...} at i, its name; 0 if none
+  static size_t tex_code_env(const std::string & s,size_t i,std::string & env){
+    static const char * const envs[]={"verbatim","verbatim*","Verbatim","lstlisting","minted","alltt",0};
+    if (s.compare(i,7,"\\begin{")) return 0;
+    const size_t c=s.find('}',i+7);
+    if (c==std::string::npos) return 0;
+    env=s.substr(i+7,c-i-7);
+    bool m=false;
+    for (int k=0;envs[k];++k) if (env==envs[k]) m=true;
+    if (!m) return 0;
+    size_t e=c+1;
+    if (e<s.size() && s[e]=='['){ const size_t q=s.find(']',e); if (q!=std::string::npos) e=q+1; } // [options]
+    if (env=="minted" && e<s.size() && s[e]=='{'){ const size_t q=s.find('}',e); if (q!=std::string::npos) e=q+1; } // {language}
+    return e;
+  }
+  // \verb|...| or \lstinline|...| at i: the end of its name (the delimiter next), 0 if none
+  static size_t tex_verb(const std::string & s,size_t i){
+    size_t e=0;
+    if (!s.compare(i,5,"\\verb")) e=i+5;
+    else if (!s.compare(i,10,"\\lstinline")) e=i+10;
+    else return 0;
+    if (e<s.size() && s[e]=='*') ++e;
+    if (e<s.size() && s[e]=='['){ const size_t q=s.find(']',e); if (q!=std::string::npos) e=q+1; }
+    if (e>=s.size() || isalpha((unsigned char)s[e]) || isspace((unsigned char)s[e])) return 0;
+    return e;
+  }
+  static bool tex_read(const char * f,std::string & t,std::vector<tex_span> & S){
+    FILE * F=fopen(f,"rb");
+    if (!F) return false;
+    std::string s;
+    char buf[4096];
+    size_t n;
+    while ((n=fread(buf,1,sizeof(buf),F))>0) s.append(buf,n);
+    fclose(F);
+    t.clear(); // without the comments (but in the code)
+    for (size_t i=0;i<s.size();++i){
+      std::string env;
+      size_t e=tex_code_env(s,i,env);
+      if (e){ // a code environment: as it is
+        size_t q=s.find("\\end{"+env+"}",e);
+        q=q==std::string::npos?s.size():q+6+env.size();
+        t.append(s,i,q-i);
+        i=q-1;
+        continue;
+      }
+      if ((e=tex_verb(s,i))){
+        const size_t q=s.find(s[e],e+1);
+        if (q!=std::string::npos && s.find('\n',e)>q){
+          t.append(s,i,q+1-i);
+          i=q;
+          continue;
+        }
+      }
+      if (s[i]=='\\' && i+1<s.size()){ t+=s[i]; t+=s[++i]; continue; }
+      if (s[i]=='%'){ while (i+1<s.size() && s[i+1]!='\n') ++i; continue; }
+      if (s[i]=='\r') continue;
+      t+=s[i];
+    }
+    const size_t b=t.find("\\begin{document}");
+    if (b!=std::string::npos) t=t.substr(b+16);
+    const size_t d=t.find("\\end{document}");
+    if (d!=std::string::npos) t.erase(d);
+    struct raw { size_t a,b; std::string m; bool env,code; };
+    std::vector<raw> math;
+    auto trim=[&](size_t a,size_t e){ // [a,e) without its spaces (nor a \label{...} first)
+      for (;;){
+        while (a<e && isspace((unsigned char)t[a])) ++a;
+        if (t.compare(a,7,"\\label{")) break;
+        const size_t q=t.find('}',a);
+        if (q==std::string::npos || q>=e) break;
+        a=q+1;
+      }
+      while (e>a && isspace((unsigned char)t[e-1])) --e;
+      return std::make_pair(a,e);
+    };
+    static const char * const envs[]={"equation","equation*","align","align*","gather","gather*","multline","multline*","eqnarray","eqnarray*","displaymath","math","flalign","flalign*","alignat","alignat*",0};
+    for (size_t i=0;i<t.size();){
+      std::string cenv;
+      size_t ce=tex_code_env(t,i,cenv);
+      if (ce){ // a code environment: its lines
+        size_t q=t.find("\\end{"+cenv+"}",ce);
+        if (q==std::string::npos) q=t.size();
+        size_t a=ce;
+        while (a<q && (t[a]==' ' || t[a]=='\t')) ++a;
+        if (a<q && t[a]=='\n') ++a; // (the line of \begin)
+        size_t e=q;
+        while (e>a && isspace((unsigned char)t[e-1])) --e;
+        if (e>a) math.push_back(raw{a,e,t.substr(a,e-a),false,true});
+        i=std::min(t.size(),q+6+cenv.size());
+        continue;
+      }
+      if ((ce=tex_verb(t,i))){
+        const size_t q=t.find(t[ce],ce+1);
+        if (q!=std::string::npos && q>ce+1){
+          math.push_back(raw{ce+1,q,t.substr(ce+1,q-ce-1),false,true});
+          i=q+1;
+          continue;
+        }
+      }
+      if (t[i]=='\\' && i+1<t.size()){
+        if (t[i+1]=='[' || t[i+1]=='('){
+          const size_t e=t.find(t[i+1]=='['?"\\]":"\\)",i+2);
+          if (e==std::string::npos) break;
+          const auto r=trim(i+2,e);
+          math.push_back(raw{r.first,r.second,t.substr(i+2,e-i-2),false,false});
+          i=e+2;
+          continue;
+        }
+        if (t.compare(i,7,"\\begin{")==0){
+          const size_t c=t.find('}',i+7);
+          const std::string env=c==std::string::npos?"":t.substr(i+7,c-i-7);
+          bool m=false;
+          for (int k=0;envs[k];++k) if (env==envs[k]) m=true;
+          if (m){
+            const size_t e=t.find("\\end{"+env+"}",c);
+            if (e==std::string::npos) break;
+            size_t base=c+1;
+            if (env.compare(0,7,"alignat")==0 && t[base]=='{'){
+              const size_t q=t.find('}',base);
+              if (q!=std::string::npos && q<e) base=q+1;
+            }
+            const std::string body=t.substr(base,e-base);
+            // the rows of an align, outside the matrices: formulas; a system (2 rows or more, each an
+            // equation): the rows together too
+            int dp=0;
+            size_t r0=0;
+            std::string row;
+            std::vector<raw> rv;
+            for (size_t k=0;k<body.size();++k){
+              if (body.compare(k,7,"\\begin{")==0) ++dp;
+              if (body.compare(k,5,"\\end{")==0) --dp;
+              if (!dp && body.compare(k,2,"\\\\")==0){
+                const auto r=trim(base+r0,base+k);
+                rv.push_back(raw{r.first,r.second,row,false,false});
+                row.clear(); ++k; r0=k+1;
+                continue;
+              }
+              if (!dp && body[k]=='&' && (!k || body[k-1]!='\\')) continue; // (an alignment point)
+              row+=body[k];
+            }
+            { const auto r=trim(base+r0,e); rv.push_back(raw{r.first,r.second,row,false,false}); }
+            int neq=0;
+            std::string all;
+            for (const raw & r:rv){
+              if (r.m.find_first_not_of(" \t\n")==std::string::npos) continue;
+              math.push_back(r);
+              if (r.m.find('=')!=std::string::npos) ++neq;
+              all+=(all.empty()?"":",")+r.m;
+            }
+            const size_t end=e+6+env.size();
+            if (neq>=2) math.push_back(raw{i,end,all,true,false});
+            i=end;
+            continue;
+          }
+        }
+        i+=2;
+        continue;
+      }
+      if (t[i]=='$'){
+        const bool dd=i+1<t.size() && t[i+1]=='$';
+        size_t e=i+(dd?2:1);
+        for (;e<t.size();++e){
+          if (t[e]=='\\'){ ++e; continue; }
+          if (t[e]=='$') break;
+        }
+        if (e>=t.size()) break;
+        const size_t a=i+(dd?2:1);
+        const auto r=trim(a,e);
+        math.push_back(raw{r.first,r.second,t.substr(a,e-a),false,false});
+        i=e+(dd?2:1);
+        continue;
+      }
+      ++i;
+    }
+    S.clear();
+    for (const raw & m:math){
+      if (m.code){ // a program, commands: as they are
+        if (m.m.find_first_not_of(" \t\n")!=std::string::npos) S.push_back(tex_span{m.a,m.b,m.m,false,true});
+        continue;
+      }
+      std::string g=m.env?"["+tex_to_giac(m.m)+"]":tex_to_giac(m.m);
+      for (size_t k=0;(k=g.find("&"))!=std::string::npos;) g.erase(k,1);
+      bool name=true; // a name alone, (u_n): a name of the text
+      for (char c:g) if (!(isalnum((unsigned char)c) || c=='_' || c=='(' || c==')' || c=='\'')) name=false;
+      if (name || g.size()<2 || m.b<=m.a) continue;
+      S.push_back(tex_span{m.a,m.b,g,m.env,false});
+    }
+    return true;
+  }
+  static int ocr_load(GIAC_CONTEXT); // below: 1 an image, 2 a PDF, 3 a LaTeX file, 0 none
+  static int console_tex(GIAC_CONTEXT); // below: the formulas of the LaTeX file read last
+  static bool tex_last=false; // the Photo key: the LaTeX file read last
+  static std::string tex_name;
+  static std::vector<ocr_formula> tex_F;
+  static std::string tex_text; // the LaTeX file read last: its text, its formulas (tex_read)
+  static std::vector<tex_span> tex_S;
+  static int tex_row=0,tex_sel=-1,tex_fs=12; // the first row shown, the formula chosen last, the font (12 14 16)
+  static std::string ocr_base(const std::string & path){ // the name of a file, without its folder
+    const size_t p=path.find_last_of("/\\");
+    return p==std::string::npos?path:path.substr(p+1);
+  }
+  static int console_photo_ocr(GIAC_CONTEXT);
+  // the PDF read last: its page shown; the key of Console_Input, 0 if left
+  static int console_pdf(GIAC_CONTEXT){
+    const bool fr=lang==1;
+    pdf_page_data P;
+    int loaded=-1;
+    int px=-1,py=-1,rx0=-1,ry0=-1,rx1=-1,ry1=-1;
+    int pmode=0; // the touch: 0 a tap, 1 a drag (scrolled), 2 a zone
+    double pt=0,sx0=0,sy0=0; // the time of the push, the top left then
+    for (;;){
+      if (loaded!=pdf_pageno){
+        statuslinemsg(fr?"Lecture de la page...":"Reading the page...");
+        sync_screen();
+        pdf_parse(sdk_pdf_page(pdf_pageno),P);
+        sug_others.clear();
+        for (size_t i=0;i<P.E.size();++i) if (P.shown[i]) sug_others.push_back(P.E[i].giac);
+        loaded=pdf_pageno;
+      }
+      const int AH=LCD_HEIGHT_PX-18; // (above the menu of the F keys)
+      const double s=pdf_zoom*LCD_WIDTH_PX/P.w;
+      pdf_sx=std::max(0.0,std::min(pdf_sx,P.w-LCD_WIDTH_PX/s));
+      pdf_sy=std::max(0.0,std::min(pdf_sy,P.h-AH/s));
+      pdf_draw(P,s,AH,rx0,ry0,rx1,ry1);
+      char st[128];
+      snprintf(st,sizeof(st),"%s %d/%d",ocr_base(pdf_name).c_str(),pdf_pageno+1,pdf_npages);
+      statuslinemsg(st);
+      int key=menu_getkey(1,fr?"liste | page- | page+ |fichier| zoom |quitter":"list | page- | page+ | file | zoom | quit ","      |      |      |      |      |      ","      |      |      |      |      |      ",65055);
+      if (key==KEY_SHUTDOWN)
+        return key;
+      if (key==KEY_CTRL_EXIT || key==KEY_CTRL_F6){
+        set_xcas_status();
+        return 0;
+      }
+      int r=-1;
+      if (key==KEY_CTRL_EXE || key==KEY_CTRL_OK || key==KEY_CTRL_F1){ // the formulas of the page
+        std::vector<ocr_formula> L;
+        for (size_t i=0;i<P.E.size();++i) if (P.shown[i]) L.push_back(P.E[i]);
+        r=ocr_choose(L,contextptr);
+        if (r>=0){
+          set_xcas_status();
+          return r;
+        }
+        continue;
+      }
+      if ((key==KEY_CTRL_F2 || key==KEY_CTRL_F3) && pdf_npages>1){ // the previous, next page
+        const int np=std::max(0,std::min(pdf_npages-1,pdf_pageno+(key==KEY_CTRL_F2?-1:1)));
+        if (np!=pdf_pageno){ pdf_pageno=np; pdf_sy=key==KEY_CTRL_F2?1e9:0; pdf_sel=-1; }
+        continue;
+      }
+      if (key==KEY_CTRL_F4){ // another file (an image: its photo)
+        const int l=ocr_load(contextptr);
+        if (l==1)
+          return console_photo_ocr(contextptr);
+        if (l==3)
+          return console_tex(contextptr);
+        loaded=-1;
+        continue;
+      }
+      if (key==KEY_CTRL_F5 || key=='+' || key==KEY_CHAR_PLUS || key=='-' || key==KEY_CHAR_MINUS){ // the zoom: 1, 1.5, 2, 3 (the center kept)
+        static const double Z[]={1,1.5,2,3};
+        int k=0;
+        while (k<3 && Z[k]<pdf_zoom-1e-9) ++k;
+        if (key=='-' || key==KEY_CHAR_MINUS) k=std::max(0,k-1);
+        else k=key==KEY_CTRL_F5?(k+1)%4:std::min(3,k+1);
+        const double cx=pdf_sx+LCD_WIDTH_PX/s/2,cy=pdf_sy+AH/s/2,s2=Z[k]*LCD_WIDTH_PX/P.w;
+        pdf_zoom=Z[k];
+        pdf_sx=cx-LCD_WIDTH_PX/s2/2;
+        pdf_sy=cy-AH/s2/2;
+        continue;
+      }
+      if (key==KEY_CTRL_UP || key==KEY_CTRL_DOWN){ // scrolled (the next or previous page at its end)
+        const double d=AH/s*0.4;
+        if (key==KEY_CTRL_DOWN && pdf_sy>=P.h-AH/s-0.5 && pdf_pageno+1<pdf_npages){ ++pdf_pageno; pdf_sy=0; pdf_sel=-1; continue; }
+        if (key==KEY_CTRL_UP && pdf_sy<=0.5 && pdf_pageno>0){ --pdf_pageno; pdf_sy=1e9; pdf_sel=-1; continue; }
+        pdf_sy+=key==KEY_CTRL_DOWN?d:-d;
+        continue;
+      }
+      if (key==KEY_CTRL_LEFT || key==KEY_CTRL_RIGHT){
+        pdf_sx+=(key==KEY_CTRL_RIGHT?1:-1)*LCD_WIDTH_PX/s*0.4;
+        continue;
+      }
+      if (key==KEY_MOUSE_PUSH){
+        px=prime_pushx;
+        py=prime_pushy-prime_statusarea;
+        rx0=-1;
+        pmode=0;
+        pt=millis();
+        sx0=pdf_sx; sy0=pdf_sy;
+        continue;
+      }
+      if (key==KEY_MOUSE_MOVE && px>=0){
+        const int cx=prime_mousex,cy=prime_mousey-prime_statusarea;
+        // a drag: the page scrolled; a long press (half a second) then a drag: a zone drawn
+        if (pmode==0 && (std::abs(cx-px)>=8 || std::abs(cy-py)>=8))
+          pmode=millis()-pt>=(sdl_pushed?500:900)?2:1;
+        if (pmode==1){
+          pdf_sx=sx0-(cx-px)/s;
+          pdf_sy=sy0-(cy-py)/s;
+          if (!sdl_pushed){ // released: the next, previous page (a swipe, the page as wide as the
+            // screen; pulled up at the end of the page, down at its top)
+            const int dx=cx-px,dy=cy-py;
+            const bool swipe=pdf_zoom<1.01 && std::abs(dx)>LCD_WIDTH_PX/4 && std::abs(dx)>2*std::abs(dy);
+            const bool next=(swipe && dx<0) || (!swipe && sy0>=P.h-AH/s-0.5 && dy<-AH/5);
+            const bool prev=(swipe && dx>0) || (!swipe && sy0<=0.5 && dy>AH/5);
+            if (next && pdf_pageno+1<pdf_npages){ ++pdf_pageno; pdf_sy=0; pdf_sx=sx0; pdf_sel=-1; }
+            else if (prev && pdf_pageno>0){ --pdf_pageno; pdf_sy=1e9; pdf_sx=sx0; pdf_sel=-1; }
+            px=py=-1;
+          }
+          continue;
+        }
+        if (sdl_pushed){ // a zone being drawn
+          if (pmode==2){ rx0=std::min(px,cx); rx1=std::max(px,cx); ry0=std::min(py,cy); ry1=std::max(py,cy); }
+          continue;
+        }
+        // released: a point of the page (a tap) or a zone
+        const double X0=std::min(px,cx)/s+pdf_sx,Y0=std::min(py,cy)/s+pdf_sy,X1=std::max(px,cx)/s+pdf_sx,Y1=std::max(py,cy)/s+pdf_sy;
+        const bool tap=std::abs(cx-px)<8 && std::abs(cy-py)<8;
+        px=py=-1;
+        rx0=-1;
+        if (tap){ // the formula touched (its frame, a little larger)
+          const double m=4/s;
+          for (size_t i=0;i<P.E.size();++i){
+            const ocr_formula & f=P.E[i];
+            if (!P.shown[i] || X0<f.x0-m || X0>f.x1+m || Y0<f.y0-m || Y0>f.y1+m) continue;
+            pdf_sel=int(i);
+            pdf_draw(P,s,AH,-1,0,0,0); // (the frame chosen shown under the menu)
+            r=ocr_use(f.giac,contextptr);
+            break;
+          }
+          if (r>=0){
+            set_xcas_status();
+            return r;
+          }
+          continue;
+        }
+        const std::string g=sdk_pdf_rect?sdk_pdf_rect(pdf_pageno,X0,Y0,X1,Y1):"";
+        if (g.empty()){
+          confirm(fr?"Aucune formule dans cette zone":"No formula in this zone",fr?"(EXE)":"(EXE)");
+          continue;
+        }
+        r=ocr_use(g,contextptr);
+        if (r>=0){
+          set_xcas_status();
+          return r;
+        }
+      }
+    }
+  }
+  // the photo read last (the Photo key again: shown again, as in the web app)
+  static bool ocr_have=false;
+  static std::string ocr_name;
+  static std::vector<ocr_formula> ocr_F;
+  static int ocr_sel=-1; // the formula chosen last
+  // an image or a PDF of the current folder chosen and read: 1 an image, 2 a PDF, 0 none
+  static int ocr_load(GIAC_CONTEXT){
+    const bool fr=lang==1;
+    std::string name;
+    const char * fd=sdk_file_dialog?sdk_file_dialog(fr?"Photo, PDF ou LaTeX d'un enonce":"Photo, PDF or LaTeX of a statement"):0;
+    if (fd){ // the file chooser of the system
+      if (!*fd)
+        return 0;
+      name=fd;
+    }
+    else if (sdk_ocr_dir){ // the folders, images and PDF of a folder; a folder (../ too): its list
+      static std::string dir=".";
+      for (;;){
+        const char * names[201];
+        const char * canon=0;
+        const int n=sdk_ocr_dir(dir.c_str(),&canon,names,200);
+        std::string c=canon?canon:".";
+        if (n<=0){
+          confirm(fr?"Dossier illisible":"Unreadable folder",c.c_str());
+          dir=".";
+          return 0;
+        }
+        names[n]=0;
+        drawRectangle(0,0,LCD_WIDTH_PX,LCD_HEIGHT_PX,COLOR_WHITE); // (the previous list erased)
+        std::string title=c;
+        if (title.size()>30) title="..."+title.substr(title.size()-27);
+        const int k=select_item(names,title.c_str(),true);
+        if (k<0)
+          return 0;
+        std::string f=names[k];
+        if (!c.empty() && c.back()!='/' && c.back()!='\\') c+='/';
+        if (!f.empty() && f.back()=='/'){
+          dir=c+f.substr(0,f.size()-1);
+          continue;
+        }
+        dir=c;
+        name=c+f;
+        break;
+      }
+    }
+    else { // the images and PDF of the current folder
+      const char * names[65];
+      const int n=sdk_ocr_images(names,64);
+      if (n<=0){
+        confirm(fr?"Pas d'image, de PDF ni de .tex":"No image, PDF nor .tex",fr?"dans le dossier courant":"in the current folder");
+        return 0;
+      }
+      names[n]=0;
+      const int k=select_item(names,fr?"Photo, PDF ou LaTeX d'un enonce":"Photo, PDF or LaTeX of a statement",true);
+      if (k<0)
+        return 0;
+      name=names[k];
+    }
+    std::string ext=name.size()>4?name.substr(name.size()-4):std::string();
+    for (char & c:ext) c=tolower((unsigned char)c);
+    if (ext==".pdf"){ // a PDF
+      if (!sdk_pdf_open || !sdk_pdf_page){
+        confirm(fr?"Lecture des PDF":"Reading PDF files",fr?"non disponible":"not available");
+        return 0;
+      }
+      statuslinemsg(fr?"Lecture du PDF...":"Reading the PDF...");
+      sync_screen();
+      const int np=sdk_pdf_open(name.c_str());
+      if (np<=0){
+        confirm(fr?"PDF illisible":"Unreadable PDF",sdk_pdf_error?sdk_pdf_error():"");
+        return 0;
+      }
+      pdf_name=name;
+      pdf_npages=np;
+      pdf_pageno=0;
+      pdf_zoom=1;
+      pdf_sx=pdf_sy=0;
+      pdf_sel=-1;
+      pdf_last=true;
+      tex_last=false;
+      return 2;
+    }
+    if (name.size()>4 && (ext==".tex" || ext==".TEX")){ // a LaTeX file: its formulas
+      std::string T;
+      std::vector<tex_span> S;
+      if (!tex_read(name.c_str(),T,S)){
+        confirm(fr?"Fichier illisible":"Unreadable file",ocr_base(name).c_str());
+        return 0;
+      }
+      if (S.empty()){
+        confirm(fr?"Aucune formule":"No formula",ocr_base(name).c_str());
+        return 0;
+      }
+      tex_text.swap(T);
+      tex_S.swap(S);
+      tex_F.clear(); // (the list: each formula once)
+      for (const tex_span & s:tex_S){
+        if (s.code) continue;
+        bool dup=false;
+        for (const ocr_formula & f:tex_F) if (f.giac==s.giac) dup=true;
+        if (dup) continue;
+        ocr_formula f;
+        f.giac=s.giac; f.doubtful=false; f.x0=f.y0=f.x1=f.y1=0;
+        tex_F.push_back(f);
+      }
+      tex_row=0;
+      tex_sel=-1;
+      tex_name=name;
+      tex_last=true;
+      pdf_last=false;
+      return 3;
+    }
+    pdf_last=false;
+    tex_last=false;
+    ocr_name=name;
+    statuslinemsg(fr?"Lecture des formules...":"Reading the formulas...");
+    sync_screen();
+    ocr_F=ocr_formulas(sdk_ocr_file(ocr_name.c_str()));
+    sug_others.clear();
+    for (const ocr_formula & f:ocr_F) sug_others.push_back(f.giac);
+    ocr_sel=-1;
+    ocr_have=true;
+    return 1;
+  }
+  int edit_program_text(const char * s,GIAC_CONTEXT); // below
+  int paste_commands(const char * s,GIAC_CONTEXT);
+} // namespace xcas
+static bool text_is_program(const char * s); // below
+namespace xcas {
+  // a formula of a LaTeX file: its menu (ocr_use); a code: a program in the script editor, commands
+  // in the history (asked: evaluated), a line on the edit line; the key of Console_Input, 0 done, -1 none
+  static int tex_use(const tex_span & s,GIAC_CONTEXT){
+    if (!s.code)
+      return ocr_use(s.giac,contextptr);
+    std::string c=s.giac;
+    for (size_t k=0;(k=c.find('\t',k))!=std::string::npos;) c.replace(k,1,"  ");
+    if (c.find('\n')==std::string::npos)
+      return Console_Input(c.c_str());
+    const int r=text_is_program(c.c_str())?edit_program_text(c.c_str(),contextptr):paste_commands(c.c_str(),contextptr);
+    return r==KEY_SHUTDOWN?r:0;
+  }
+  // the text of the LaTeX file read last in rows of cols chars: its chars (ASCII; an accented letter
+  // of UTF-8: the letter), their offsets in tex_text; a row: its offset if empty (2 empty rows: 1)
+  struct tex_row_t { size_t a; std::string s; std::vector<size_t> off; };
+  static void tex_layout(int cols,std::vector<tex_row_t> & R){
+    R.clear();
+    const std::string & t=tex_text;
+    tex_row_t r; r.a=0;
+    auto flush=[&](size_t next){
+      const bool empty=r.s.find_first_not_of(' ')==std::string::npos;
+      if (!(empty && (R.empty() || R.back().s.find_first_not_of(' ')==std::string::npos))){
+        if (empty){ r.s.clear(); r.off.clear(); }
+        R.push_back(r);
+      }
+      r=tex_row_t(); r.a=next;
+    };
+    static const char lat1[]="AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy"; // U+00C0..U+00FF
+    for (size_t i=0;i<t.size();){
+      const unsigned char c=t[i];
+      if (c=='\n'){ flush(i+1); ++i; continue; }
+      char ch=c;
+      size_t len=1;
+      if (c>=0x80){ // UTF-8: one char
+        unsigned cp=0;
+        if ((c&0xe0)==0xc0 && i+1<t.size()){ cp=((c&0x1f)<<6)|(t[i+1]&0x3f); len=2; }
+        else if ((c&0xf0)==0xe0){ len=3; }
+        else if ((c&0xf8)==0xf0){ len=4; }
+        ch=cp>=0xc0 && cp<=0xff?lat1[cp-0xc0]:'?';
+      }
+      else if (c=='\t') ch=' ';
+      else if (c<32){ ++i; continue; }
+      r.s+=ch;
+      r.off.push_back(i);
+      i+=len;
+      if (int(r.s.size())>=cols){ // wrapped: after its last space (not too far)
+        const size_t sp=r.s.rfind(' ');
+        tex_row_t n;
+        if (sp!=std::string::npos && int(sp)>cols/2 && sp+1<r.s.size()){
+          n.s=r.s.substr(sp+1);
+          n.off.assign(r.off.begin()+sp+1,r.off.end());
+          r.s.erase(sp+1);
+          r.off.erase(r.off.begin()+sp+1,r.off.end());
+        }
+        n.a=n.off.empty()?i:n.off.front();
+        R.push_back(r);
+        r=n;
+      }
+    }
+    flush(t.size());
+  }
+  // the LaTeX file read last: its text, its formulas framed (touched: chosen); the key of
+  // Console_Input, 0 if left
+  static int console_tex(GIAC_CONTEXT){
+    const bool fr=lang==1;
+    std::vector<tex_row_t> R;
+    int laid=-1;
+    int px=-1,py=-1,row0=0;
+    sug_others.clear();
+    for (const ocr_formula & f:tex_F) sug_others.push_back(f.giac);
+    for (;;){
+      const int cw=tex_fs==16?8:tex_fs==14?7:6,lh=tex_fs+4,AH=LCD_HEIGHT_PX-18,cols=std::max(10,(LCD_WIDTH_PX-4)/cw),nr=std::max(1,AH/lh);
+      if (laid!=cols){ tex_layout(cols,R); laid=cols; }
+      const int nR=R.size();
+      tex_row=std::max(0,std::min(tex_row,nR-nr));
+      // the rows of the formula i: [r0,r1]
+      auto rows_of=[&](const tex_span & s,int & r0,int & r1){
+        r0=r1=-1;
+        for (int k=0;k<nR;++k){
+          const tex_row_t & w=R[k];
+          size_t lo=w.off.empty()?w.a:w.off.front(),hi=w.off.empty()?w.a:w.off.back()+1;
+          if (hi>s.a && lo<s.b){ if (r0<0) r0=k; r1=k; }
+          else if (r0>=0 && !w.off.empty()) break;
+        }
+      };
+      // drawn
+      drawRectangle(0,0,LCD_WIDTH_PX,AH,COLOR_WHITE);
+      for (int k=0;k<nr && tex_row+k<nR;++k){
+        const tex_row_t & w=R[tex_row+k];
+        const int y=k*lh+2;
+        if (w.s.empty()) continue;
+        if (tex_fs==16) os_draw_string(2,y,COLOR_BLACK,COLOR_WHITE,w.s.c_str());
+        else if (tex_fs==14) os_draw_string_medium(2,y,COLOR_BLACK,COLOR_WHITE,w.s.c_str());
+        else os_draw_string_small(2,y,COLOR_BLACK,COLOR_WHITE,w.s.c_str());
+      }
+      for (size_t i=0;i<tex_S.size();++i){ // the formulas: framed (a system: its environment, in grey; the one chosen last: green)
+        const tex_span & s=tex_S[i];
+        int r0,r1;
+        rows_of(s,r0,r1);
+        if (r0<0 || r1<tex_row || r0>=tex_row+nr) continue;
+        const int col=int(i)==tex_sel?COLOR_GREEN:s.env?33808:s.code?64800:COLOR_BLUE; // (code: orange)
+        auto box=[&](int x0,int y0,int x1,int y1){
+          x0=std::max(0,std::min(LCD_WIDTH_PX-1,x0)); x1=std::max(0,std::min(LCD_WIDTH_PX-1,x1));
+          y0=std::max(0,std::min(AH-1,y0)); y1=std::max(0,std::min(AH-1,y1));
+          draw_line(x0,y0,x1,y0,col); draw_line(x0,y1,x1,y1,col); draw_line(x0,y0,x0,y1,col); draw_line(x1,y0,x1,y1,col);
+        };
+        if (s.env || (s.code && r1>r0)){ // a system, a program: their rows
+          box(0,(r0-tex_row)*lh,LCD_WIDTH_PX-1,(r1-tex_row+1)*lh+2);
+          continue;
+        }
+        for (int k=std::max(r0,tex_row);k<=r1 && k<tex_row+nr;++k){ // its part of each row
+          const tex_row_t & w=R[k];
+          int c0=-1,c1=-1;
+          for (int c=0;c<int(w.off.size());++c)
+            if (w.off[c]>=s.a && w.off[c]<s.b){ if (c0<0) c0=c; c1=c; }
+          if (c0<0) continue;
+          const int y=(k-tex_row)*lh+1;
+          box(1+c0*cw,y,3+(c1+1)*cw,y+lh);
+        }
+      }
+      char st[128];
+      snprintf(st,sizeof(st),"%s %d%%",ocr_base(tex_name).c_str(),nR>nr?int(100.0*tex_row/(nR-nr)+.5):100);
+      statuslinemsg(st);
+      int key=menu_getkey(1,fr?"liste | page- | page+ |fichier| zoom |quitter":"list | page- | page+ | file | zoom | quit ","      |      |      |      |      |      ","      |      |      |      |      |      ",65055);
+      if (key==KEY_SHUTDOWN)
+        return key;
+      if (key==KEY_CTRL_EXIT || key==KEY_CTRL_F6){
+        set_xcas_status();
+        return 0;
+      }
+      int r=-1;
+      if (key==KEY_CTRL_F1 || ((key==KEY_CTRL_EXE || key==KEY_CTRL_OK) && tex_sel<0)){ // the list of the formulas
+        r=ocr_choose(tex_F,contextptr);
+        if (r>=0){ set_xcas_status(); return r; }
+        continue;
+      }
+      if ((key==KEY_CTRL_EXE || key==KEY_CTRL_OK) && tex_sel<int(tex_S.size())){ // the formula chosen
+        r=tex_use(tex_S[tex_sel],contextptr);
+        if (r>=0){ set_xcas_status(); return r; }
+        continue;
+      }
+      if (key==KEY_CTRL_LEFT || key==KEY_CTRL_RIGHT){ // the previous, next formula (shown)
+        const int n=tex_S.size();
+        if (!n) continue;
+        tex_sel=tex_sel<0?(key==KEY_CTRL_RIGHT?0:n-1):(tex_sel+(key==KEY_CTRL_RIGHT?1:n-1))%n;
+        int r0,r1;
+        rows_of(tex_S[tex_sel],r0,r1);
+        if (r0>=0 && (r0<tex_row || r1>=tex_row+nr)) tex_row=r0-nr/3;
+        continue;
+      }
+      if (key==KEY_CTRL_UP || key==KEY_CTRL_DOWN){
+        tex_row+=(key==KEY_CTRL_DOWN?1:-1)*std::max(1,nr*2/5);
+        continue;
+      }
+      if (key==KEY_CTRL_F2 || key==KEY_CTRL_F3){
+        tex_row+=(key==KEY_CTRL_F3?1:-1)*std::max(1,nr-1);
+        continue;
+      }
+      if (key==KEY_PHOTO_OCR && !sdk_file_pending) // (the Photo key: this view)
+        continue;
+      if (key==KEY_CTRL_F4 || key==KEY_PHOTO_OCR){ // another file (web: the browser's chooser, the file opened next: KEY_PHOTO_OCR)
+        const int l=ocr_load(contextptr);
+        if (l==1 || l==2)
+          return console_photo_ocr(contextptr);
+        if (l==3){ laid=-1; sug_others.clear(); for (const ocr_formula & f:tex_F) sug_others.push_back(f.giac); }
+        continue;
+      }
+      if (key==KEY_CTRL_F5 || key=='+' || key==KEY_CHAR_PLUS || key=='-' || key==KEY_CHAR_MINUS){ // the font: 12, 14, 16 (the first row kept)
+        const size_t a=tex_row<nR?(R[tex_row].off.empty()?R[tex_row].a:R[tex_row].off.front()):0;
+        if (key=='-' || key==KEY_CHAR_MINUS) tex_fs=std::max(12,tex_fs-2);
+        else tex_fs=key==KEY_CTRL_F5?(tex_fs==16?12:tex_fs+2):std::min(16,tex_fs+2);
+        const int cw2=tex_fs==16?8:tex_fs==14?7:6;
+        tex_layout(std::max(10,(LCD_WIDTH_PX-4)/cw2),R);
+        laid=std::max(10,(LCD_WIDTH_PX-4)/cw2);
+        tex_row=0;
+        for (int k=0;k<int(R.size());++k){ const size_t o=R[k].off.empty()?R[k].a:R[k].off.front(); if (o>a) break; tex_row=k; }
+        continue;
+      }
+      if (key==KEY_MOUSE_PUSH){
+        px=prime_pushx;
+        py=prime_pushy-prime_statusarea;
+        row0=tex_row;
+        continue;
+      }
+      if (key==KEY_MOUSE_MOVE && px>=0){
+        const int cx=prime_mousex,cy=prime_mousey-prime_statusarea;
+        const bool tap=std::abs(cx-px)<8 && std::abs(cy-py)<8;
+        if (!sdl_pushed && std::abs(cx-px)>LCD_WIDTH_PX/4 && std::abs(cx-px)>2*std::abs(cy-py)){ // swiped: the next, previous page
+          tex_row=row0+(cx<px?1:-1)*std::max(1,nr-1);
+          px=-1;
+          continue;
+        }
+        if (!tap || sdl_pushed){ // dragged: scrolled
+          tex_row=row0-(cy-py)/lh;
+          if (!sdl_pushed) px=-1;
+          continue;
+        }
+        px=-1;
+        // a tap: the formula touched (its row, its column; a system: anywhere in its environment)
+        const int k=tex_row+(cy-2)/lh,c=(cx-2)/cw;
+        if (cy<0 || k<0 || k>=nR) continue;
+        const tex_row_t & w=R[k];
+        int best=-1,benv=-1;
+        for (int dc=0;dc<=1 && best<0;++dc){
+          for (int cc:{c-dc,c+dc}){
+            if (cc<0 || cc>=int(w.off.size())) continue;
+            const size_t o=w.off[cc];
+            for (size_t i=0;i<tex_S.size();++i)
+              if (!tex_S[i].env && o>=tex_S[i].a && o<tex_S[i].b) best=i; // (a program: its rows too, below)
+          }
+        }
+        if (best<0){
+          for (size_t i=0;i<tex_S.size();++i){
+            if (!tex_S[i].env && !tex_S[i].code) continue;
+            int r0,r1;
+            rows_of(tex_S[i],r0,r1);
+            if (k>=r0 && k<=r1) benv=i;
+          }
+          best=benv;
+        }
+          if (best<0) continue;
+        tex_sel=best;
+        r=tex_use(tex_S[best],contextptr);
+        if (r>=0){ set_xcas_status(); return r; }
+        continue;
+      }
+    }
+  }
+  static int console_photo_ocr(GIAC_CONTEXT){
+    if (sdk_file_pending){ // a file opened by the page (web: a LaTeX file; images and PDF: read there)
+      const int l=ocr_load(contextptr);
+      if (l==3)
+        return console_tex(contextptr);
+      if (l==2)
+        return console_pdf(contextptr);
+      if (l!=1)
+        return 0;
+    }
+    if (tex_last && !tex_S.empty() && (!sdk_ocr_images || !sdk_ocr_file)) // (web: the LaTeX file read last)
+      return console_tex(contextptr);
+    if (!sdk_ocr_images || !sdk_ocr_file)
+      return 0;
+    const bool fr=lang==1;
+    if (tex_last && !tex_S.empty()) // the LaTeX file read last
+      return console_tex(contextptr);
+    if (pdf_last && pdf_npages>0) // the PDF read last
+      return console_pdf(contextptr);
+    int w=0,h=0;
+    const unsigned char * im=ocr_have && sdk_ocr_image?sdk_ocr_image(&w,&h):0;
+    if (!im || w<=0 || h<=0){ // no photo read yet
+      const int l=ocr_load(contextptr);
+      if (!l)
+        return 0;
+      if (l==2)
+        return console_pdf(contextptr);
+      if (l==3)
+        return console_tex(contextptr);
+      im=sdk_ocr_image?sdk_ocr_image(&w,&h):0;
+      if (!im || w<=0 || h<=0){ // (no image kept): the list
+        set_xcas_status();
+        const int r=ocr_choose(ocr_F,contextptr);
+        return r<0?0:r;
+      }
+    }
+    std::vector<ocr_formula> & F=ocr_F;
+    // the image and its formulas: touched, a zone drawn, the list; Esc in a menu: back here
+    int px=-1,py=-1,rx0=-1,ry0=-1,rx1=-1,ry1=-1;
+    for (;;){
+      ocr_view V;
+      V.AW=LCD_WIDTH_PX;
+      V.AH=LCD_HEIGHT_PX-18; // (above the menu of the F keys)
+      V.sc=std::min(double(V.AW)/w,double(V.AH)/h);
+      V.ox=int(V.AW-w*V.sc)/2;
+      V.oy=int(V.AH-h*V.sc)/2;
+      ocr_draw(im,w,h,V,F,ocr_sel,rx0,ry0,rx1,ry1);
+      statuslinemsg(ocr_base(ocr_name).c_str());
+      int key=menu_getkey(1,fr?"liste | tourne | tout | fichier |      | quitter":"list | turn | all | file |      | quit","      |      |      |      |      |      ","      |      |      |      |      |      ",65055);
+      if (key==KEY_SHUTDOWN)
+        return key;
+      if (key==KEY_CTRL_EXIT || key==KEY_CTRL_F6){
+        set_xcas_status();
+        return 0;
+      }
+      int r=-1;
+      if (key==KEY_CTRL_EXE || key==KEY_CTRL_OK || key==KEY_CTRL_F1){
+        r=ocr_choose(F,contextptr);
+        if (r>=0){
+          set_xcas_status();
+          return r;
+        }
+        continue;
+      }
+      if (key==KEY_CTRL_F4){ // another image (or the same one read again), or a PDF
+        const int l=ocr_load(contextptr);
+        if (l==2)
+          return console_pdf(contextptr);
+        if (l==3)
+          return console_tex(contextptr);
+        if (l){
+          const unsigned char * i2=sdk_ocr_image?sdk_ocr_image(&w,&h):0;
+          if (!i2 || w<=0 || h<=0){
+            ocr_have=false;
+            set_xcas_status();
+            r=ocr_choose(F,contextptr);
+            return r<0?0:r;
+          }
+          im=i2;
+        }
+        rx0=-1;
+        continue;
+      }
+      if ((key==KEY_CTRL_F2 || key==KEY_CTRL_F3) && sdk_ocr_rect){ // turned, or all the image read again
+        if (key==KEY_CTRL_F2 && sdk_ocr_turn){
+          sdk_ocr_turn();
+          im=sdk_ocr_image(&w,&h);
+        }
+        statuslinemsg(fr?"Lecture des formules...":"Reading the formulas...");
+        sync_screen();
+        F=ocr_formulas(sdk_ocr_rect(0,0,w,h));
+        sug_others.clear();
+        for (const ocr_formula & f:F) sug_others.push_back(f.giac);
+        ocr_sel=-1;
+        rx0=-1;
+        continue;
+      }
+      if (key==KEY_MOUSE_PUSH){
+        px=prime_pushx;
+        py=prime_pushy-prime_statusarea;
+        rx0=-1;
+        continue;
+      }
+      if (key==KEY_MOUSE_MOVE && px>=0){
+        const int cx=prime_mousex,cy=prime_mousey-prime_statusarea;
+        if (sdl_pushed){ // a zone being drawn
+          rx0=std::min(px,cx); rx1=std::max(px,cx); ry0=std::min(py,cy); ry1=std::max(py,cy);
+          continue;
+        }
+        // released: the image's point (a tap) or zone
+        const double X0=(std::min(px,cx)-V.ox)/V.sc,Y0=(std::min(py,cy)-V.oy)/V.sc,X1=(std::max(px,cx)-V.ox)/V.sc,Y1=(std::max(py,cy)-V.oy)/V.sc;
+        const bool tap=std::abs(cx-px)<8 && std::abs(cy-py)<8;
+        px=py=-1;
+        rx0=-1;
+        if (tap){ // the formula touched (its frame, a little larger)
+          const double m=4/V.sc;
+          for (size_t i=0;i<F.size();++i){
+            const ocr_formula & f=F[i];
+            if (X0>=f.x0-m && X0<=f.x1+m && Y0>=f.y0-m && Y0<=f.y1+m){
+              ocr_sel=int(i);
+              ocr_draw(im,w,h,V,F,ocr_sel,-1,0,0,0); // (the frame chosen shown under the menu)
+              r=ocr_use(f.giac,contextptr);
+              break;
+            }
+          }
+          if (r>=0){
+            set_xcas_status();
+            return r;
+          }
+          continue;
+        }
+        if (!sdk_ocr_rect)
+          continue;
+        statuslinemsg(fr?"Lecture de la zone...":"Reading the zone...");
+        sync_screen();
+        std::vector<ocr_formula> Z=ocr_formulas(sdk_ocr_rect(int(X0),int(Y0),int(X1+1),int(Y1+1)));
+        if (Z.empty()){
+          confirm(fr?"Aucune formule dans cette zone":"No formula in this zone",fr?"(EXE)":"(EXE)");
+          continue;
+        }
+        r=ocr_choose(Z,contextptr);
+        if (r>=0){
+          set_xcas_status();
+          return r;
+        }
+      }
+    }
+  }
+#endif
   int Console_Input(const char *str)
   {
     console_changed=1;
@@ -22236,6 +24696,1204 @@ int Console_Output(const char *str)  {
       }
   }
 
+  // ---------------------------------------------------------------- history lines in 2D
+  // An input or a result drawn in 2D on k rows is its line (the giac text: copy, recall, saved
+  // session) followed by k-1 LINE_TYPE_CONT lines (text "\x01"): the history keeps counting
+  // rows, the cursor steps over the continuation rows (a 2D line is one entry).
+  // The rows are shell_fonth px high.
+  int console_newline2d(int type){
+    const int rows=mi_hist_rows((const char *)Edit_Line,type==LINE_TYPE_OUTPUT,shell_fonth,type==LINE_TYPE_OUTPUT?LINE_DISP_MAX:LINE_DISP_MAX-2);
+    const int r=Console_NewLine(type,1);
+    for (int k=1;k<rows && r==CONSOLE_NEW_LINE_SET;++k){
+      Edit_Line[0]=1;
+      Edit_Line[1]=0;
+      Line[Current_Line].disp_len=1;
+      Console_NewLine(LINE_TYPE_CONT,1);
+    }
+    return r;
+  }
+  // the first line of the 2D line that line l belongs to
+  static int console_head(int l){
+    while (l>0 && Line[l].type==LINE_TYPE_CONT)
+      --l;
+    return l;
+  }
+  // the line after the 2D line that starts at l (its continuation rows skipped)
+  static int console_next(int l){
+    ++l;
+    while (l<Last_Line && Line[l].type==LINE_TYPE_CONT)
+      ++l;
+    return l;
+  }
+  // line l is part of a line drawn in 2D: its first line or a continuation row
+  static bool console_in_block(int l){
+    if (l<0 || l>=Last_Line)
+      return false;
+    return Line[l].type==LINE_TYPE_CONT || Line[l+1].type==LINE_TYPE_CONT;
+  }
+  // a result in 2D scrolled to an end: one more press of that arrow opens the editor (told on the
+  // status line); the arrow (1 right, -1 left) and the line, 0 otherwise
+  static int hist_edit_armed=0,hist_edit_line=-1;
+  // a horizontal drag of a finger on a result in 2D wider than the screen: the line it scrolls (-1: none)
+  static int hist_drag_line=-1;
+  // a line drawn in 2D on several rows (its first line, the one the cursor selects): arrow
+  // presses that scroll it to its right end (0: it fits the screen); -1: not such a line
+  static int console_hmax2d(int l){
+    if (l<0 || l>=Last_Line || Line[l].type==LINE_TYPE_CONT || Line[l+1].type!=LINE_TYPE_CONT)
+      return -1;
+    return mi_hist_hscroll((const char *)Line[l].str,Line[l].type==LINE_TYPE_OUTPUT);
+  }
+  // removes history line i (not the edit line): no clipboard, no cursor change
+  static void console_remove_line(int i){
+    if (Line[i].str)
+      console_free(Line[i].str);
+    for (;i<Last_Line;++i)
+      Line[i]=Line[i+1];
+    Line[i].readonly=0;
+    Line[i].type=LINE_TYPE_INPUT;
+    Line[i].start_col=0;
+    Line[i].disp_len=0;
+    Line[i].str=0;
+    --Last_Line;
+  }
+  // a continuation row inserted at index i (the lines below, edit line included, move down)
+  static bool console_insert_cont(int i){
+    if (Last_Line>=_LINE_MAX-1)
+      return false;
+    char * s=(char *)console_malloc(2);
+    if (!s)
+      return false;
+    for (int j=Last_Line+1;j>i;--j)
+      Line[j]=Line[j-1];
+    s[0]=1;
+    s[1]=0;
+    Line[i].str=s;
+    Line[i].type=LINE_TYPE_CONT;
+    Line[i].readonly=1;
+    Line[i].start_col=0;
+    Line[i].disp_len=1;
+    ++Last_Line;
+    return true;
+  }
+  // history line l gets the text text, with as many continuation rows as it needs; false if it
+  // can't
+  static bool console_replace_line(int l,const char * text){
+    int cur=0;
+    while (l+1+cur<Last_Line && Line[l+1+cur].type==LINE_TYPE_CONT)
+      ++cur;
+    const int rows=mi_hist_rows(text,Line[l].type==LINE_TYPE_OUTPUT,shell_fonth,Line[l].type==LINE_TYPE_OUTPUT?LINE_DISP_MAX:LINE_DISP_MAX-2);
+    if (Last_Line+(rows-1-cur)>=_LINE_MAX-1)
+      return false;
+    char * s=(char *)console_malloc(strlen(text)+1);
+    if (!s)
+      return false;
+    strcpy(s,text);
+    console_free(Line[l].str);
+    Line[l].str=s;
+    Line[l].disp_len=Console_GetDispLen(s);
+    for (;cur>rows-1;--cur)
+      console_remove_line(l+1);
+    for (;cur<rows-1;++cur)
+      console_insert_cont(l+1);
+    console_changed=1;
+    return true;
+  }
+  // the history laid out again (2D or text, mi_hist2d): the continuation rows of each line
+  // recomputed, the edit line at the bottom of the screen
+  void console_relayout(){
+    while (Last_Line>0 && Line[0].type==LINE_TYPE_CONT) // rows whose line left the history
+      console_remove_line(0);
+    for (int l=0;l<Last_Line;l=console_next(l))
+      console_replace_line(l,(const char *)Line[l].str);
+    Start_Line=Last_Line>LINE_DISP_MAX-1?Last_Line-(LINE_DISP_MAX-1):0;
+    Cursor.y=Last_Line-Start_Line;
+  }
+  // the result on the edit line becomes thumbnail th with the command cmd as its text (copy,
+  // recall); "Graphic object" if it does not fit; console_newline2d makes it a history line
+  void console_output_thumb(const char * cmd,const char * th){
+    Console_Output("Graphic object");
+    int lc=0;
+    for (;cmd[lc] && (unsigned char)cmd[lc]!=0xff;++lc)
+      ;
+    const int lt=th?strlen(th):0;
+    if (lt<9 || lc+lt>=EDIT_LINE_ALLOC || Line[Current_Line].readonly)
+      return;
+    char * e=(char *)Edit_Line;
+    memcpy(e,th,8);
+    memcpy(e+8,cmd,lc);
+    strcpy(e+8+lc,th+8);
+  }
+  // the text of history line s (a thumbnail: its command), malloc'ed; 0 if no memory
+  char * console_line_text(const char * s){
+    int l;
+    const char * t=mi_thumb_text(s,&l);
+    if (!t){
+      t=s;
+      l=strlen(s);
+    }
+    char * r=(char *)malloc(l+1);
+    if (r){
+      memcpy(r,t,l);
+      r[l]=0;
+    }
+    return r;
+  }
+
+  // the inputs of the history (a graph: its command) copied, one by line ending with ; (one of
+  // several lines, a program: as typed), ready to be pasted in Xcas; their number
+  int console_copy_session(){
+    std::string s;
+    int n=0;
+    for (int i=0;i<Last_Line;++i){
+      if (Line[i].type!=LINE_TYPE_INPUT || !Line[i].str)
+        continue;
+      char * t=console_line_text((const char *)Line[i].str);
+      if (!t)
+        continue;
+      std::string u(t);
+      free(t);
+      while (!u.empty() && (u[u.size()-1]==' ' || u[u.size()-1]=='\n'))
+        u.erase(u.size()-1);
+      if (u.empty())
+        continue;
+      s+=u;
+      const char c=u[u.size()-1];
+      if (u.find('\n')==std::string::npos && c!=';' && c!=':')
+        s+=';';
+      s+='\n';
+      ++n;
+    }
+    if (!n){
+      DefineStatusMessage((char*)((lang==1)?"Historique vide":"Empty history"),1,0,0);
+      return 0;
+    }
+    copy_clipboard(s,false);
+    static char msg[64];
+    sprintf(msg,(lang==1)?"%d entrees copiees vers presse-papiers":"%d inputs copied to clipboard",n);
+    DefineStatusMessage(msg,1,0,0);
+    return n;
+  }
+
+  // drawn above the 2D editor instead of the end of the history if set (mathinput_edit.cc)
+  void (*mi_tail_hook)(int rows)=0;
+  // ---- the assistant (Tab or Help on the command line empty): a theme, a command, its arguments
+  // in a form (a field by argument), the command made put on the command line (not run)
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+  // a field: its type (e: an expression, v: a variable, n: a number or a short text, m: a
+  // matrix, c: a color, b: the steps shown, yes or no), its label, its default value (e: "@..."
+  // the last input or ...; m: "#..." the last input if it is a matrix or ...; v: "?..." the
+  // variable of the first expression or ...)
+  struct wiz_field { char type; const char * fr; const char * en; const char * def; };
+  // a command: its description, its model (@1..@9: the fields; {...}: left out if a field in it
+  // is empty), the steps proposed (a field "Etapes": showsteps(...)), its fields
+  struct wiz_cmd { const char * fr; const char * en; const char * tpl; bool steps; wiz_field f[7]; const char * ex1; const char * ex2; }; // (ex1, ex2: its examples, F2 F3; 0: those of the help of its command)
+  struct wiz_theme { const char * fr; const char * en; const wiz_cmd * cmds; int n; };
+#define WIZ_E(fr,en) {'e',fr,en,"@x^2-1"}
+#define WIZ_V {'v',"variable","variable","?x"}
+#define WIZ_C {'c',"couleur","color",""}
+#define WIZ_M {'m',"matrice","matrix","#[[1,2],[3,4]]"}
+  static const wiz_cmd wiz_algebra[]={
+    {"Factoriser","Factor","factor(@1{,@2})",true,{WIZ_E("expression","expression"),{'n',"extension (vide: aucune)","extension (empty: none)",""}},"factor(x^4-1)","factor(x^2-3,sqrt(3))"},
+    {"Developper","Expand","expand(@1)",false,{WIZ_E("expression","expression")}},
+    {"Simplifier","Simplify","simplify(@1)",false,{WIZ_E("expression","expression")}},
+    {"Mettre au meme denominateur","Common denominator","normal(@1)",false,{WIZ_E("expression","expression")}},
+    {"Elements simples","Partial fractions","partfrac(@1,@2)",false,{WIZ_E("fraction","fraction"),WIZ_V}},
+    {"Developper (trigonometrie)","Expand (trigonometry)","texpand(@1)",false,{WIZ_E("expression","expression")}},
+    {"Lineariser (trigonometrie)","Linearize (trigonometry)","tlin(@1)",false,{WIZ_E("expression","expression")}},
+    {"Valeur approchee","Approximate value","evalf(@1{,@2})",false,{WIZ_E("expression","expression"),{'n',"chiffres","digits",""}}},
+    {"Forme quadratique en carres","Quadratic form as squares","gauss(@1,@2)",false,{{'e',"forme quadratique","quadratic form","x^2+2*x*y+3*y^2"},{'n',"variables","variables","[x,y]"}},"gauss(x^2+2*x*y+3*y^2,[x,y])","gauss(x^2+4*x*y+y^2-2*y*z+z^2,[x,y,z])"},
+  };
+  static const wiz_cmd wiz_solve[]={
+    {"Resoudre une equation","Solve an equation","solve(@1,@2)",true,{{'e',"equation","equation","@x^2=2"},WIZ_V}},
+    {"Resoudre un systeme","Solve a system","solve(@1,@2)",true,{{'e',"equations","equations","[x+y=1,x-y=2]"},{'n',"inconnues","unknowns","[x,y]"}}},
+    {"Systeme lineaire","Linear system","linsolve(@1,@2)",false,{{'e',"equations","equations","[x+y=1,x-y=2]"},{'n',"inconnues","unknowns","[x,y]"}}},
+    {"Solution approchee","Approximate solution","fsolve(@1,@2{=@3})",false,{{'e',"equation","equation","@cos(x)=x"},WIZ_V,{'n',"valeur initiale","initial value",""}}},
+    {"Inequation","Inequation","solve(@1,@2)",false,{{'e',"inequation","inequation","@x^2-1>0"},WIZ_V}},
+  };
+  static const wiz_cmd wiz_graph[]={
+    {"Graphe de fonction","Graph of a function","plotfunc(@1,@2=@3..@4{,xstep=@5}{,color=@6})",false,{WIZ_E("f(x) =","f(x) ="),WIZ_V,{'n',"min","min","-5"},{'n',"max","max","5"},{'n',"pas (vide: auto)","step (empty: auto)",""},WIZ_C},"plotfunc(sin(x)/x,x=-10..10)","plotfunc(x^3-3*x,x=-2..2,xstep=0.1,color=red)"},
+    {"Courbe parametree","Parametric curve","plotparam([@1,@2],@3=@4..@5{,tstep=@6}{,color=@7})",false,{{'e',"x(t) =","x(t) =","cos(3*t)"},{'e',"y(t) =","y(t) =","sin(2*t)"},{'v',"variable","variable","?t"},{'n',"min","min","0"},{'n',"max","max","2*pi"},{'n',"pas (vide: auto)","step (empty: auto)",""},WIZ_C}},
+    {"Courbe en polaire","Polar curve","plotpolar(@1,@2=@3..@4{,tstep=@5}{,color=@6})",false,{{'e',"r(x) =","r(x) =","1+cos(x)"},{'v',"variable","variable","?x"},{'n',"min","min","0"},{'n',"max","max","2*pi"},{'n',"pas (vide: auto)","step (empty: auto)",""},WIZ_C}},
+    {"Courbe implicite","Implicit curve","plotimplicit(@1,[x=@2..@3,y=@4..@5]{,color=@6})",false,{{'e',"equation","equation","@x^2+y^2=4"},{'n',"x min","x min","-5"},{'n',"x max","x max","5"},{'n',"y min","y min","-5"},{'n',"y max","y max","5"},WIZ_C}},
+    {"Suite recurrente u(n+1)=f(u(n))","Recurrent sequence u(n+1)=f(u(n))","plotseq(@1,x=[@2,@3,@4],@5)",false,{{'e',"f(x) =","f(x) =","@cos(x)"},{'n',"terme initial","first term","0"},{'n',"x min","x min","-1"},{'n',"x max","x max","2"},{'n',"nombre de termes","number of terms","10"}}},
+    {"Champ des tangentes y'=f(t,y)","Slope field y'=f(t,y)","plotfield(@1,[t=@2..@3,y=@4..@5]{,xstep=@6,ystep=@6})",false,{{'e',"f(t,y) =","f(t,y) =","t-y"},{'n',"t min","t min","-3"},{'n',"t max","t max","3"},{'n',"y min","y min","-3"},{'n',"y max","y max","3"},{'n',"pas","step","0.5"}}},
+    {"Lignes de niveau f(x,y)=k (rapide)","Contour lines f(x,y)=k (fast)","plotcontour(@1,[x=@2..@3,y=@4..@5]{,@6})",false,{{'e',"f(x,y) =","f(x,y) =","x^2-y^2"},{'n',"x min","x min","-5"},{'n',"x max","x max","5"},{'n',"y min","y min","-5"},{'n',"y max","y max","5"},{'n',"niveaux k (vide: 11)","levels k (empty: 11)","[-4,-1,0,1,4]"}}},
+    {"Densite de f(x,y) (couleurs)","Density of f(x,y) (colors)","plotdensity(@1,[x=@2..@3,y=@4..@5])",false,{{'e',"f(x,y) =","f(x,y) =","x^2+y^2"},{'n',"x min","x min","-3"},{'n',"x max","x max","3"},{'n',"y min","y min","-3"},{'n',"y max","y max","3"}}},
+    {"Surface 3d z=f(x,y)","3d surface z=f(x,y)","plotfunc(@1,[x=@2..@3,y=@4..@5])",false,{{'e',"z = f(x,y) =","z = f(x,y) =","x^2-y^2"},{'n',"x min","x min","-2"},{'n',"x max","x max","2"},{'n',"y min","y min","-2"},{'n',"y max","y max","2"}}},
+    {"Tableau de variations","Table of variations","tabvar(@1,@2)",false,{WIZ_E("f(x) =","f(x) ="),WIZ_V}},
+  };
+  static const wiz_cmd wiz_limit[]={
+    {"Limite","Limit","limit(@1,@2,@3{,@4})",true,{WIZ_E("expression","expression"),WIZ_V,{'n',"en","at","inf"},{'n',"cote (1, -1, vide)","side (1, -1, empty)",""}}},
+    {"Developpement limite","Series expansion","taylor(@1,@2=@3,@4)",false,{WIZ_E("expression","expression"),WIZ_V,{'n',"en","at","0"},{'n',"ordre","order","5"}}},
+    {"Somme","Sum","sum(@1,@2,@3,@4)",true,{{'e',"terme general","term","@k^2"},{'v',"indice","index","?k"},{'n',"de","from","1"},{'n',"a","to","n"}}},
+    {"Produit","Product","product(@1,@2,@3,@4)",false,{{'e',"terme general","term","@k"},{'v',"indice","index","?k"},{'n',"de","from","1"},{'n',"a","to","n"}}},
+  };
+  static const wiz_cmd wiz_calculus[]={
+    {"Deriver","Derivative","diff(@1,@2{,@3})",true,{WIZ_E("expression","expression"),WIZ_V,{'n',"ordre (vide: 1)","order (empty: 1)",""}}},
+    {"Primitive","Antiderivative","integrate(@1,@2)",true,{WIZ_E("expression","expression"),WIZ_V}},
+    {"Integrale","Integral","integrate(@1,@2,@3,@4)",true,{WIZ_E("expression","expression"),WIZ_V,{'n',"de","from","0"},{'n',"a","to","1"}}},
+    {"Tableau de variations","Table of variations","tabvar(@1,@2)",false,{WIZ_E("f(x) =","f(x) ="),WIZ_V}},
+    {"Valeur approchee d'une integrale","Approximate integral","integrate(@1,@2,evalf(@3),evalf(@4))",false,{WIZ_E("expression","expression"),WIZ_V,{'n',"de","from","0"},{'n',"a","to","1"}}},
+  };
+  static const wiz_cmd wiz_matrix[]={
+    {"Saisir une matrice","Enter a matrix","!{@3:=}matrix(@1,@2)",false,{{'n',"lignes","rows","2"},{'n',"colonnes","columns","2"},{'v',"nom (vide: aucun)","name (empty: none)","A"}}},
+    {"Creer une matrice par une formule","Make a matrix by a formula","matrix(@1,@2,(j,k)->@3)",false,{{'n',"lignes","rows","3"},{'n',"colonnes","columns","3"},{'e',"coefficient (j,k)","entry (j,k)","j+k"}}},
+    {"Determinant","Determinant","det(@1)",false,{WIZ_M}},
+    {"Inverse","Inverse","inv(@1)",false,{WIZ_M}},
+    {"Valeurs propres","Eigenvalues","eigenvals(@1)",false,{WIZ_M}},
+    {"Vecteurs propres","Eigenvectors","eigenvects(@1)",false,{WIZ_M}},
+    {"Diagonaliser (P,D)","Diagonalize (P,D)","jordan(@1)",false,{WIZ_M}},
+    {"Polynome caracteristique","Characteristic polynomial","charpoly(@1,@2)",false,{WIZ_M,{'v',"variable","variable","x"}}},
+    {"Reduire (Gauss)","Row reduce (Gauss)","rref(@1)",true,{WIZ_M}},
+    {"Puissance n-ieme","n-th power","matpow(@1,@2)",false,{WIZ_M,{'n',"exposant n","exponent n","10"}}},
+    {"Rang","Rank","rank(@1)",false,{WIZ_M}},
+    {"Noyau","Kernel","ker(@1)",false,{WIZ_M}},
+    {"Transposee","Transpose","tran(@1)",false,{WIZ_M}},
+  };
+  static const wiz_cmd wiz_arith[]={
+    {"Decomposer en facteurs premiers","Prime factors","ifactor(@1)",false,{{'n',"entier","integer","360"}}},
+    {"PGCD","GCD","gcd(@1,@2)",true,{{'n',"a","a","12"},{'n',"b","b","18"}}},
+    {"PPCM","LCM","lcm(@1,@2)",false,{{'n',"a","a","12"},{'n',"b","b","18"}}},
+    {"Bezout (u,v,d)","Bezout (u,v,d)","iegcd(@1,@2)",true,{{'n',"a","a","12"},{'n',"b","b","18"}}},
+    {"Quotient et reste","Quotient and remainder","iquorem(@1,@2)",false,{{'n',"a","a","100"},{'n',"b","b","7"}}},
+    {"Puissance modulaire","Modular power","powmod(@1,@2,@3)",false,{{'n',"a","a","2"},{'n',"exposant","exponent","100"},{'n',"modulo","modulo","7"}}},
+    {"Test de primalite","Primality test","isprime(@1)",false,{{'n',"entier","integer","97"}}},
+    {"Restes chinois x=a mod p, x=b mod q","Chinese remainders x=a mod p, x=b mod q","ichinrem([@1,@2],[@3,@4])",false,{{'n',"a","a","2"},{'n',"p","p","3"},{'n',"b","b","3"},{'n',"q","q","5"}}},
+  };
+#define WIZ_P(fr,en,d) {'e',fr,en,d}
+  static const wiz_cmd wiz_poly[]={
+    {"PGCD","GCD","gcd(@1,@2)",false,{WIZ_P("A","A","@x^3-1"),WIZ_P("B","B","x^2-1")},"gcd(x^3-1,x^2-1)","gcd(x^4-1,x^3+x^2+x+1)"},
+    {"Bezout U*A+V*B=D","Bezout U*A+V*B=D","egcd(@1,@2,@3)",false,{WIZ_P("A","A","@x^3-1"),WIZ_P("B","B","x^2-1"),WIZ_V},"egcd(x^3-1,x^2-1,x)","egcd(x^2+1,x^2-x,x)"},
+    {"Quotient euclidien","Euclidean quotient","quo(@1,@2,@3)",false,{WIZ_P("A","A","@x^3+2*x+1"),WIZ_P("B","B","x^2-1"),WIZ_V}},
+    {"Reste euclidien","Euclidean remainder","rem(@1,@2,@3)",false,{WIZ_P("A","A","@x^3+2*x+1"),WIZ_P("B","B","x^2-1"),WIZ_V}},
+    {"Evaluer P(a) (Horner)","Evaluate P(a) (Horner)","horner(@1,@2)",false,{WIZ_P("P","P","@x^3-2*x+1"),{'n',"a","a","2"}}},
+    {"Factoriser","Factor","factor(@1{,@2})",true,{WIZ_P("P","P","@x^4-1"),{'n',"extension (vide: aucune)","extension (empty: none)",""}},"factor(x^4-1)","factor(x^2-3,sqrt(3))"},
+    {"Interpolation de Lagrange","Lagrange interpolation","interp(@1,@2)",false,{{'e',"abscisses X","abscissas X","[1,2,3,4,5]"},{'e',"ordonnees Y","ordinates Y","[0,1,3,4,4]"}}},
+    {"Resultant","Resultant","resultant(@1,@2,@3)",false,{WIZ_P("A","A","@x^2-2"),WIZ_P("B","B","x^2+x-1"),WIZ_V}},
+    {"Racines reelles","Real roots","solve(@1=0,@2)",true,{WIZ_P("P","P","@x^3-2*x+1"),WIZ_V}},
+    {"Racines reelles et complexes","Real and complex roots","csolve(@1=0,@2)",false,{WIZ_P("P","P","@x^4-1"),WIZ_V}},
+    {"Restes chinois X=A mod P, X=B mod Q","Chinese remainders X=A mod P, X=B mod Q","chinrem([@1,@2],[@3,@4])",false,{WIZ_P("A","A","x"),WIZ_P("P","P","x^2+1"),WIZ_P("B","B","1"),WIZ_P("Q","Q","x-1")}},
+    {"Corps fini GF(p,n) (p^n elements)","Finite field GF(p,n) (p^n elements)","GF(@1,@2)",false,{{'n',"p (premier)","p (prime)","2"},{'n',"n","n","8"}}},
+  };
+  static const wiz_cmd wiz_diffeq[]={
+    {"Resoudre","Solve","desolve([@1{,@4}],@2,@3)",true,{{'e',"equation","equation","y''+3*y'+2*y=x"},{'v',"variable","variable","x"},{'v',"fonction","function","y"},{'n',"conditions initiales (vide: aucune)","initial conditions (empty: none)","y(0)=1,y'(0)=0"}},"desolve([y'+y=exp(x),y(0)=1],x,y)","desolve([y''+y=sin(x),y(0)=1,y'(0)=2],x,y)"},
+    {"Systeme lineaire Y'=A*Y+B","Linear system Y'=A*Y+B","desolve([y'=@1*y+@2{,y(0)=@3}],t,y)",false,{{'m',"matrice A","matrix A","#[[1,2],[2,1]]"},{'e',"second membre B(t)","right side B(t)","[t,t+1]"},{'n',"Y(0) (vide: aucune)","Y(0) (empty: none)","[1,2]"}},"desolve([y'=[[1,2],[2,1]]*y+[t,t+1],y(0)=[1,2]],t,y)","desolve([y'=[[0,1],[-1,0]]*y+[0,0],y(0)=[1,0]],t,y)"},
+    {"Valeur approchee y(t1), y'=f(t,y)","Approximate value y(t1), y'=f(t,y)","odesolve(@1,[t,y],[@2,@3],@4)",false,{{'e',"f(t,y) =","f(t,y) =","sin(t*y)"},{'n',"t0","t0","0"},{'n',"y(t0)","y(t0)","1"},{'n',"t1","t1","2"}}},
+    {"Tracer la solution, y'=f(t,y)","Plot the solution, y'=f(t,y)","odeplot(@1,[t=@2..@3,y],[@4,@5])",false,{{'e',"f(t,y) =","f(t,y) =","sin(t*y)"},{'n',"t min","t min","-3"},{'n',"t max","t max","3"},{'n',"t0","t0","0"},{'n',"y(t0)","y(t0)","1"}}},
+    {"Champ des tangentes y'=f(t,y)","Slope field y'=f(t,y)","plotfield(@1,[t=@2..@3,y=@4..@5]{,xstep=@6,ystep=@6})",false,{{'e',"f(t,y) =","f(t,y) =","t-y"},{'n',"t min","t min","-3"},{'n',"t max","t max","3"},{'n',"y min","y min","-3"},{'n',"y max","y max","3"},{'n',"pas","step","0.5"}}},
+    {"Transformee de Laplace","Laplace transform","laplace(@1,@2,@3)",false,{{'e',"f(t) =","f(t) =","@exp(-t)*sin(t)"},{'v',"variable","variable","?t"},{'v',"variable de Laplace","Laplace variable","s"}}},
+    {"Transformee de Laplace inverse","Inverse Laplace transform","ilaplace(@1,@2,@3)",false,{{'e',"F(s) =","F(s) =","1/(s^2+1)"},{'v',"variable de Laplace","Laplace variable","?s"},{'v',"variable","variable","t"}}},
+  };
+  static const wiz_cmd wiz_proba[]={
+    {"Coefficient binomial (k parmi n)","Binomial coefficient (n choose k)","comb(@1,@2)",false,{{'n',"n","n","10"},{'n',"k","k","3"}}},
+    {"Loi binomiale P(X=k)","Binomial law P(X=k)","binomial(@1,@2,@3)",false,{{'n',"n","n","10"},{'n',"k","k","3"},{'n',"p","p","0.5"}}},
+    {"Loi binomiale P(X<=k)","Binomial law P(X<=k)","binomial_cdf(@1,@2,@3)",false,{{'n',"n","n","10"},{'n',"p","p","0.5"},{'n',"k","k","3"}}},
+    {"Loi normale P(X<=x)","Normal law P(X<=x)","normald_cdf(@1,@2,@3)",false,{{'n',"moyenne","mean","0"},{'n',"ecart-type","standard deviation","1"},{'n',"x","x","1.96"}}},
+    {"Loi normale P(a<=X<=b)","Normal law P(a<=X<=b)","normald_cdf(@1,@2,@3,@4)",false,{{'n',"moyenne","mean","0"},{'n',"ecart-type","standard deviation","1"},{'n',"a","a","-1.0"},{'n',"b","b","1.0"}}},
+    {"Loi normale: x tel que P(X<=x)=p","Normal law: x such that P(X<=x)=p","normald_icdf(@1,@2,@3)",false,{{'n',"moyenne","mean","0"},{'n',"ecart-type","standard deviation","1"},{'n',"p","p","0.975"}}},
+    {"Loi de Poisson P(X=k)","Poisson law P(X=k)","poisson(@1,@2)",false,{{'n',"lambda","lambda","2"},{'n',"k","k","3"}}},
+    {"Reel aleatoire dans [a,b[","Random real in [a,b[","rand(@1,@2)",false,{{'n',"a","a","0"},{'n',"b","b","1"}}},
+    {"Entier aleatoire dans [a,b]","Random integer in [a,b]","randint(@1,@2)",false,{{'n',"a","a","1"},{'n',"b","b","6"}}},
+    {"Matrice aleatoire","Random matrix","ranm(@1,@2{,@3})",false,{{'n',"lignes","rows","3"},{'n',"colonnes","columns","3"},{'n',"loi (vide: entiers)","law (empty: integers)",""}}},
+    {"Matrice de Markov aleatoire","Random Markov matrix","randmarkov(@1,@2)",false,{{'n',"boucles recurrentes [n1,...]","recurrent loops [n1,...]","[2,2]"},{'n',"etats transients","transient states","1"}}},
+    {"Chaine de Markov (etats, probabilites)","Markov chain (states, probabilities)","markov(@1)",false,{{'m',"matrice de transition","transition matrix","#[[0.5,0.5],[0.2,0.8]]"}}},
+  };
+  static const wiz_cmd wiz_stats[]={
+    {"Regression lineaire (a,b): y=a*x+b","Linear regression (a,b): y=a*x+b","linear_regression(@1,@2)",false,{{'e',"X","X","[1,2,3,4,5]"},{'e',"Y","Y","[2.1,3.9,6.2,7.8,10.1]"}}},
+    {"Regression lineaire (graphe)","Linear regression (plot)","linear_regression_plot(@1,@2)",false,{{'e',"X","X","[1,2,3,4,5]"},{'e',"Y","Y","[2.1,3.9,6.2,7.8,10.1]"}}},
+    {"Nuage de points","Scatter plot","scatterplot(@1,@2)",false,{{'e',"X","X","[1,2,3,4,5]"},{'e',"Y","Y","[2.1,3.9,6.2,7.8,10.1]"}}},
+    {"Test du chi2","Chi2 test","chisquaret(@1{,@2})",false,{{'e',"effectifs observes","observed counts","[11,16,17,22,14,10]"},{'n',"effectifs ou probas attendus (vide: egaux)","expected counts or probabilities (empty: equal)",""}}},
+    {"Test Z (moyenne, ecart-type connu)","Z test (mean, known standard deviation)","normalt([@1,@2],@3,@4,@5{,@6})",false,{{'n',"moyenne de l'echantillon","sample mean","0.48"},{'n',"taille","size","50"},{'n',"moyenne testee","tested mean","0.5"},{'n',"ecart-type","standard deviation","0.1"},{'n',"alternative","alternative","'!='"},{'n',"seuil (vide: 0.05)","level (empty: 0.05)",""}}},
+    {"Test de Student (moyenne)","Student test (mean)","studentt([@1,@2],@3,@4,@5{,@6})",false,{{'n',"moyenne de l'echantillon","sample mean","0.48"},{'n',"taille","size","20"},{'n',"moyenne testee","tested mean","0.5"},{'n',"ecart-type de l'echantillon","sample standard deviation","0.1"},{'n',"alternative","alternative","'<'"},{'n',"seuil (vide: 0.05)","level (empty: 0.05)",""}}},
+  };
+#define WIZ_N(t) int(sizeof(t)/sizeof(wiz_cmd))
+  static const wiz_theme wiz_themes[]={
+    {"Developper, factoriser","Expand, factor",wiz_algebra,WIZ_N(wiz_algebra)},
+    {"Resoudre","Solve",wiz_solve,WIZ_N(wiz_solve)},
+    {"Graphes","Graphs",wiz_graph,WIZ_N(wiz_graph)},
+    {"Limites, sommes","Limits, sums",wiz_limit,WIZ_N(wiz_limit)},
+    {"Deriver, integrer","Derivatives, integrals",wiz_calculus,WIZ_N(wiz_calculus)},
+    {"Matrices","Matrices",wiz_matrix,WIZ_N(wiz_matrix)},
+    {"Arithmetique","Arithmetic",wiz_arith,WIZ_N(wiz_arith)},
+    {"Polynomes","Polynomials",wiz_poly,WIZ_N(wiz_poly)},
+    {"Equations differentielles","Differential equations",wiz_diffeq,WIZ_N(wiz_diffeq)},
+    {"Probabilites","Probabilities",wiz_proba,WIZ_N(wiz_proba)},
+    {"Statistiques","Statistics",wiz_stats,WIZ_N(wiz_stats)},
+  };
+  static const char * const wiz_colors[]={"","red","green","blue","magenta","cyan","black","yellow",0};
+
+  // select_item with item init selected
+  static int wiz_select(const char ** ptr,const char * title,int init){
+    int nitems=0;
+    for (const char ** p=ptr;*p;++p)
+      ++nitems;
+    if (nitems==0 || nitems>=256)
+      return -1;
+    MenuItem smallmenuitems[nitems];
+    for (int i=0;i<nitems;++i)
+      smallmenuitems[i].text=(char *) ptr[i];
+    Menu smallmenu;
+    smallmenu.numitems=nitems;
+    smallmenu.items=smallmenuitems;
+    smallmenu.height=nitems<MENUHEIGHT?nitems+1:MENUHEIGHT;
+    smallmenu.scrollbar=1;
+    smallmenu.scrollout=1;
+    smallmenu.title=(char *) title;
+    if (init>=0 && init<nitems){
+      smallmenu.selection=init+1;
+      if (init+1>=smallmenu.height)
+        smallmenu.scroll=init+2-smallmenu.height;
+    }
+#ifdef HPG2 // (the G1: its menu bar not drawn by KhiCAS)
+    displaymenu("      |      |      |      |      |      ",65055); // (the console's F1..F6: not here)
+#endif
+    const int sres=doMenu(&smallmenu);
+    if (sres!=MENU_RETURN_SELECTION && sres!=KEY_CTRL_EXE)
+      return -1;
+    return smallmenu.selection-1;
+  }
+
+  // the last input of the history; an input of a command of the assistant (factor(...), plot(...)):
+  // its first argument (a chain: factor, then Tab, Derivative: the same expression)
+  static std::string wiz_last_input(){
+    std::string u;
+    for (int i=Last_Line-1;i>=0 && u.empty();--i){
+      if (Line[i].type!=LINE_TYPE_INPUT || !Line[i].str)
+        continue;
+      if (char * t=console_line_text((const char *)Line[i].str)){
+        u=t;
+        free(t);
+      }
+    }
+    for (int pass=0;pass<2;++pass){ // (showsteps(diff(...)): 2 levels)
+      size_t p=0;
+      while (p<u.size() && (isalnum((unsigned char)u[p]) || u[p]=='_'))
+        ++p;
+      if (!p || p>=u.size() || u[p]!='(')
+        break;
+      const std::string name=u.substr(0,p);
+      bool known=name=="showsteps";
+      for (size_t t=0;!known && t<sizeof(wiz_themes)/sizeof(wiz_theme);++t){
+        for (int c=0;!known && c<wiz_themes[t].n;++c){
+          const char * tpl=wiz_themes[t].cmds[c].tpl;
+          known=strncmp(tpl,name.c_str(),name.size())==0 && tpl[name.size()]=='(';
+        }
+      }
+      if (!known)
+        break;
+      int depth=0;
+      size_t q=p+1;
+      for (;q<u.size();++q){ // the first argument: up to a comma or ) at the top
+        const char c=u[q];
+        if (c=='(' || c=='[' || c=='{') ++depth;
+        else if (c==')' || c==']' || c=='}'){
+          if (!depth) break;
+          --depth;
+        }
+        else if (c==',' && !depth) break;
+      }
+      u=u.substr(p+1,q-p-1);
+    }
+    while (!u.empty() && (u[u.size()-1]==' ' || u[u.size()-1]==';'))
+      u.erase(u.size()-1);
+    return u;
+  }
+
+  // the variable of expression s: x, t, y, z, n, theta, u, k, or the first one; "" if none
+  static std::string wiz_cut(const std::string & s,int n); // below
+  // s parsed, the console silent (no error message in the history); err: a syntax error
+  static gen wiz_parse(const std::string & s,bool & err,GIAC_CONTEXT){
+    const int dm=dconsole_mode;
+    dconsole_mode=0;
+    gen g(s,contextptr);
+    err=giac::first_error_line(contextptr)!=0;
+    dconsole_mode=dm;
+    return g;
+  }
+  // value s of a field of type t: of that type (m: a matrix, v: a name, e and n: no syntax error;
+  // n and v: may be empty); else 0 and a message
+  static bool wiz_check(char t,const std::string & s,GIAC_CONTEXT){
+    const bool fr=lang==1;
+    if (s.empty() && (t=='n' || t=='v'))
+      return true;
+    bool err=s.empty();
+    gen g=err?gen(0):wiz_parse(s,err,contextptr);
+    const char * msg=0;
+    if (t=='m'){
+      gen w=g;
+      if (!err && g.type==_IDNT)
+        g._IDNTptr->in_eval(0,g,w,contextptr,true);
+      if (err || !ckmatrix(w))
+        msg=fr?"Une matrice est attendue":"A matrix is expected";
+    }
+    else if (t=='v'){
+      if (err || g.type!=_IDNT)
+        msg=fr?"Un nom de variable est attendu":"A variable name is expected";
+    }
+    else if (err)
+      msg=fr?"Erreur de syntaxe":"Syntax error";
+    if (!msg)
+      return true;
+    confirm(msg,wiz_cut(s,30).c_str());
+    return false;
+  }
+  static std::string wiz_var(const std::string & s,GIAC_CONTEXT){
+    if (s.empty())
+      return "";
+    bool err;
+    gen g=wiz_parse(s,err,contextptr);
+    vecteur l=lidnt(g);
+    static const char * const pref[]={"x","t","y","z","n","theta","u","k",0};
+    std::string best;
+    int br=100;
+    for (size_t i=0;i<l.size();++i){
+      if (l[i].type!=_IDNT)
+        continue;
+      const std::string n=l[i].print(contextptr);
+      if (n=="pi" || n=="e" || n=="i" || n=="infinity" || n=="inf" || n=="euler_gamma")
+        continue;
+      int r=50;
+      for (int j=0;pref[j];++j)
+        if (n==pref[j]) r=j;
+      if (r<br){ br=r; best=n; }
+    }
+    return best;
+  }
+
+  // the command of model tpl with values v (@1..@9; {...} left out if a field in it is empty)
+  static std::string wiz_make(const char * tpl,const std::vector<std::string> & v){
+    std::string r,grp;
+    bool in=false,ok=true;
+    if (*tpl=='!') // (a matrix entered in the 2D editor, wiz_matrix_edit)
+      ++tpl;
+    for (const char * p=tpl;*p;++p){
+      if (*p=='{'){ in=true; ok=true; grp.clear(); continue; }
+      if (*p=='}'){ in=false; if (ok) r+=grp; continue; }
+      std::string add(1,*p);
+      if (*p=='@' && p[1]>='1' && p[1]<='9'){
+        const size_t k=p[1]-'1';
+        ++p;
+        add=k<v.size()?v[k]:"";
+        if (add.empty()) ok=false;
+      }
+      if (in) grp+=add; else r+=add;
+    }
+    return r;
+  }
+
+  // field i of model tpl optional: its @i+1 in a group {...} (or not in the model)
+  static bool wiz_optional(const char * tpl,int i){
+    bool in=false;
+    for (const char * p=tpl;*p;++p){
+      if (*p=='{') in=true;
+      else if (*p=='}') in=false;
+      else if (*p=='@' && p[1]=='1'+i) return in;
+    }
+    return true;
+  }
+
+  // s in at most n chars (... at the end)
+  static std::string wiz_cut(const std::string & s,int n){
+    if (n<4) n=4;
+    if (int(s.size())<=n)
+      return s;
+    return s.substr(0,n-3)+"...";
+  }
+
+  // the form being filled (wiz_form): drawn by wiz_draw, also above the 2D editor (mi_tail_hook)
+  struct wiz_state {
+    const wiz_cmd * C;
+    std::vector<wiz_field> F;
+    std::vector<std::string> v;
+    int sel;
+  };
+  static wiz_state * wiz_cur=0;
+  static const int wiz_top=24,wiz_rowh=22; // the first field, a field's height
+  static int wiz_vx(const wiz_state & W){ // the x of the values
+    int lw=0;
+    for (size_t i=0;i<W.F.size();++i){
+      const int w=os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,lang==1?W.F[i].fr:W.F[i].en,1);
+      if (w>lw) lw=w;
+    }
+    return std::min(lw+10,LCD_WIDTH_PX/2);
+  }
+  static int wiz_cw(){ return std::max(1,os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,"m",1)); } // a char's width
+  static std::string wiz_command(const wiz_state & W){
+    std::string cmd=wiz_make(W.C->tpl,W.v);
+    if (W.C->steps && !W.v.back().empty()) cmd="showsteps("+cmd+")";
+    return cmd;
+  }
+  // the form in [0,height): its title, its fields from first (rows of rowh), the command made if
+  // preview
+  static void wiz_draw(const wiz_state & W,int height,int first,int rowh,bool preview){
+    const bool fr=lang==1;
+    const int n=W.F.size();
+    drawRectangle(0,0,LCD_WIDTH_PX,height,COLOR_WHITE);
+    os_draw_string(4,2,COLOR_BLUE,COLOR_WHITE,fr?W.C->fr:W.C->en);
+    const int vx=wiz_vx(W),vw=LCD_WIDTH_PX-vx-4,cw=wiz_cw();
+    const int top=rowh<wiz_rowh?20:wiz_top;
+    for (int i=first;i<n;++i){
+      const int y=top+(i-first)*rowh;
+      if (y+rowh>height) break;
+      os_draw_string(4,y+(rowh-18)/2+1,COLOR_BLACK,COLOR_WHITE,wiz_cut(fr?W.F[i].fr:W.F[i].en,(vx-8)/cw).c_str());
+      const int bg=i==W.sel?52991:59196; // light blue, light grey
+      drawRectangle(vx,y,vw,rowh-2,bg);
+      std::string s=W.v[i];
+      const char t=W.F[i].type;
+      if (t=='c' && s.empty()) s=fr?"(defaut)":"(default)";
+      if (t=='b') s=s.empty()?(fr?"non":"no"):(fr?"oui":"yes");
+      int tx=vx+3,fg=t=='b'?COLOR_MAGENTA:COLOR_BLACK;
+      if (t=='c'){ // a color: a square of it before its name (the default: its name in grey)
+        static const char * const cn[]={"red","green","blue","magenta","cyan","black","yellow",0};
+        static const int cc[]={63488,2016,31,63519,2047,0,65504};
+        fg=33808;
+        for (int j=0;cn[j];++j){
+          if (W.v[i]!=cn[j]) continue;
+          drawRectangle(tx,y+3,rowh-8,rowh-8,0); // (a black border)
+          drawRectangle(tx+1,y+4,rowh-10,rowh-10,cc[j]);
+          tx+=rowh-3;
+          fg=COLOR_BLACK;
+        }
+      }
+      os_draw_string(tx,y+(rowh-18)/2+1,fg,bg,wiz_cut(s,(vw-6-(tx-vx-3))/cw).c_str());
+    }
+    if (!preview)
+      return;
+    // the command made (selected: EXE inserts it), on up to 3 lines
+    const std::string cmd=wiz_command(W);
+    int y=top+n*rowh+6;
+    const int per=(LCD_WIDTH_PX-12)/cw,lh=rowh-4;
+    int nl=0;
+    for (int yy=y;nl*per<int(cmd.size()) && yy<height-rowh+4;yy+=lh)
+      ++nl;
+    const int bg=W.sel==n?52991:COLOR_WHITE;
+    drawRectangle(2,y-2,LCD_WIDTH_PX-4,nl*lh+4,bg);
+    for (int l=0;l<nl;++l)
+      os_draw_string(6,y+l*lh,1024,bg,cmd.substr(l*per,per).c_str());
+  }
+  // above the 2D editor (rows of 18 px): the form, the field edited visible
+  static void wiz_tail(int rows){
+    if (!wiz_cur)
+      return;
+    const int h=rows*18,fit=std::max(1,(h-20)/18);
+    int first=0;
+    if (wiz_cur->sel>=fit) first=wiz_cur->sel-fit+1;
+    wiz_draw(*wiz_cur,h,first,18,false);
+  }
+  // s edited in the box [x,x+w) x [y,y+h) (firstkey: typed first, 0: none): KEY_CTRL_EXE (or UP,
+  // DOWN, KEY_MOUSE_PUSH outside the box: s changed too), KEY_CTRL_EXIT (s unchanged)
+  static int wiz_edit_line(std::string & s,int x,int y,int w,int h,int firstkey,GIAC_CONTEXT){
+    std::string e=s;
+    int pos=e.size(),beg=0;
+    for (;;){
+      int key=firstkey;
+      firstkey=0;
+      if (!key){
+        // the text from beg, the cursor kept visible
+        if (beg>pos) beg=pos;
+        while (beg<pos && os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,e.substr(beg,pos-beg).c_str(),1)>w-10)
+          ++beg;
+        drawRectangle(x,y,w,h,COLOR_WHITE);
+        drawRectangle(x,y,w,1,COLOR_BLUE); drawRectangle(x,y+h-1,w,1,COLOR_BLUE);
+        drawRectangle(x,y,1,h,COLOR_BLUE); drawRectangle(x+w-1,y,1,h,COLOR_BLUE);
+        std::string vis=e.substr(beg);
+        while (!vis.empty() && os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,vis.c_str(),1)>w-6)
+          vis.erase(vis.size()-1);
+        const int ty=y+(h-18)/2+1;
+        os_draw_string(x+3,ty,COLOR_BLACK,COLOR_WHITE,vis.c_str());
+        const int cx=x+3+os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,e.substr(beg,pos-beg).c_str(),1);
+        drawRectangle(cx,y+2,2,h-4,COLOR_BLACK);
+        GetKey(&key);
+      }
+      if (key==KEY_SHUTDOWN)
+        return key;
+      if (key==KEY_MOUSE_PUSH){
+        const int px=prime_pushx,py=prime_pushy-prime_statusarea;
+        if (px>=x && px<x+w && py>=y && py<y+h){ // in the box: the cursor there
+          pos=beg;
+          while (pos<int(e.size()) && x+3+os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,e.substr(beg,pos-beg+1).c_str(),1)<=px)
+            ++pos;
+          continue;
+        }
+        s=e;
+        return key;
+      }
+      if (key==KEY_MOUSE_MOVE)
+        continue;
+      if (key==KEY_CTRL_EXE || key==KEY_CTRL_OK || key==KEY_CHAR_CR || key==KEY_CTRL_UP || key==KEY_CTRL_DOWN){
+        s=e;
+        return key==KEY_CTRL_UP || key==KEY_CTRL_DOWN?key:KEY_CTRL_EXE;
+      }
+      if (key==KEY_CTRL_EXIT)
+        return key;
+      if (key==KEY_CTRL_DEL){
+        if (pos){ e.erase(pos-1,1); --pos; }
+        continue;
+      }
+      if (key==KEY_CTRL_AC){ e.clear(); pos=beg=0; continue; }
+      if (key==KEY_CTRL_LEFT){ if (pos) --pos; continue; }
+      if (key==KEY_CTRL_RIGHT){ if (pos<int(e.size())) ++pos; continue; }
+      if (key==KEY_SHIFT_LEFT){ pos=0; continue; }
+      if (key==KEY_SHIFT_RIGHT){ pos=e.size(); continue; }
+      if (key==KEY_CHAR_ACCOLADES || key==KEY_CHAR_CROCHETS){
+        e.insert(pos,key==KEY_CHAR_ACCOLADES?"{}":"[]");
+        ++pos;
+        continue;
+      }
+      if (key>=32 && key<127){
+        e.insert(pos,1,char(key));
+        ++pos;
+        continue;
+      }
+      if (const char * ans=keytostring(key,0,false,contextptr)){
+        e.insert(pos,ans);
+        pos+=strlen(ans);
+      }
+    }
+  }
+
+  // a matrix entered (Enter a matrix: rows, columns, a name): an empty one of that size in the
+  // 2D editor (the form above it), cmd: name:=the matrix; false if cancelled (back to the form)
+  static bool wiz_matrix_edit(wiz_state & W,std::string & cmd,GIAC_CONTEXT){
+    if (mi_python_mode())
+      return true; // (no 2D editor: matrix(rows,columns), zeros)
+    int nr=atoi(W.v[0].c_str()),nc=atoi(W.v[1].c_str()); // (at most 16: MI_MAXMC, mathinput.h)
+    nr=std::max(1,std::min(nr,16));
+    nc=std::max(1,std::min(nc,16));
+    std::string e="[";
+    for (int r=0;r<nr;++r)
+      e+=std::string(r?",[":"[")+std::string(nc-1,',')+"]";
+    e+="]";
+    const int cap=4096;
+    char * buf=(char *)malloc(cap);
+    if (!buf)
+      return false;
+    strcpy(buf,e.c_str());
+    wiz_cur=&W;
+    mi_tail_hook=wiz_tail;
+    const bool ok=mi_edit_at_key(buf,cap,2,0);
+    mi_tail_hook=0;
+    wiz_cur=0;
+    if (ok)
+      cmd=(W.v[2].empty()?std::string():W.v[2]+":=")+buf;
+    free(buf);
+    return ok;
+  }
+
+  // the form of command C: its fields filled; 1: cmd made, 0: left, -1: back to the list of the
+  // commands, KEY_SHUTDOWN
+  // s: a matrix (or the name of a matrix)
+  static bool wiz_is_matrix(const std::string & s,GIAC_CONTEXT){
+    if (s.empty()) return false;
+    bool err=false;
+    gen g=wiz_parse(s,err,contextptr),w=g;
+    if (err) return false;
+    if (g.type==_IDNT)
+      g._IDNTptr->in_eval(0,g,w,contextptr,true);
+    return ckmatrix(w);
+  }
+  static std::string wiz_prefill; // the value of the fields of the last input (console_wizard: the command line)
+  // the name of the command of a model (before its (, after { } or !)
+  static std::string wiz_cmdname(const char * tpl){
+    const char * st=tpl,* p=strchr(tpl,'(');
+    for (const char * q=tpl;p && q<p;++q)
+      if (*q=='}' || *q=='!') st=q+1;
+    return std::string(st,p?p-st:strlen(st));
+  }
+  // example k (1, 2) of command name (its help: the catalog, else the static help), "" if none
+  static std::string wiz_example_text(const std::string & name,int k){
+    const catalogFunc * cat=lang==1?completeCatfr:completeCaten;
+    const int N=lang==1?CAT_COMPLETE_COUNT_FR:CAT_COMPLETE_COUNT_EN;
+    for (int i=0;i<N;++i){
+      const char * c=cat[i].name;
+      if (strncmp(c,name.c_str(),name.size()) || isalphanum(c[name.size()]))
+        continue;
+      const char * e=k==1?cat[i].example:cat[i].example2;
+      if (e) return e[0]=='#'?std::string(e+1):strncmp(e,(name+"(").c_str(),name.size()+1)==0?std::string(e):name+"("+e+")";
+      break; // (none in the catalog: the static help's)
+    }
+#ifndef BW
+    const char * n=name.c_str(),* howto=0,* syntax=0,* ex=0,* rel=0;
+    if (has_static_help(n,lang,howto,syntax,ex,rel) && ex && *ex){
+      std::string all(ex);
+      for (int j=1;;++j){ // examples separated by ;
+        const size_t q=all.find(';');
+        if (j==k) return all.substr(0,q);
+        if (q==std::string::npos) return "";
+        all=all.substr(q+1);
+      }
+    }
+#endif
+    return "";
+  }
+  // a balanced text (its parentheses, brackets)
+  static bool wiz_balanced(const std::string & s,size_t a,size_t b){
+    int d=0;
+    for (size_t i=a;i<b;++i){
+      const char c=s[i];
+      if (c=='(' || c=='[' || c=='{') ++d;
+      else if (c==')' || c==']' || c=='}'){ if (--d<0) return false; }
+    }
+    return d==0;
+  }
+  // model tpl from i matching text e from j: the values of its @1..@9 (a {...} group: optional)
+  static bool wiz_match(const std::string & t,size_t i,const std::string & e,size_t j,std::vector<std::string> & val){
+    if (i>=t.size()) return j>=e.size();
+    const char c=t[i];
+    if (c=='!') return wiz_match(t,i+1,e,j,val);
+    if (c=='{'){
+      const size_t k=t.find('}',i);
+      if (k==std::string::npos) return false;
+      const std::vector<std::string> keep=val;
+      if (wiz_match(t.substr(0,i)+t.substr(i+1,k-i-1)+t.substr(k+1),i,e,j,val)) return true;
+      val=keep;
+      return wiz_match(t,k+1,e,j,val);
+    }
+    if (c=='@' && i+1<t.size() && t[i+1]>='1' && t[i+1]<='9'){
+      const size_t n=t[i+1]-'1';
+      if (val.size()<=n) val.resize(n+1);
+      for (size_t b=j+1;b<=e.size();++b){
+        if (!wiz_balanced(e,j,b)) continue;
+        if (e[b-1]==',' && wiz_balanced(e,j,b-1) && !(i+2<t.size() && t[i+2]==']')) break; // (a comma at the top level: not in a value, but the last one of a list)
+        const std::string w=e.substr(j,b-j);
+        if (!val[n].empty() && val[n]!=w) continue; // (the same field twice: xstep=@6,ystep=@6)
+        const std::string old=val[n];
+        val[n]=w;
+        if (wiz_match(t,i+2,e,b,val)) return true;
+        val[n]=old;
+      }
+      return false;
+    }
+    if (j<e.size() && e[j]==c) return wiz_match(t,i+1,e,j+1,val);
+    return false;
+  }
+  // the fields of the form from example k of its command: true if done; ex: the example
+  static bool wiz_from_example(const wiz_cmd & C,int k,std::vector<std::string> & v,std::string & ex){
+    const char * tpl=C.tpl;
+    const char * own=k==1?C.ex1:C.ex2;
+    ex=own?own:wiz_example_text(wiz_cmdname(tpl),k);
+    std::string e;
+    bool str=false;
+    for (char c:ex){ // (the blanks, but in a string)
+      if (c=='"') str=!str;
+      if (c!=' ' || str) e+=c;
+    }
+    if (e.empty()) return false;
+    std::string t(tpl);
+    if (!t.empty() && t[0]=='!') t=t.substr(1);
+    std::vector<std::string> val;
+    if (!wiz_match(t,0,e,0,val)){
+      // the arguments one by one (the optional groups left out): those that match
+      std::string t2;
+      for (size_t i=0,in=0;i<t.size();++i){
+        if (t[i]=='{'){ in=1; continue; }
+        if (t[i]=='}'){ in=0; continue; }
+        if (!in) t2+=t[i];
+      }
+      const size_t pt=t2.find('('),pe=e.find('(');
+      if (pt==std::string::npos || pe==std::string::npos || t2.back()!=')' || e.back()!=')' || t2.substr(0,pt)!=e.substr(0,pe)) return false;
+      auto split=[](const std::string & s){ // the arguments at the top level
+        std::vector<std::string> r(1);
+        int d=0;
+        for (char c:s){
+          if (c=='(' || c=='[' || c=='{') ++d;
+          if (c==')' || c==']' || c=='}') --d;
+          if (!d && c==','){ r.push_back(""); continue; }
+          r.back()+=c;
+        }
+        return r;
+      };
+      const std::vector<std::string> A=split(t2.substr(pt+1,t2.size()-pt-2)),B=split(e.substr(pe+1,e.size()-pe-2));
+      bool any=false;
+      for (size_t a=0;a<A.size() && a<B.size();++a){
+        std::vector<std::string> w=val;
+        if (wiz_match(A[a],0,B[a],0,w)){ val=w; any=true; }
+      }
+      if (!any) return false;
+    }
+    bool any=false;
+    for (size_t n=0;n<val.size() && n<v.size();++n)
+      if (!val[n].empty()){ v[n]=val[n]; any=true; }
+    return any;
+  }
+  // the help of a command in the browser (the calculator: its QR code)
+  static void wiz_doc(const std::string & name){
+    std::string url=fourier_url;
+    url+="giac/doc";
+    url+=(lang==1?"/fr/cascmd_fr/":"/en/cascmd_en/")+longhelp(name.c_str());
+    xcas::doc_show(url,name);
+  }
+  // s: a call of a command of giac, all of it (cpartfrac(...), not sin(x), f(x), sin(x)+1)
+  static bool wiz_is_call(const std::string & s,GIAC_CONTEXT){
+    size_t k=0;
+    while (k<s.size() && (isalnum((unsigned char)s[k]) || s[k]=='_')) ++k;
+    if (k<2 || isdigit((unsigned char)s[0]) || k>=s.size() || s[k]!='(' || s.back()!=')' || !wiz_balanced(s,k+1,s.size()-1)) return false;
+    const std::string name=s.substr(0,k);
+    static const char * const usual[]={"sin","cos","tan","exp","ln","log","log10","sqrt","abs","asin","acos","atan","sinh","cosh","tanh","floor","ceil","round","sign","re","im","conj","arg","surd","max","min",0};
+    for (int i=0;usual[i];++i) if (name==usual[i]) return false;
+    (void)contextptr;
+    return true; // (a command of giac or of the user: not a value either)
+  }
+  static int wiz_form(const wiz_cmd & C,std::string & cmd,GIAC_CONTEXT){
+    const bool fr=lang==1;
+    wiz_state W;
+    W.C=&C;
+    W.sel=0;
+    for (int i=0;i<7 && C.f[i].type;++i)
+      W.F.push_back(C.f[i]);
+    if (C.steps)
+      W.F.push_back(wiz_field{'b',"etapes","steps",""});
+    const int n=W.F.size();
+    std::vector<wiz_field> & F=W.F;
+    std::vector<std::string> & v=W.v;
+    v.resize(n);
+    std::vector<bool> auto_var(n,false);
+    std::string last=wiz_prefill.empty()?wiz_last_input():wiz_prefill; // (Tab on a command line without help: that line)
+    {
+      const size_t k=last.find(":="); // (P:=x^2+1: the value)
+      if (k!=std::string::npos && k>0 && last.find_first_of("([",0)>k) last=last.substr(k+2);
+      while (!last.empty() && last[0]==' ') last.erase(0,1);
+    }
+    int first_e=-1;
+    for (int i=0;i<n;++i){
+      const char * d=F[i].def;
+      if (F[i].type=='e' && first_e<0) first_e=i;
+      if (d[0]=='@') v[i]=last.empty()?d+1:last;
+      else if (d[0]=='#') v[i]=wiz_is_matrix(last,contextptr)?last:d+1; // (a list, a vector: not a matrix)
+      else if (d[0]=='?'){ v[i]=d+1; auto_var[i]=true; }
+      else v[i]=d;
+    }
+    // the last input not a value for a field (a command, cpartfrac(...); a list for an expression,
+    // an expression for a list): the example 1's value, or the default
+    bool exdone=false;
+    std::vector<std::string> w;
+    for (int i=0;i<n;++i){
+      const char * d=F[i].def;
+      if (d[0]!='@' || last.empty()) continue;
+      if (!wiz_is_call(last,contextptr) && (last[0]=='[')==(d[1]=='[')) continue;
+      if (!exdone){
+        exdone=true;
+        w=v;
+        for (int j=0;j<n;++j) if (F[j].def[0]=='@') w[j].clear();
+        std::string ex;
+        wiz_from_example(C,1,w,ex);
+      }
+      v[i]=!w[i].empty() && (w[i][0]=='[')==(d[1]=='[')?w[i]:std::string(d+1);
+    }
+    auto update_vars=[&](){ // the variables not chosen: the one of the first expression
+      if (first_e<0) return;
+      const std::string x=wiz_var(v[first_e],contextptr);
+      for (int i=0;i<n;++i)
+        if (auto_var[i] && !x.empty()) v[i]=x;
+    };
+    update_vars();
+    int pending=0; // a key to handle without reading one (an editor left by UP, DOWN, a touch)
+    for (;;){
+      int & sel=W.sel;
+      int key=pending;
+      pending=0;
+      if (!key){
+        wiz_draw(W,LCD_HEIGHT_PX-18,0,wiz_rowh,true);
+        statuslinemsg(fr?"EXE modifier, F1 commande":"EXE edit, F1 command");
+        key=menu_getkey(1,fr?"  OK  | ex1  | ex2  | vars | doc  |retour":"  OK  | ex1  | ex2  | vars | doc  | back ","      |      |      |      |      |      ","      |      |      |      |      |      ",65055);
+      }
+      if (key==KEY_SHUTDOWN)
+        return key;
+      if (key==KEY_CTRL_EXIT || key==KEY_CTRL_F6)
+        return -1;
+      if (key==KEY_CTRL_F2 || key==KEY_CTRL_F3){ // the fields from example 1, 2 of the command
+        std::string ex;
+        const int k=key==KEY_CTRL_F2?1:2;
+        if (wiz_from_example(C,k,v,ex)){
+          for (int i=0;i<n;++i) if (F[i].type=='v') auto_var[i]=false;
+        }
+        else
+          confirm(ex.empty()?(fr?"Pas d'exemple":"No example"):(fr?"Exemple non adapte aux champs":"Example not for these fields"),wiz_cut(ex,30).c_str());
+        continue;
+      }
+      if (key==KEY_CTRL_F5 || key==KEY_SESSION_QR || key==KEY_CHAR_EXPN10){ // the help of the command
+        wiz_doc(wiz_cmdname(C.tpl));
+        continue;
+      }
+      if (key==KEY_CTRL_F4) // the variables
+        key=KEY_CTRL_VARS;
+      if (key==KEY_CTRL_F1){
+        cmd=wiz_command(W);
+        if (C.tpl[0]=='!' && !wiz_matrix_edit(W,cmd,contextptr)){
+          if (mi_shutdown) return KEY_SHUTDOWN;
+          continue;
+        }
+        return 1;
+      }
+      // sel: a field, or n the command made (EXE there: inserted)
+      if (key==KEY_CTRL_UP){ sel=(sel+n)%(n+1); continue; }
+      if (key==KEY_CTRL_DOWN || key=='\t'){ sel=(sel+1)%(n+1); continue; }
+      if (key==KEY_MOUSE_PUSH){ // a field touched: edited; the command: selected, then inserted
+        const int py=prime_pushy-prime_statusarea,row=(py-wiz_top)/wiz_rowh;
+        if (py<wiz_top)
+          continue;
+        if (row>=n){
+          if (sel!=n){ sel=n; continue; }
+          key=KEY_CTRL_EXE;
+        }
+        else {
+          sel=row;
+          key=KEY_CTRL_F2;
+        }
+      }
+      if (sel==n){
+        if (key==KEY_CTRL_EXE || key==KEY_CTRL_OK){
+          cmd=wiz_command(W);
+          if (C.tpl[0]=='!' && !wiz_matrix_edit(W,cmd,contextptr)){
+            if (mi_shutdown) return KEY_SHUTDOWN;
+            continue;
+          }
+          return 1;
+        }
+        continue;
+      }
+      if (key==KEY_CTRL_EXE || key==KEY_CTRL_OK) // a field: edited (F1: the command)
+        key=KEY_CTRL_F2;
+      if (key==KEY_CTRL_AC){ v[sel].clear(); continue; }
+      if (key==KEY_CTRL_DEL){ // the field cleared; a field required: edited
+        v[sel].clear();
+        if (F[sel].type=='c' || F[sel].type=='b' || wiz_optional(C.tpl,sel)) continue;
+        key=KEY_CTRL_F2;
+      }
+      const char t=F[sel].type;
+      if (key==KEY_CTRL_VARS){ // a variable chosen: its value in the field (a variable field: its name)
+        if (t=='c' || t=='b') continue;
+        gen g=select_var(contextptr);
+        if (g.type!=_IDNT) continue; // (purge, assume, restart, cancelled)
+        gen w=g;
+        if (t!='v')
+          g._IDNTptr->in_eval(0,g,w,contextptr,true);
+        const std::string val=w.print(contextptr);
+        if (!wiz_check(t,val,contextptr)) continue;
+        v[sel]=val;
+        if (t=='v') auto_var[sel]=false;
+        if (sel==first_e) update_vars();
+        if (sel+1<n) ++sel;
+        continue;
+      }
+      if (t=='c' || t=='b'){ // a choice: EXE its list, left/right the previous/next one
+        static const char * const yn[]={"","1",0};
+        const char * const * ch=t=='c'?wiz_colors:yn;
+        int nc=0,cur=0;
+        for (;ch[nc];++nc)
+          if (v[sel]==ch[nc]) cur=nc;
+        if (key==KEY_CTRL_LEFT || key==KEY_CTRL_RIGHT){
+          v[sel]=ch[(cur+(key==KEY_CTRL_LEFT?nc-1:1))%nc];
+          continue;
+        }
+        if (key==KEY_CTRL_F2 && t=='b'){ // yes/no: switched
+          v[sel]=v[sel].empty()?"1":"";
+          continue;
+        }
+        if (key==KEY_CTRL_F2){
+          std::vector<const char *> items;
+          for (int i=0;i<nc;++i)
+            items.push_back(t=='c'?(i?ch[i]:(fr?"(defaut)":"(default)")):(i?(fr?"oui":"yes"):(fr?"non":"no")));
+          items.push_back(0);
+          const int j=wiz_select(&items[0],fr?F[sel].fr:F[sel].en,cur);
+          if (j>=0) v[sel]=ch[j];
+        }
+        continue;
+      }
+      // a value edited: F2, a touch, or a key typed (a new value: the editor started with it)
+      int first=0;
+      if (key!=KEY_CTRL_F2){
+        if (key==KEY_CTRL_LEFT || key==KEY_CTRL_RIGHT || key==KEY_MOUSE_MOVE || (key>=KEY_CTRL_F1 && key<=KEY_CTRL_F6))
+          continue;
+        if (!(key>=32 && key<127) && !keytostring(key,0,false,contextptr))
+          continue;
+        first=key;
+      }
+      bool changed=false;
+      if ((t=='e' || t=='m') && !mi_python_mode()){ // an expression: in the 2D editor, the form above it
+        const int cap=2048;
+        char * buf=(char *)malloc(cap);
+        if (!buf) continue;
+        strncpy(buf,first?"":v[sel].c_str(),cap-1); // (a key typed: a new value)
+        buf[cap-1]=0;
+        int caret=-1; // a matrix: the caret in its cell (0,0)
+        if (t=='m'){
+          if (first){ // a key typed: a matrix of the same size, empty, the key in its cell (0,0)
+            int nr=2,nc=2;
+            gen g(v[sel],contextptr);
+            if (ckmatrix(g) && !g._VECTptr->empty()){
+              nr=g._VECTptr->size();
+              nc=g._VECTptr->front()._VECTptr->size();
+            }
+            std::string e="[";
+            for (int r=0;r<nr;++r)
+              e+=std::string(r?",[":"[")+std::string(nc-1,',')+"]";
+            e+="]";
+            if (int(e.size())<cap){
+              strcpy(buf,e.c_str());
+              caret=2;
+            }
+          }
+          else if (!strncmp(buf,"[[",2))
+            caret=2;
+        }
+        wiz_cur=&W;
+        mi_tail_hook=wiz_tail;
+        const bool ok=caret>=0?mi_edit_at_key(buf,cap,caret,first):first?mi_edit_key(buf,cap,first):mi_edit(buf,cap,false);
+        mi_tail_hook=0;
+        wiz_cur=0;
+        if (ok && wiz_check(t,buf,contextptr)){ v[sel]=buf; changed=true; }
+        free(buf);
+        if (mi_shutdown)
+          return KEY_SHUTDOWN;
+      }
+      else { // in its box
+        const int y=wiz_top+sel*wiz_rowh,vx=wiz_vx(W);
+        std::string s=first?std::string():v[sel]; // (a key typed: a new value)
+        const int r=wiz_edit_line(s,vx,y,LCD_WIDTH_PX-vx-4,wiz_rowh-2,first,contextptr);
+        if (r==KEY_SHUTDOWN)
+          return r;
+        if (r!=KEY_CTRL_EXIT && wiz_check(t,s,contextptr)){
+          changed=v[sel]!=s;
+          v[sel]=s;
+          if (r==KEY_CTRL_UP || r==KEY_CTRL_DOWN || r==KEY_MOUSE_PUSH)
+            pending=r;
+        }
+      }
+      if (changed){
+        if (t=='v') auto_var[sel]=false; // (chosen)
+        if (sel==first_e) update_vars();
+      }
+      if (changed && !pending && sel+1<n)
+        ++sel; // the next field
+    }
+  }
+
+  // the assistant: a theme, a command, its form; 1: cmd made, 0: none, KEY_SHUTDOWN
+  static bool wiz_busy=false; // (the Math menu in the 2D editor of a field: no assistant there)
+  static int wizard_run(std::string & cmdtext,GIAC_CONTEXT){
+    const bool fr=lang==1;
+    static int theme=0,cmd=0; // (the last ones chosen: selected again)
+    const int nt=sizeof(wiz_themes)/sizeof(wiz_theme);
+    for (;;){
+      std::vector<const char *> items;
+      for (int i=0;i<nt;++i)
+        items.push_back(fr?wiz_themes[i].fr:wiz_themes[i].en);
+      items.push_back(0);
+      drawRectangle(0,0,LCD_WIDTH_PX,LCD_HEIGHT_PX-18,COLOR_WHITE); // (a menu left: not left drawn)
+      const int t=wiz_select(&items[0],"Assistant",theme);
+      if (t<0)
+        return 0;
+      if (t!=theme) cmd=0;
+      theme=t;
+      const wiz_theme & T=wiz_themes[t];
+      for (;;){
+        std::vector<std::string> lab;
+        for (int i=0;i<T.n;++i){
+          std::string l=fr?T.cmds[i].fr:T.cmds[i].en;
+          const char * st=T.cmds[i].tpl,* p=strchr(st,'('); // its name: before (, after }
+          for (const char * q=st;p && q<p;++q)
+            if (*q=='}' || *q=='!') st=q+1;
+          const std::string full=l+" ("+std::string(st,p?p-st:0)+")";
+          // too wide for the menu (its number, its frame): without the command's name
+          const int room=LCD_WIDTH_PX-4*wiz_cw()-16;
+          if (os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,full.c_str(),true)<=room)
+            l=full;
+          else if (os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,l.c_str(),true)>room){ // still too wide: cut, ...
+            while (l.size()>4 && os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,(l+"...").c_str(),true)>room) l.pop_back();
+            l+="...";
+          }
+          lab.push_back(l);
+        }
+        std::vector<const char *> it;
+        for (int i=0;i<T.n;++i)
+          it.push_back(lab[i].c_str());
+        it.push_back(0);
+        drawRectangle(0,0,LCD_WIDTH_PX,LCD_HEIGHT_PX-18,COLOR_WHITE);
+        const int c=wiz_select(&it[0],fr?T.fr:T.en,cmd);
+        if (c<0)
+          break; // back to the themes
+        cmd=c;
+        const int r=wiz_form(T.cmds[c],cmdtext,contextptr);
+        if (r==1 || r==KEY_SHUTDOWN)
+          return r;
+        if (r==0)
+          return 0;
+      }
+    }
+  }
+  int wizard_command(std::string & cmd,GIAC_CONTEXT){
+    if (wiz_busy)
+      return 0;
+    wiz_busy=true;
+    const int r=wizard_run(cmd,contextptr);
+    wiz_busy=false;
+    set_xcas_status();
+    return r;
+  }
+  bool wizard_available(){ return !wiz_busy; }
+#if defined HPG2 && !defined TARGET_ARM
+  // a suggestion of a formula of a PDF or a photo that is a graph: the form of its bounds (as the
+  // web app's sugForm); 1: cmd made, KEY_SHUTDOWN, else cancelled
+  static int sug_form(const sug_form_spec & w,std::string & cmd,GIAC_CONTEXT){
+    wiz_cmd C={};
+    C.fr=C.en=w.title.c_str();
+    C.tpl=w.tpl.c_str();
+    C.steps=false;
+    for (size_t i=0;i+2<w.fields.size() && i/3<7;i+=3)
+      C.f[i/3]=wiz_field{w.fields[i][0],w.fields[i+1].c_str(),w.fields[i+1].c_str(),w.fields[i+2].c_str()};
+    wiz_busy=true;
+    const int r=wiz_form(C,cmd,contextptr);
+    wiz_busy=false;
+    set_xcas_status();
+    return r;
+  }
+#endif
+  // the assistant from the console: the command made on the command line
+  // the assistant from the console: the command made on the command line; prefill: the command
+  // line (Tab on it, no help there): the value of the fields of an expression, replaced by the command
+  static int console_wizard(GIAC_CONTEXT,const char * prefill=0){
+    std::string cmd;
+    wiz_prefill=prefill?prefill:"";
+    const int r=wizard_command(cmd,contextptr);
+    wiz_prefill.clear();
+    if (r==KEY_SHUTDOWN)
+      return r;
+    if (r==1){
+      if (prefill)
+        Console_Clear_EditLine();
+      return Console_Input(cmd.c_str());
+    }
+    return 0;
+  }
+  // a help for name w (the catalog: a command starting with w; the static help)
+  static bool console_help_exists(const std::string & w){
+    if (w.empty()) return false;
+    const catalogFunc * cat=lang==1?completeCatfr:completeCaten;
+    const int N=lang==1?CAT_COMPLETE_COUNT_FR:CAT_COMPLETE_COUNT_EN;
+    for (int i=0;i<N;++i){
+      const char * c=cat[i].name;
+      while (*c==' ') ++c;
+      if (strncmp(c,w.c_str(),w.size())==0) return true;
+    }
+#ifndef BW
+    const char * n=w.c_str(),* howto=0,* syntax=0,* ex=0,* rel=0;
+    if (has_static_help(n,lang,howto,syntax,ex,rel)) return true;
+#endif
+    return false;
+  }
+  // the name before the cursor of the command line (f( and f(): f), "" if none
+  static std::string console_word(){
+    if (!Edit_Line) return "";
+    std::string s(Edit_Line,Edit_Line+std::min<size_t>(strlen(Edit_Line),Current_Col));
+    if (s.size()>=2 && s.compare(s.size()-2,2,"()")==0) s.erase(s.size()-2);
+    else if (!s.empty() && s.back()=='(') s.pop_back();
+    size_t k=s.size();
+    while (k>0 && (isalphanum(s[k-1]) || s[k-1]=='_')) --k;
+    return s.substr(k);
+  }
+#endif
+
   void Console_Insert_Line(){
     if (Last_Line>=_LINE_MAX-1)
       return;
@@ -22261,10 +25919,15 @@ int Console_Output(const char *str)  {
     console_changed=1;
     if (Last_Line>0 && Current_Line<Last_Line){
       int i=Current_Line;
+      while (i+1<Last_Line && Line[i+1].type==LINE_TYPE_CONT) // a 2D line goes as a whole
+	console_remove_line(i+1);
       if (Edit_Line==Line[i].str)
 	Edit_Line=Line[i+1].str;
       if (Line[i].str){
-	copy_clipboard((const char *)Line[i].str,true);
+	if (char * t=console_line_text((const char *)Line[i].str)){ // a graph: its command
+	  copy_clipboard(t,true);
+	  free(t);
+	}
 	console_free(Line[i].str);
       }
       for (;i<Last_Line;++i){
@@ -22912,6 +26575,91 @@ void numworks_certify_internal(){
     return 0;
   }
 
+#if defined HPG2 && !defined TARGET_ARM
+  // a program sent by the page beside the web simulator (a verbatim of the PDF reader): in the
+  // program editor, instead of its program or at its cursor (asked if it is not empty)
+  int edit_program_text(const char * s,GIAC_CONTEXT){
+    bool replace=true;
+    if (!edptr){
+      edptr=new textArea;
+      if (!edptr) return -1;
+      edptr->filename=giac::remove_extension(session_filename)+".py";
+      edptr->editable=true;
+      edptr->python=python_compat(contextptr);
+    }
+    else if (merge_area(edptr->elements).size()>=2){
+      int k=confirm((lang==1)?"Programme recu (Esc: annuler)":"Program received (Esc: cancel)",(lang==1)?"OK: remplacer, Back: inserer":"OK: replace, Back: insert",true);
+      if (k==-1 || k==KEY_SHUTDOWN)
+        return k;
+      replace=k!=KEY_CTRL_F6;
+    }
+    edptr->clipline=-1;
+    if (replace){
+      edptr->elements.clear();
+      add(edptr,s);
+      edptr->line=0;
+      edptr->pos=0;
+    }
+    else
+      insert(edptr,s,false);
+    edptr->changed=true;
+    edptr->y=0;
+    int res=doTextArea(edptr,contextptr);
+    if (res==KEY_SHUTDOWN)
+      return res;
+    if (res==-1)
+      python_compat(edptr->python,contextptr);
+    dConsolePutChar('\x1e');
+    return 0;
+  }
+
+  // commands sent by the page, one per line: input levels of the history (as a saved session
+  // with inputs only), then evaluated if the user wants
+  int paste_commands(const char * s,GIAC_CONTEXT){
+    for (int k=0;k<_LINE_MAX && Current_Line<Last_Line;++k)
+      Console_MoveCursor(CURSOR_DOWN);
+    std::string saved((const char *)Edit_Line); // the edit line: back after the commands
+    Console_Clear_EditLine();
+    int start=Last_Line,n=0;
+    for (const char * p=s;*p;){
+      const char * e=strchr(p,'\n');
+      if (!e) e=p+strlen(p);
+      std::string c(p,e);
+      size_t i=c.find_first_not_of(" \t\r"),j=c.find_last_not_of(" \t\r");
+      if (i!=std::string::npos){
+        c=c.substr(i,j-i+1);
+        Console_Input(c.c_str());
+        console_newline2d(LINE_TYPE_INPUT);
+        ++n;
+      }
+      p=*e?e+1:e;
+    }
+    Console_Disp(1,contextptr);
+    if (n){
+      char msg[64];
+      sprintf(msg,(lang==1)?"%d commandes copiees":"%d commands copied",n);
+      int k=confirm(msg,(lang==1)?"OK: evaluer, Back: non":"OK: evaluate, Back: no");
+      if (k==KEY_SHUTDOWN)
+        return k;
+      if (k==KEY_CTRL_F1)
+        run_session(start,contextptr);
+    }
+    if (!saved.empty())
+      Console_Input(saved.c_str());
+    return 0;
+  }
+
+  // several lines sent by the page, in the console: a program (the editor) or commands (the
+  // history); KEY_SHUTDOWN if the application was closed
+  int console_paste_lines(int key,GIAC_CONTEXT){
+    int r=key==KEY_PASTE_PRGM?edit_program_text(paste_clipboard(),contextptr):paste_commands(paste_clipboard(),contextptr);
+    if (r==KEY_SHUTDOWN)
+      return r;
+    Console_Disp(1,contextptr);
+    return 0;
+  }
+#endif
+
   void chk_restart(GIAC_CONTEXT){
     drawRectangle(0, 24, LCD_WIDTH_PX, LCD_HEIGHT_PX-24, COLOR_WHITE);
     if (confirm((lang==1)?"Conserver les variables?":"Keep variables?",
@@ -22964,7 +26712,7 @@ void numworks_certify_internal(){
 
   bool Console_tooltip(GIAC_CONTEXT){
     if (Current_Line==Last_Line && !Line[Current_Line].readonly && Current_Col>0){
-      int y=(Current_Line>10?180:Current_Line*18);
+      int y=(Current_Line>LINE_DISP_MAX-1?(LINE_DISP_MAX-1)*18:Current_Line*18); // was 10?180 (11 lines)
       return tooltip(-1 /* means compute size before cursor*/,y,Cursor.x,Edit_Line,contextptr);
     }
     return false;
@@ -23008,6 +26756,7 @@ void numworks_certify_internal(){
 #endif
 
   int Console_GetKey(GIAC_CONTEXT){
+    mi_contextptr=contextptr; // the 2D editor's (mathinput*.cc)
     int key;
     bool keytooltip=false;
     unsigned int i, move_line, move_col,mousemove;
@@ -23016,16 +26765,58 @@ void numworks_certify_internal(){
     for (;;){
       if (shutdown_state)
         return KEY_SHUTDOWN;
+      if (mi_shutdown){ // the application closed in the 2D editor (mathinput_edit.cc)
+        mi_shutdown=0;
+        return KEY_SHUTDOWN;
+      }
+#if defined HPG2 && !defined TARGET_ARM
+      if (mi_pending_key){ // several lines sent by the page while the 2D editor was open
+        key=mi_pending_key;
+        mi_pending_key=0;
+        if (console_paste_lines(key,contextptr)==KEY_SHUTDOWN)
+          return KEY_SHUTDOWN;
+        continue;
+      }
+#endif
       int keyflag = GetSetupSetting(0x14);
 #ifdef HPG1 // console touchscreen
       int xcas_color=65055,python_color=52832,js_color=63048;
       int interp_color=xcas_python_eval==-1?js_color:(xcas_python_eval==1?python_color:xcas_color);
+      // the menu line according to the calculator keyboard of the simulator (sim_kbd_family)
+      const int kfam=sim_kbd_family();
+      const char * fmenu=0;
+      string fmenu_s;
+      if (kfam==1){ // Numworks: help line as on the calculator
+        fmenu_s=string("shift-EXE menu|1 ")+menu_f1+"|2 "+menu_f3+"|3 "+menu_f2; // calc 2nd, plot 3rd
+        fmenu_s += xcas_python_eval==1?"|4 edt|5 2d|6 logo|7 lin|8 matr|9arit|0 plt":"|4 edt|5 2d|6 regr|7 matr|8 cplx|9 arit|0 rand";
+        fmenu=fmenu_s.c_str();
+      }
+      else if (kfam==2 || kfam==3){ // F2 and F3 swapped below (calc 2nd, plot 3rd as on the Casio and TI)
+        fmenu_s=string(menu_f1)+" | "+menu_f3+" | "+menu_f2;
+        if (kfam==2) // Casio: F4 commands, F5 A<>a, F6 KhiCAS menu
+          fmenu_s += lang==1?" | cmds | A<>a | Fich":" | cmds | A<>a | File";
+        else // TI (KhiCAS CE): 5 F-keys, F4 chartab, F5 KhiCAS menu
+          fmenu_s += lang==1?" | chartab | Fichier":" | chartab | File";
+        fmenu=fmenu_s.c_str();
+      }
+      string smenu=xcas_python_eval==1?"matr | numpy | arit | plot | graph | color":"matr | cplx | regr | edit | real | logo";
+      string amenu=xcas_python_eval==1?"list | prog |      |     |     |      ":"list | prog |    | color | misc | geom";
+      if (kfam==1) // Numworks: the same help line
+        smenu=amenu=fmenu_s;
+      // (Casio: alpha F1..F6 as on the other keyboards, F13..F18: the alpha menu line)
+      if (kfam==3){ // TI: 5 F-keys (shift F7..F11, alpha F13..F17)
+        smenu=smenu.substr(0,smenu.rfind('|'));
+        amenu=amenu.substr(0,amenu.rfind('|'));
+      }
       if (xcas_python_eval==1)
-	key=menu_getkey(1,"prog | math | crand | edit |     | logo","matr | numpy | arit | plot | graph | color","list | prog |      |     |     |      ",python_color);
+	key=menu_getkey(1,fmenu?fmenu:"prog | math | crand | edit |     | logo",smenu.c_str(),amenu.c_str(),python_color);
       else
-	key=menu_getkey(1,"algb | plot | calc | edit | arit | poly","matr | cplx | regr | edit | real | logo","list | prog |    | color | misc | geom",interp_color);
+	key=menu_getkey(1,fmenu?fmenu:"algb | plot | calc | edit | arit | poly",smenu.c_str(),amenu.c_str(),interp_color);
       if (key==KEY_CTRL_NOP){ // off called restore console
         fprintf(stdout,"%s\n","Console restore");
+#if defined HPG2 && !defined TARGET_ARM
+        console_relayout(); // the virtual keyboard was hidden/shown: LCD_HEIGHT_PX changed
+#endif
         Console_Disp(1,contextptr);
         continue;
       }
@@ -23076,11 +26867,38 @@ void numworks_certify_internal(){
 	continue;
       }
       if (key==KEY_MOUSE_PUSH){
+	hist_drag_line=-1;
 	continue;
       }
       if (key==KEY_MOUSE_MOVE){
 	int newx=prime_mousex;
 	int newy=prime_mousey;
+	// a horizontal drag on a result drawn in 2D wider than the screen (the line under the
+	// finger when it was put down): the result follows the finger, by steps of an arrow press
+	// (16 px, mi_hist_hscroll); the drag stays horizontal until the finger is lifted
+	const int hdx=newx-prime_pushx,hdy=newy-prime_pushy;
+	if (hist_drag_line>=0 || (absint(hdx)>=12 && absint(hdx)>2*absint(hdy))){
+	  int l=hist_drag_line;
+	  if (l<0){
+	    l=Start_Line+(prime_pushy-prime_statusarea)/shell_fonth;
+	    l=l>=0 && l<Last_Line?console_head(l):-1;
+	  }
+	  if (l>=0 && console_hmax2d(l)>0){
+	    const int m2=console_hmax2d(l),st=hdx/16;
+	    hist_drag_line=l;
+	    if (st){
+	      int & sc=Line[l].start_col;
+	      sc-=st; // the finger to the left: the end of the result comes in
+	      if (sc<0)
+		sc=0;
+	      if (sc>m2)
+		sc=m2;
+	      prime_pushx+=st*16;
+	      Console_Disp(1,contextptr);
+	    }
+	    continue;
+	  }
+	}
 	if (Current_Line==Last_Line)
 	  editline_cursor=Cursor.x;
 	int mousedx=newx-prime_pushx;
@@ -23106,6 +26924,8 @@ void numworks_certify_internal(){
 	  Console_MoveCursor(CURSOR_UP);
 	for (int i=0;i<-dl;++i)
 	  Console_MoveCursor(CURSOR_DOWN);
+	while (Current_Line>0 && Line[Current_Line].type==LINE_TYPE_CONT) // a line drawn in 2D: its first row
+	  Console_MoveCursor(CURSOR_UP);
 	if (Current_Line==Last_Line){
 	  Cursor.x=newx/shell_fontw;
 	  if (Cursor.x > Line[Current_Line].disp_len){
@@ -23120,6 +26940,10 @@ void numworks_certify_internal(){
 #endif
       if (key==KEY_SHUTDOWN)
         return key;
+      if (hist_edit_armed && !((key==KEY_CTRL_RIGHT || key==KEY_CTRL_LEFT) && Current_Line==hist_edit_line)){
+        hist_edit_armed=0; // another key: the editor not announced any more
+        set_xcas_status();
+      }
       if (keytooltip){
         keytooltip=false;
         if (key==KEY_CTRL_EXIT){
@@ -23150,6 +26974,50 @@ void numworks_certify_internal(){
         return Console_Input((const char*)buf);
       }
 #endif      
+#if defined HPG2 && !defined TARGET_ARM
+      { // F-keys of the Casio and TI keyboards of the simulator
+        const int kfam=sim_kbd_family();
+        if (kfam==1){ // Numworks: shift+digit sends F1..F10 (F20: shift x10^x)
+          switch (key){
+          case KEY_CTRL_F2: key=KEY_CTRL_F3; break; // calc
+          case KEY_CTRL_F3: key=KEY_CTRL_F2; break; // plot
+          case KEY_CTRL_F5: key=KEY_EQW_TEMPLATE; break; // 2d: expression editor
+          case KEY_CTRL_F6: key=KEY_CTRL_F9; break; // regr
+          case KEY_CTRL_F9: key=KEY_CTRL_F5; break; // arit
+          case KEY_CTRL_F10: key=KEY_CTRL_F17; break; // rand (misc)
+          case KEY_CTRL_F20: key=KEY_CTRL_F6; break; // poly
+          }
+        }
+        if (kfam==2 || kfam==3){ // F2 calc, F3 plot
+          if (key==KEY_CTRL_F2)
+            key=KEY_CTRL_F3;
+          else if (key==KEY_CTRL_F3)
+            key=KEY_CTRL_F2;
+        }
+        if (kfam==2){ // Casio: F4 commands, F5 A<>a, F6 KhiCAS menu
+          if (key==KEY_CTRL_F5){
+            handle_f5();
+            continue;
+          }
+          if (key==KEY_CTRL_F6)
+            key=KEY_CTRL_MENU;
+          if (key==KEY_CTRL_F4){
+            char buf[512];
+            if (!showCatalog(buf,0,contextptr))
+              buf[0]=0;
+            Console_Input((const char*)buf);
+            Console_Disp(1,contextptr);
+            continue;
+          }
+        }
+        if (kfam==3){ // TI: F4 chartab, F5 KhiCAS menu
+          if (key==KEY_CTRL_F5)
+            key=KEY_CTRL_MENU;
+          else if (key==KEY_CTRL_F4)
+            key=KEY_CTRL_INS;
+        }
+      }
+#endif
       bool alph=alphawasactive(&key);
       if (key==KEY_PRGM_ACON)
         Console_Disp(1,contextptr);
@@ -23167,9 +27035,75 @@ void numworks_certify_internal(){
 	Console_Disp(1,contextptr);
 	continue;
       }
+#if defined HPG2 && !defined TARGET_ARM
+      if (key==KEY_PHOTO_OCR){ // the Photo key of the native app: the formulas of an image
+	int r=console_photo_ocr(contextptr);
+	if (r) return r;
+	Console_Disp(1,contextptr);
+	continue;
+      }
+      if (key==KEY_SESSION_QR){ // the QR key of the virtual keyboard: the session saved, its QR code
+	save(session_filename,true,contextptr);
+	Console_Disp(1,contextptr);
+	continue;
+      }
+      if (key==KEY_SESSION_SHARE){ // shift QR: the session saved, its link shared (mail...)
+	session_share=true;
+	save(session_filename,true,contextptr);
+	session_share=false;
+	Console_Disp(1,contextptr);
+	continue;
+      }
+      if (key==KEY_PASTE_PRGM || key==KEY_PASTE_CMDS){ // several lines sent by the page (the PDF beside the simulator)
+	if (console_paste_lines(key,contextptr)==KEY_SHUTDOWN)
+	  return KEY_SHUTDOWN;
+	continue;
+      }
+#endif
       translate_fkey(key);
-      if (key==KEY_CTRL_PASTE)
+      // the history in 2D, the edit line empty: a key that starts an expression (a char, not the
+      // arrows, OK and Esc, codes 0..5, nor Help, nor shift Ans: the applications) opens the 2D
+      // editor with it, its EXE puts the expression on the edit line (not sto: =>, then EXE,
+      // saves the session)
+      if (mi_hist2d && !mi_python_mode() && Current_Line==Last_Line && !Edit_Line[0] && ((key>=' ' && key<30000 && key!=KEY_CHAR_FRAC && key!=KEY_CHAR_STORE && key!=KEY_SHIFT_ANS) || key==KEY_CHAR_EXP || key==KEY_CHAR_PMINUS || key==KEY_CHAR_IMGNRY || key==KEY_CHAR_ANGLE || key==KEY_CTRL_XTT
+#ifdef KEY_HW_TEXT
+                                                                                           || key==KEY_HW_TEXT // handwriting: integrate(, sum(
+#endif
+                                                                                           )){
+	char buf[GEN_PRINT_BUFSIZE];
+	buf[0]=0;
+	keytooltip=false;
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+	mi_console_edit=1;
+	const bool ok=mi_edit_key(buf,sizeof(buf),key);
+	mi_console_edit=0;
+	if (mi_pending_wizard){ // Tab without help: the assistant, the expression in its fields
+	  mi_pending_wizard=0;
+	  if (ok && buf[0]){
+	    Console_Input(buf);
+	    int r=console_wizard(contextptr,buf);
+	    if (r) return r;
+	    Console_Disp(1,contextptr);
+	    continue;
+	  }
+	}
+	if (ok && buf[0])
+	  return Console_Input(buf); // on the edit line: EXE there evaluates
+#else
+	if (mi_edit_key(buf,sizeof(buf),key) && buf[0])
+	  return Console_Input(buf); // on the edit line: EXE there evaluates
+#endif
+	Console_Disp(1,contextptr);
+	continue;
+      }
+      if (key==KEY_CTRL_PASTE){
+	if (Current_Line<Last_Line){ // the cursor in the history (a formula sent by the page beside):
+	  for (int k=0;k<_LINE_MAX && Current_Line<Last_Line;++k) // the text goes to the edit line
+	    Console_MoveCursor(CURSOR_DOWN);
+	  Console_Disp(1,contextptr);
+	}
 	return Console_Input((const char*) paste_clipboard());
+      }
       if ( (key==KEY_CHAR_PLUS || key==KEY_CHAR_MINUS || key==KEY_CHAR_MULT || key==KEY_CHAR_DIV) && Current_Line<Last_Line-1){
 	console_line * nxt=&Line[Current_Line];
 	if (strncmp((const char *)nxt->str,"parameter([",11)==0)
@@ -23222,17 +27156,70 @@ void numworks_certify_internal(){
 	keytooltip=Console_tooltip(contextptr);
 	continue;
       }
+      if ((key==KEY_CTRL_RIGHT || key==KEY_CTRL_LEFT) && Current_Line<Last_Line){
+	// a result drawn in 2D wider than the screen: the arrows scroll it; past an end they open
+	// the editors as for any line
+	const int m2=console_hmax2d(Current_Line);
+	if (m2>0){
+	  int & sc=Line[Current_Line].start_col;
+	  if (sc>m2)
+	    sc=m2;
+	  if ((key==KEY_CTRL_RIGHT && sc<m2) || (key==KEY_CTRL_LEFT && sc>0)){
+	    sc+=key==KEY_CTRL_RIGHT?1:-1;
+	    if (hist_edit_armed){
+	      hist_edit_armed=0;
+	      set_xcas_status();
+	    }
+	    Console_Disp(1,contextptr);
+	    continue;
+	  }
+	  // at that end: the editor at the next press of the same arrow, not at once
+	  const int dir=key==KEY_CTRL_RIGHT?1:-1;
+	  if (hist_edit_armed!=dir || hist_edit_line!=Current_Line){
+	    hist_edit_armed=dir;
+	    hist_edit_line=Current_Line;
+	    Console_Disp(1,contextptr);
+	    if (dir>0)
+	      statuslinemsg(lang==1?"Fin. Encore -> : editer (1D)":"End. Again -> : edit (1D)");
+	    else
+	      statuslinemsg(lang==1?"Debut. Encore <- : editer (2D)":"Start. Again <- : edit (2D)");
+	    continue;
+	  }
+	  hist_edit_armed=0;
+	  set_xcas_status();
+	}
+      }
       if (
 #ifndef HPG1
 	  key == KEY_CTRL_F5 ||
 #endif
 	  key==KEY_EQW_TEMPLATE || key==KEY_CTRL_F4 || ( (key==KEY_CTRL_RIGHT || key==KEY_CTRL_LEFT) && Current_Line<Last_Line) ){
-	int l=Current_Line;
-	bool graph=strcmp((const char *)Line[l].str,"Graphic object")==0;
-	if (graph && l>0) --l;
-	char buf[giacmax(512,strlen((const char *)Line[l].str)+1)];
-	strcpy(buf,(const char *)Line[l].str);
-	int ret=(alph || key==KEY_CTRL_RIGHT || key==KEY_CTRL_F4) ?textedit(buf,512,false,contextptr):eqws(buf,graph,contextptr);
+	int l=Current_Line,lt;
+	const char * th=mi_thumb_text((const char *)Line[l].str,&lt); // a graph thumbnail: its command
+	bool graph=th || strcmp((const char *)Line[l].str,"Graphic object")==0;
+	if (graph && !th && l>0) l=console_head(l-1); // its input (and not a continuation row)
+	char buf[giacmax(GEN_PRINT_BUFSIZE,strlen((const char *)Line[l].str)+1)];
+	if (th){
+	  memcpy(buf,th,lt);
+	  buf[lt]=0;
+	}
+	else
+	  strcpy(buf,(const char *)Line[l].str);
+	int ret;
+	if (alph || key==KEY_CTRL_RIGHT || key==KEY_CTRL_F4)
+	  ret=textedit(buf,512,false,contextptr);
+	else { // the 2D editor (mathinput_eval.cc), with the Xcas menus
+	  int xp=xcas_python_eval;
+	  xcas_python_eval=0;
+	  Console_FMenu_Init(contextptr);
+	  ret=mi_eqws(buf,graph);
+	  xcas_python_eval=xp;
+	  Console_FMenu_Init(contextptr);
+	  if (mi_shutdown){
+	    mi_shutdown=0;
+	    ret=KEY_SHUTDOWN;
+	  }
+	}
 	if (ret==KEY_SHUTDOWN)
 	  return ret;
 	if (ret){
@@ -23242,15 +27229,10 @@ void numworks_certify_internal(){
 	  }
 	  else {
 #if 1
-	    if (Line[l].type==LINE_TYPE_INPUT && l<Last_Line-1 && Line[l+1].type==LINE_TYPE_OUTPUT)
+	    if (Line[l].type==LINE_TYPE_INPUT && console_next(l)<Last_Line && Line[console_next(l)].type==LINE_TYPE_OUTPUT)
 	      return Console_Eval(buf,contextptr);
-	    else {
-	      console_free(Line[l].str);
-	      Line[l].str=(char*)console_malloc(strlen(buf)+1);
-	      //Line[i].start_col=0;
-	      strcpy((char *)Line[l].str,buf);
-	      Line[l].disp_len = Console_GetDispLen(Line[l].str);
-	    }
+	    else
+	      console_replace_line(l,buf); // with the rows it needs in 2D
 #else
 	    int x=editline_cursor;
 	    move_line = Last_Line - Current_Line;
@@ -23595,26 +27577,57 @@ void numworks_certify_internal(){
 	int j=0;
 	for (int i=0;i<10;++i)
 	  j=Console_MoveCursor(CURSOR_DOWN);
+	while (Current_Line<Last_Line && Line[Current_Line].type==LINE_TYPE_CONT)
+	  Console_MoveCursor(CURSOR_DOWN);
 	return j;
       }
       if (key==KEY_CTRL_PAGEUP){
 	int j=0;
 	for (int i=0;i<10;++i)
 	  j=Console_MoveCursor(CURSOR_UP);
+	while (Current_Line>0 && Line[Current_Line].type==LINE_TYPE_CONT)
+	  Console_MoveCursor(CURSOR_UP);
 	return j;
       }
-      if (key == KEY_CTRL_UP)
-	return Console_MoveCursor(alph?CURSOR_ALPHA_UP:CURSOR_UP);
+      if (key == KEY_CTRL_UP){ // a line drawn in 2D is one entry (alpha: lines swapped, not 2D ones)
+	const int r=Console_MoveCursor(alph && !console_in_block(Current_Line) && !console_in_block(Current_Line-1)?CURSOR_ALPHA_UP:CURSOR_UP);
+	while (Current_Line>0 && Line[Current_Line].type==LINE_TYPE_CONT)
+	  Console_MoveCursor(CURSOR_UP);
+	return r;
+      }
       if (key == KEY_CTRL_DOWN || key=='\t'
 	  // FIREBIRDEMU
 	  || key==KEY_BOOK
 	  ){
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+	if (key!=KEY_CTRL_DOWN && Current_Line==Last_Line && !Line[Current_Line].readonly && (!Edit_Line || !Edit_Line[0])){
+	  // Tab or Help on the command line empty: the assistant
+	  int r=console_wizard(contextptr);
+	  if (r) return r;
+	  Console_Disp(1,contextptr);
+	  continue;
+	}
+	if (key!=KEY_CTRL_DOWN && Current_Line==Last_Line && !Line[Current_Line].readonly && Current_Col>0 && Edit_Line){
+	  // a name of 1 char (a variable), a name without help (x+1, 12): the assistant, the command line in its fields
+	  const std::string w=console_word();
+	  if (w.size()<=1 || !console_help_exists(w)){
+	    const std::string line(Edit_Line);
+	    int r=console_wizard(contextptr,line.c_str());
+	    if (r) return r;
+	    Console_Disp(1,contextptr);
+	    continue;
+	  }
+	}
+#endif
 	if (Current_Line==Last_Line && !Line[Current_Line].readonly && Current_Col>0){
 	  console_help_insert(0,contextptr);
 	  Console_Disp(1,contextptr);	  
 	  continue;
 	}
-	return Console_MoveCursor(alph?CURSOR_ALPHA_DOWN:CURSOR_DOWN);
+	const int r=Console_MoveCursor(alph && !console_in_block(Current_Line) && !console_in_block(Current_Line+1)?CURSOR_ALPHA_DOWN:CURSOR_DOWN);
+	while (Current_Line<Last_Line && Line[Current_Line].type==LINE_TYPE_CONT)
+	  Console_MoveCursor(CURSOR_DOWN);
+	return r;
       }
       //if (key == KEY_CTRL_PAGEUP)  return Console_MoveCursor(CURSOR_ALPHA_UP);
       //if (key == KEY_CTRL_PAGEDOWN) return Console_MoveCursor(CURSOR_ALPHA_DOWN);
@@ -23633,6 +27646,21 @@ void numworks_certify_internal(){
       }
       if (key == KEY_CTRL_EXIT){
 	if (Last_Line==Current_Line){
+#if defined NUMWORKS || (defined HPG2 && !defined TARGET_ARM) // Back on the edit line: the script editor
+#ifndef NUMWORKS
+	  if (sim_kbd_family()==1 || sim_kbd_family()==2) // simulator: Back (Numworks) or EXIT (Casio)
+#endif
+	  {
+	    if (!edptr)
+	      edit_script((char *)(giac::remove_extension(session_filename)+".py").c_str(),contextptr);
+	    else {
+	      edptr->y=0;
+	      doTextArea(edptr,contextptr);
+	    }
+	    Console_Disp(1,contextptr);
+	    return CONSOLE_SUCCEEDED;
+	  }
+#endif
 	  Edit_Line[0] = '\0';
 	  Line[Current_Line].start_col = 0;
 	  Line[Current_Line].type = LINE_TYPE_INPUT;
@@ -23702,7 +27730,7 @@ void numworks_certify_internal(){
       if (key == KEY_CTRL_EXE || key==KEY_CTRL_OK){
 	if (Current_Line == Last_Line)
 	  {
-	    return Console_NewLine(LINE_TYPE_INPUT, 1);
+	    return console_newline2d(LINE_TYPE_INPUT); // drawn in 2D in the history
 	  }
       }
       if (key == KEY_CTRL_DEL){
@@ -23715,12 +27743,23 @@ void numworks_certify_internal(){
 	run_session(0,contextptr);
 	return 0;
       }
+      if (key == KEY_CTRL_CLIP && Current_Line==Last_Line && (!Edit_Line || !Edit_Line[0])){
+	// the command line empty, nothing selected: the inputs of the history copied (the session
+	// for Xcas)
+	console_copy_session();
+	Console_Disp(1,contextptr);
+	continue;
+      }
       if (key == KEY_CTRL_CLIP){
-	copy_clipboard((const char *)Line[Current_Line].str,true);
+	if (char * t=console_line_text((const char *)Line[Current_Line].str)){ // a graph: its command
+	  copy_clipboard(t,true);
+	  free(t);
+	}
       }
       if (key==KEY_CTRL_EXE || key==KEY_CTRL_OK){
-	tmp = Line[Current_Line].str;
-      
+	char * t=console_line_text((const char *)Line[Current_Line].str); // a graph: its command
+	if (!t)
+	  continue;
 #if 1
 	int x=editline_cursor;
 	move_line = Last_Line - Current_Line;
@@ -23734,7 +27773,9 @@ void numworks_certify_internal(){
 	move_col = Line[Current_Line].disp_len - Current_Col;
 	for (i = 0; i <= move_col; i++) Console_MoveCursor(CURSOR_RIGHT);
 #endif
-	return Console_Input(tmp);
+	const int r=Console_Input(t);
+	free(t);
+	return r;
       }
       const char * ptr=keytostring(key,keyflag,xcas_python_eval==1,contextptr);
       if (ptr){
@@ -23758,6 +27799,16 @@ void numworks_certify_internal(){
       s=ptr;
     if (strcmp("makelist(",s)==0 && (ptr=input_matrix(true,contextptr)) )
       s=ptr;
+    else if (!ptr && mi_hist2d && !mi_python_mode() && Current_Line==Last_Line && !Edit_Line[0] && strcmp("matrix(",s) && strcmp("makelist(",s)){
+      // the history in 2D, the edit line empty: the command starts an expression in the 2D
+      // editor (integrate( as its template); its EXE puts it on the edit line
+      char buf[GEN_PRINT_BUFSIZE];
+      buf[0]=0;
+      mi_contextptr=contextptr;
+      if (mi_edit_text(buf,sizeof(buf),s) && buf[0])
+	return Console_Input(buf);
+      return CONSOLE_SUCCEEDED;
+    }
     return Console_Input((const char *)s);
   }
 
@@ -23797,11 +27848,10 @@ void numworks_certify_internal(){
 	strcpy(tabmenu[entry.count], temp);
 	entry.count++;
       }
-      if (*cfg)
-        cfg++;
+      cfg++;
     }
     if(entry.count > 0) {
-      ret = Console_Draw_FMenu(key, &entry,cfg_,active_app);
+      ret = Console_Draw_FMenu(key, &entry,cfg,active_app);
       // cout << "console0 " << (unsigned) ret << "\n";
       if (!ret) return ret;
       if (!strcmp("periodic_table",ret)){
@@ -23994,8 +28044,13 @@ const char *Console_Draw_FMenu(int key, struct FMenu *menu, char *cfg, int activ
     
     box.left = position_x;
     box.right = position_x + longest*4 + quick_len*4  + 6;
-    box.bottom = 63-7;
-    box.top = 63-7-nb_entries*7;
+#if defined HPG2 && !defined TARGET_ARM // simulators: above the menu line, lower if the virtual keyboard is hidden
+    const int fmenu_dy=(LCD_HEIGHT_PX-222)/3; // PrintMini: y*3
+#else
+    const int fmenu_dy=0;
+#endif
+    box.bottom = 63-7+fmenu_dy;
+    box.top = 63-7-nb_entries*7+fmenu_dy;
     box3.left=3*box.left;
     box3.right=3*box.right;
     box3.bottom=3*box.bottom+22;
@@ -24102,7 +28157,7 @@ const char *Console_Draw_FMenu(int key, struct FMenu *menu, char *cfg, int activ
     }
     if (Edit_Line)
       console_free(Edit_Line);
-    if ((Edit_Line = (char *)console_malloc(EDIT_LINE_MAX + 1)) == NULL) return CONSOLE_MEM_ERR;
+    if ((Edit_Line = (char *)console_malloc(EDIT_LINE_ALLOC + 1)) == NULL) return CONSOLE_MEM_ERR;
     Edit_Line[0]=0;
     Line[0].str = Edit_Line;
 
@@ -24200,7 +28255,7 @@ int print_x=1,print_y=0;
     char singleword[128];
     bool linecomment=false;
     int couleur=color;
-    while (*src && print_y<LCD_WIDTH_PX){
+    while (*src && print_y<LCD_HEIGHT_PX){ // was LCD_WIDTH_PX
       const char * oldsrc=src;
       if ( (python && *src=='#') ||
            (!python && *src=='/' && *(src+1)=='/')){
@@ -24320,6 +28375,29 @@ void PrintRev(const char *s,int color,bool colorsyntax,GIAC_CONTEXT) {
 #endif
 
   // redraw_mode=1 clear area
+  // the end of the history on the first rows rows below the status area (the 2D editor below
+  // them, mathinput_edit.cc): its last line on the last row, the edit line not shown
+  static bool console_tail_drawn=false; // (the history above the 2D editor: no hint)
+  void console_disp_tail(int rows){
+    console_tail_drawn=true;
+    const int sl=Start_Line,cy=Cursor.y;
+    const char c0=Edit_Line[0];
+    Edit_Line[0]=0;
+    const int cx=Cursor.x,sc=Line[Last_Line].start_col; // the emptied edit line: no column (its
+    Cursor.x=Line[Last_Line].start_col=0;                  // bracket match and cursor read its text)
+    Start_Line=Last_Line>rows?Last_Line-rows:0;
+    Cursor.y=Last_Line-Start_Line; // the edit line: no history line selected
+    Console_Disp(1,mi_contextptr);
+    if (Cursor.y<rows) // a short history: the empty edit line below it erased
+      drawRectangle(0,Cursor.y*shell_fonth,LCD_WIDTH_PX,(rows-Cursor.y)*shell_fonth,COLOR_WHITE);
+    Start_Line=sl;
+    Cursor.y=cy;
+    Cursor.x=cx;
+    Line[Last_Line].start_col=sc;
+    Edit_Line[0]=c0;
+    console_tail_drawn=false;
+  }
+
   int Console_Disp(int redraw_mode,GIAC_CONTEXT){
 #ifdef SDL_KHICAS
     redraw_mode |= 1;
@@ -24345,12 +28423,86 @@ void PrintRev(const char *s,int color,bool colorsyntax,GIAC_CONTEXT) {
 
     //Reading each "line" that will be printed
     for (i = 0; (i < LINE_DISP_MAX) && (i + Start_Line <= Last_Line); i++){
+      const int l=i+Start_Line;
+      if (console_in_block(l)){ // a line drawn in 2D: drawn once, from its first visible row
+	const int head=console_head(l);
+	if (Line[head].type==LINE_TYPE_CONT){ // rows whose line left the history: blank
+	  drawRectangle(0,(i+istatus)*shell_fonth,LCD_WIDTH_PX,shell_fonth,_WHITE);
+	  continue;
+	}
+	if (head!=l && i>0) // drawn with their line
+	  continue;
+	int k=1;
+	while (head+k<Last_Line && Line[head+k].type==LINE_TYPE_CONT)
+	  ++k;
+	const int ymin=istatus*shell_fonth,ymax=(LINE_DISP_MAX+istatus)*shell_fonth;
+	const int top=(head-Start_Line+istatus)*shell_fonth,height=k*shell_fonth;
+	const int y0=top<ymin?ymin:top,y1=top+height<ymax?top+height:ymax;
+	const bool output=Line[head].type==LINE_TYPE_OUTPUT;
+	drawRectangle(0,y0,LCD_WIDTH_PX,y1-y0,_WHITE);
+	// the line's first row above the screen: its visible part (clipped)
+	if (!mi_hist_draw((const char *)Line[head].str,output,top,height,y0,y1,Line[head].start_col) && head==l){
+	  // too large: the text on the first row
+	  locate(1,i+1);
+	  int tw,th;
+	  const char * str=mi_thumb_size((const char *)Line[head].str,&tw,&th)?"Graphic object":(const char *)Line[head].str;
+	  if (output){ // right-aligned
+	    print(print_x,print_y,str,TEXT_COLOR_BLACK,false,true/*fake*/,minimini);
+	    print_x=LCD_WIDTH_PX-print_x;
+	    if (print_x<0)
+	      print_x=0;
+	  }
+	  Print(str,TEXT_COLOR_BLACK,false,contextptr);
+	}
+	if (Current_Line==head){ // selected: a frame
+	  drawRectangle(0,y0,LCD_WIDTH_PX,1,COLOR_BLUE);
+	  drawRectangle(0,y1-1,LCD_WIDTH_PX,1,COLOR_BLUE);
+	  drawRectangle(0,y0,1,y1-y0,COLOR_BLUE);
+	  drawRectangle(LCD_WIDTH_PX-1,y0,1,y1-y0,COLOR_BLUE);
+	}
+	continue;
+      }
+      int tw,th;
+      if (mi_thumb_size((const char *)Line[l].str,&tw,&th)){ // a graph in 1D: its name, right-aligned
+	drawRectangle(0,(i+istatus)*shell_fonth,LCD_WIDTH_PX,shell_fonth,_WHITE);
+	locate(1,i+1);
+	print(print_x,print_y,"Graphic object",TEXT_COLOR_BLACK,false,true/*fake*/,minimini);
+	print_x=LCD_WIDTH_PX-print_x;
+	if (l==Current_Line)
+	  PrintRev("Graphic object",TEXT_COLOR_BLACK,false,contextptr);
+	else
+	  Print("Graphic object",TEXT_COLOR_BLACK,false,contextptr);
+	continue;
+      }
+      if (l<Last_Line && (Line[l].type==LINE_TYPE_INPUT || Line[l].type==LINE_TYPE_OUTPUT) && Line[l].str &&
+          mi_hist_row1((const char *)Line[l].str,Line[l].type==LINE_TYPE_OUTPUT,shell_fonth)){
+        // a history line on one row: in 2D too (the same glyphs as the lines on several rows)
+        const int top=(i+istatus)*shell_fonth;
+        drawRectangle(0,top,LCD_WIDTH_PX,shell_fonth,_WHITE);
+        mi_hist_draw((const char *)Line[l].str,Line[l].type==LINE_TYPE_OUTPUT,top,shell_fonth,top,top+shell_fonth,0);
+        if (Current_Line==l){ // selected: a frame
+          drawRectangle(0,top,LCD_WIDTH_PX,1,COLOR_BLUE);
+          drawRectangle(0,top+shell_fonth-1,LCD_WIDTH_PX,1,COLOR_BLUE);
+          drawRectangle(0,top,1,shell_fonth,COLOR_BLUE);
+          drawRectangle(LCD_WIDTH_PX-1,top,1,shell_fonth,COLOR_BLUE);
+        }
+        continue;
+      }
       console_line & curline=Line[i+Start_Line];
       bool colorsyntax=curline.type == LINE_TYPE_INPUT;
       if (i == Cursor.y){
         // cursor line
         //if ((redraw_mode & 1)==0)
         drawRectangle(0,(i+istatus)*shell_fonth,LCD_WIDTH_PX,shell_fonth+1,_WHITE);
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+        if (l==Last_Line && !console_tail_drawn && !curline.readonly && curline.type==LINE_TYPE_INPUT && (!curline.str || !curline.str[0]) && wizard_available()){
+          // the command line empty: a hint (not a command: grey on light yellow)
+          const char * h=lang==1?"Expression, ou Tab/Help: assistant":"Expression, or Tab/Help: assistant";
+          const int y=(i+istatus)*shell_fonth,w=os_draw_string(0,0,COLOR_BLACK,COLOR_WHITE,h,1);
+          drawRectangle(6,y+1,w+8,shell_fonth-2,65530);
+          os_draw_string(10,y,33808,65530,h);
+        }
+#endif
         if (curline.type == LINE_TYPE_INPUT || curline.type == LINE_TYPE_OUTPUT && curline.disp_len >= COL_DISP_MAX){
           locate(1, i + 1);
           if (curline.readonly){
@@ -24438,7 +28590,7 @@ void PrintRev(const char *s,int color,bool colorsyntax,GIAC_CONTEXT) {
             matchdirection=1;
           if (ch=='}' || ch==']' || ch==')')
             matchdirection=-1;
-          if (!matchdirection && pos){
+          if (!matchdirection && pos && pos<=l){ // pos<=l: the edit line emptied (console_disp_tail) or scrolled
             --pos;
             ch=str[pos];
             if (ch=='(' || ch=='[' || ch=='{')
@@ -24567,7 +28719,7 @@ void PrintRev(const char *s,int color,bool colorsyntax,GIAC_CONTEXT) {
 #ifdef HP39
     const int C205=114;
 #else
-    const int C205=205;
+    const int C205=Y205;
 #endif
     drawRectangle(0,(i+istatus)*shell_fonth,LCD_WIDTH_PX,C205-(i+istatus)*shell_fonth,_WHITE);
 
@@ -24636,7 +28788,7 @@ void PrintRev(const char *s,int color,bool colorsyntax,GIAC_CONTEXT) {
 	if (return_val == CONSOLE_MEM_ERR) return NULL;
       } while (return_val != CONSOLE_NEW_LINE_SET);
     reset_kbd();
-    return Line[Current_Line - 1].str;
+    return Line[console_head(Current_Line - 1)].str; // the input, not its continuation rows
   }
 
   /*
@@ -24645,6 +28797,16 @@ void PrintRev(const char *s,int color,bool colorsyntax,GIAC_CONTEXT) {
   char* Console_GetEditLine()
   {
     return Edit_Line;
+  }
+
+  // the session saved without a dialog (the web app hidden or closed, k_csdk.c sdk_autosave): the
+  // console and the script of the editor (in session.xw), the editor still marked as changed
+  void autosave_handle(const void *p){
+    if (nspire_exam_mode==2 || (!console_changed && !(edptr && edptr->changed)))
+      return;
+    const context * contextptr=(const context *) p;
+    if (save_console_state_smem("session.xw",false,0,contextptr))
+      console_changed=false;
   }
 
   void offon_handle(const void *p){
@@ -24890,12 +29052,22 @@ void save_session(GIAC_CONTEXT,int offon){
     console_log("console main 0");
 #if defined NUMWORKS && defined DEVICE
     os_set_pixel(0, 0, 0x7ff); 
+#ifdef TLSF
+    // _heap_size is the small sbrk area (startup.c), not the heap: its default (global.cc,
+    // _heap_size/2.4) is a few hundred bytes; a session gives its own value (python_compat)
+    if (pythonjs_heap_size<16*1024)
+      pythonjs_heap_size=20*1024;
+#else
     // insure value not too high (_heap_size depends on launcher firmware)
     if (pythonjs_heap_size>_heap_size-52*1024)
       pythonjs_heap_size=_heap_size-52*1024;
 #endif
+#endif
 #if defined MICROPY_LIB
     mp_stack_ctrl_init();
+#if defined NUMWORKS && defined DEVICE
+    { volatile int top; python_stacktop=(size_t)&top; }
+#endif
 #endif
     console_log("console main 1");
     //volatile int stackTop;
@@ -24980,6 +29152,10 @@ void save_session(GIAC_CONTEXT,int offon){
     if (res!=0){ Printf("Unable to open xcas directory"); OSSleep(3000); }
     offon_handler=offon_handle;
     offon_param=contextptr;
+#endif
+#ifdef HPG2
+    autosave_handler=autosave_handle;
+    autosave_param=contextptr;
 #endif
     console_log("console main 3");
     // SetQuitHandler(save_session); // automatically save session when exiting
@@ -25070,7 +29246,7 @@ void save_session(GIAC_CONTEXT,int offon){
 #endif
       }
       //print_mem_info();
-      Console_NewLine(LINE_TYPE_OUTPUT,1);
+      console_newline2d(LINE_TYPE_OUTPUT); // drawn in 2D in the history
       //GetKey(&key);
       Console_Disp(1,contextptr);
 #ifdef __EMSCRIPTEN__
@@ -25460,6 +29636,11 @@ void drawAtom(uint8_t id) {
 
 #ifndef NO_NAMESPACE_XCAS
 } // namespace xcas
+#if defined HPG1 || defined HPG2 // (HPG1: the G1 too)
+bool mi_help_exists(const char * w){ // mathinput_edit.cc: Tab in the 2D editor of the console
+  return xcas::console_help_exists(w);
+}
+#endif
 #endif // ndef NO_NAMESPACE_XCAS
 
 #if defined MICROPY_LIB && !defined SDL_KHICAS && !defined NUMWORKS && !defined NSPIRE_NEWLIB && !defined HPG1
@@ -27057,6 +31238,12 @@ int kcas_main(int isAppli, unsigned short OptionNum)
 
 #endif // hp39
 
+#if defined HPG2 && !defined TARGET_ARM
+extern "C" int khicas_lang(){ // sdk_lang_handler (main.c): language of the SDK menus
+  return lang;
+}
+#endif
+
 void copy_to_xcas_clipboard(const char * s){
   giac::copy_clipboard(s,false);
 }
@@ -27064,4 +31251,75 @@ void copy_to_xcas_clipboard(const char * s){
 const char * get_xcas_clipboard(){
   return giac::clipboard()->c_str();
 }
+
+#if defined HPG2 && !defined TARGET_ARM
+// Paste key/Ctrl+V of the simulators (sdk_paste_handler, set in main.c):
+// the system clipboard text goes to the KhiCAS clipboard, getkey returns KEY_CTRL_PASTE
+extern "C" int khicas_paste_handler(const char * s){
+  *giac::clipboard()=s;
+  giac::clip_pasted=false;
+  return KEY_CTRL_PASTE;
+}
+// several lines sent by the page: a program, or commands (one per line)? A program: a line with
+// unbalanced brackets, a line ending with : before an indented one, a line with a word that
+// starts a block or is only in a function (local, return) without the word that ends it
+static bool text_is_program(const char * s){
+  std::vector<std::string> L;
+  for (const char * p=s;*p;){
+    const char * e=strchr(p,'\n');
+    if (!e) e=p+strlen(p);
+    std::string l(p,e);
+    if (l.find_first_not_of(" \t\r")!=std::string::npos)
+      L.push_back(l);
+    p=*e?e+1:e;
+  }
+  if (L.size()<2)
+    return false;
+  static const char * open[]={"fonction","function","pour","tantque","si","repeter","repeat","while","for","if","def","local","return","retourne","sinon","else","elif","try","class",0};
+  static const char * close[]={"ffonction","ffunction","fpour","ftantque","fsi","jusqua","until","od","fi","end",0};
+  for (size_t i=0;i<L.size();++i){
+    const std::string & l=L[i];
+    int depth=0;
+    bool opener=false,closer=false;
+    std::string last; // the last char that is not a space, outside the strings and comments
+    for (size_t k=0;k<l.size();++k){
+      char c=l[k];
+      if (c=='"'){ // a string
+        for (++k;k<l.size() && l[k]!='"';++k)
+          if (l[k]=='\\') ++k;
+        last="\"";
+        continue;
+      }
+      if (c=='#' || (c=='/' && k+1<l.size() && l[k+1]=='/')) // a comment
+        break;
+      if (c=='(' || c=='[' || c=='{') ++depth;
+      if (c==')' || c==']' || c=='}') --depth;
+      if (c=='}') closer=true;
+      if (isalpha((unsigned char)c) || c=='_'){
+        size_t k0=k;
+        while (k+1<l.size() && (isalnum((unsigned char)l[k+1]) || l[k+1]=='_')) ++k;
+        std::string w=l.substr(k0,k-k0+1);
+        for (int j=0;open[j];++j) if (w==open[j]) opener=true;
+        for (int j=0;close[j];++j) if (w==close[j]) closer=true;
+      }
+      if (c!=' ' && c!='\t' && c!='\r') last=std::string(1,c);
+    }
+    if (depth!=0 || (opener && !closer))
+      return true;
+    if (last==":" && i+1<L.size()){ // def f(x): then an indented line
+      size_t a=l.find_first_not_of(" \t"),b=L[i+1].find_first_not_of(" \t");
+      if (b>a) return true;
+    }
+  }
+  return false;
+}
+// several lines sent by the page (sdk_program_handler, set in main.c): in the KhiCAS clipboard,
+// KEY_PASTE_PRGM opens the program editor with them, KEY_PASTE_CMDS adds them to the history
+// (in the editor: pasted)
+extern "C" int khicas_program_handler(const char * s){
+  *giac::clipboard()=s;
+  giac::clip_pasted=false;
+  return text_is_program(s)?KEY_PASTE_PRGM:KEY_PASTE_CMDS;
+}
+#endif
 #endif // KHICAS

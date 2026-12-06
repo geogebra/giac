@@ -41,7 +41,17 @@ class autoshutdown : public std::exception{
 #undef LCD_WIDTH_PX
 #undef LCD_HEIGHT_PX
 #endif
+#if defined HPG2 && !defined TARGET_ARM // simulators: the width 320 or more (k_csdk.c, --width)
+extern "C" int sdk_lcd_width;
+#define LCD_WIDTH_PX sdk_lcd_width
+#endif
 #endif // HPG1
+// a 320 pixels wide box (message, dialog) centered on a wider screen (simulators, --width): its x
+#if defined HPG2 && !defined TARGET_ARM
+#define LCD_X0 ((sdk_lcd_width-320)/2)
+#else
+#define LCD_X0 0
+#endif
 
 #ifndef LCD_WIDTH_PX
 extern  const int LCD_WIDTH_PX;
@@ -55,6 +65,10 @@ extern char* fmenu_cfg;
 #else
 #define color_gris 46491
 #define MENUHEIGHT 12
+#endif
+#if defined HPG2 && !defined TARGET_ARM // simulators: more rows when the virtual keyboard is hidden
+#undef MENUHEIGHT
+#define MENUHEIGHT (12+(sdk_lcd_height-240)/18)
 #endif
 #define STATUS_AREA_PX 0 // 24 // already included in os_draw_string/os_fill_rect/os_set_pixel
 #define GIAC_HISTORY_MAX_TAILLE 32
@@ -430,6 +444,7 @@ namespace xcas {
     void set_gen_value(int n,const giac::gen & g,bool exec=true); // set n-th entry value
     int geo_handle(int event,int key);
     int ui();
+    int ui_(); // ui() without the catch of the errors (exceptions: wasm)
     void curve_infos();
     void init_tracemode();
     giac::vecteur selected_names(bool allobjects,bool withdef) const;
@@ -464,6 +479,17 @@ namespace xcas {
     void autoscale(bool fullview=false,bool doupdate=true);
     void orthonormalize(bool doupdate=true);
     void draw();
+    // the size of the drawing (2D): the screen, or view_w x view_h (the thumbnail of the history,
+    // drawn at its size: displaygraph_)
+    int view_w=0,view_h=0;
+    int pix_w() const { return view_w?view_w:LCD_WIDTH_PX; }
+#ifdef HPG2
+    // (the status bar's 18 px are in LCD_HEIGHT_PX: the drawing below them, not under the screen,
+    // the keyboard of the simulators)
+    int pix_h() const { return view_h?view_h:LCD_HEIGHT_PX-18; }
+#else
+    int pix_h() const { return view_h?view_h:LCD_HEIGHT_PX-STATUS_AREA_PX; }
+#endif
     bool glsurface(int w,int h,int lcdz,const giac::context*,int upcolor,int downcolor,int downupcolor,int downdowncolor) ;
     Graph2d(const giac::gen & g_,const giac::context * );
   };
@@ -493,7 +519,9 @@ namespace xcas {
 #if 1
 #define MAX_FILENAME_SIZE 270
   bool QRdisp(const char * text,const char *msg);
-  bool save_console_state_smem(const char * filename,bool xwaspy,bool qr,const giac::context *);
+  void doc_show(const std::string & url,const std::string & name); // the help of a command: the browser, or its QR code
+  // if qr!=0 compute the link, if qr==-1 do not display qrcode but update mail link
+  bool save_console_state_smem(const char * filename,bool xwaspy,int qr,const giac::context *);
   bool load_console_state_smem(const char * filename,const giac::context *);
 
   struct DISPBOX {
@@ -525,7 +553,8 @@ namespace xcas {
 
   enum CONSOLE_LINE_TYPE{
 			 LINE_TYPE_INPUT=0,
-			 LINE_TYPE_OUTPUT=1
+			 LINE_TYPE_OUTPUT=1,
+			 LINE_TYPE_CONT=2 // continuation row of a line drawn in 2D (Console_Disp), its text "\x01"
   };
 
   enum CONSOLE_CASE{
@@ -554,7 +583,14 @@ namespace xcas {
      LINE_DISP_MAX = 11,
 #endif
      EDIT_LINE_MAX = 2048,
+     EDIT_LINE_ALLOC = 4096, // the edit line's buffer: a 3D graph's thumbnail (its text: EDIT_LINE_MAX)
   };
+#if defined HPG2 && !defined TARGET_ARM // simulators: more lines when the virtual keyboard is hidden
+#undef LINE_DISP_MAX
+#define LINE_DISP_MAX (11+(sdk_lcd_height-240)/18) // sdk_lcd_height: 240 or more (k_csdk.c)
+#undef COL_DISP_MAX // more columns on a wider screen (--width): about 9 pixels per char
+#define COL_DISP_MAX (35+(sdk_lcd_width-320)/9)
+#endif
   
   struct console_line {
     char *str;
@@ -596,6 +632,16 @@ namespace xcas {
   int Console_Output(const char *str);
   void Console_Clear_EditLine();
   int Console_NewLine(int pre_line_type, int pre_line_readonly);
+  // a new history line from the edit line, of type type, followed by its continuation rows
+  // when it is drawn in 2D (inputs, results); Console_NewLine's return value
+  int console_newline2d(int type);
+  void console_relayout(); // the history laid out again (mi_hist2d changed, a session loaded)
+  // the result line becomes thumbnail th (mi_thumb_capture) with the command cmd as its text
+  void console_output_thumb(const char * cmd,const char * th);
+  // the text of history line s (a thumbnail: its command), malloc'ed
+  char * console_line_text(const char * s);
+  extern bool mi_graph_thumb_req; // a thumbnail of the graph for the history (check_do_graph)
+  extern char * mi_graph_thumb;
   int Console_Backspace(const giac::context *);
   int Console_GetKey(const giac::context *);
   int Console_Init(const giac::context *);
@@ -650,6 +696,10 @@ namespace xcas {
   bool geoparse(textArea *text,const giac::context *);
 
 #ifndef NO_NAMESPACE_XCAS
+#if defined HPG1 || defined HPG2
+  int wizard_command(std::string & cmd,const giac::context * contextptr); // the assistant (Tab, Help, Math menu): 1 if cmd made
+  bool wizard_available(); // (not in the assistant already)
+#endif
 } // namespace xcas
 #endif // ndef NO_NAMESPACE_XCAS
 
@@ -658,6 +708,83 @@ void dConsoleRedraw(void);
 #endif
 
 giac::gen sheet(const giac::context *); // in kadd.cc
+
+// ---------------------------------------------------------------- the 2D editor and history
+// (mathinput*.cc): the input line edited in 2D (MathPrint style), the history drawn in 2D
+#define GEN_PRINT_BUFSIZE 1024 // the 2D editor's buffers
+extern const giac::context * mi_contextptr; // the console's context (mathinput_eval.cc)
+// s edited in place in the 2D editor (at least GEN_PRINT_BUFSIZE char), eval: its value; ge (a
+// matrix, a list or a result) edited, sel: selected; true if accepted
+bool mi_eqws(char * s,bool eval);
+bool mi_eqw_matrix(giac::gen & ge,bool sel=false);
+bool mi_eqw_new(giac::gen & ge,const char * text,int caret); // a new matrix: text with empty cells
+bool mi_eqw_result(giac::gen & ge); // a result too large for the history: its first part selected
+// the editor opened on an empty line with a key, or with a command (its template); s: the result
+bool mi_edit_key(char * s,int cap,int key);
+bool mi_edit(char * s,int cap,bool sel); // s edited (sel: all selected); true if accepted
+bool mi_edit_at_key(char * s,int cap,int caret,int key); // the caret at caret, key (0: none) typed first
+bool mi_edit_text(char * s,int cap,const char * text);
+bool mi_python_mode(); // the console runs Python or JS: no 2D
+extern int mi_shutdown; // the application was closed in the 2D editor: KEY_SHUTDOWN next
+#ifndef KEY_SESSION_QR
+#define KEY_SESSION_QR 31133 // k_csdk.h: the QR key of the virtual keyboard (HPG1: never sent)
+#endif
+#if defined HPG1 || defined HPG2
+extern int mi_console_edit; // the 2D editor of the edit line of the console: Tab without help leaves it
+extern int mi_pending_wizard; // set by the 2D editor: the console opens the assistant, the expression in its fields
+bool mi_help_exists(const char * w); // kdisplay.cc: a help for the name w
+#endif
+#if defined HPG2
+extern "C" int sdk_open_url(const char * url,const char * label); // k_csdk.c: the browser, 0 if none
+extern "C" void displaymenu(const char * menu,int menubg); // k_csdk.c: the legends of F1..F6
+extern "C" int sdk_run_worker(void (*fn)(void *),void * arg); // k_csdk.c: fn(arg) in a thread (native app, calculator), 1 if cancelled
+#endif
+#if defined HPG2 && !defined TARGET_ARM
+#ifndef KEY_PASTE_PRGM
+#define KEY_PASTE_PRGM 31131 // k_csdk.h: a program sent by the page of the web simulator
+#endif
+#define KEY_PASTE_CMDS 31132 // khicas_program_handler (kdisplay.cc): commands sent by the page, one per line
+#ifndef KEY_PHOTO_OCR
+#define KEY_PHOTO_OCR 31135 // k_csdk.h: the Photo key of the native app (console_photo_ocr)
+#endif
+extern "C" int (*sdk_ocr_images)(const char ** names,int max); // k_csdk.c
+extern "C" int (*sdk_ocr_dir)(const char * dir,const char ** canon,const char ** names,int max); // k_csdk.c
+extern "C" const char * (*sdk_ocr_file)(const char * filename);
+extern "C" const unsigned char * (*sdk_ocr_image)(int * w,int * h);
+extern "C" const char * (*sdk_ocr_rect)(int x0,int y0,int x1,int y1);
+extern "C" void (*sdk_ocr_turn)(void);
+// a PDF (the native app: pdfmath/native/khicas_pdf.cc): its number of pages (0: unreadable, the
+// reason), page p described (glyphs, lines, formulas), the formula in a rectangle of page p
+extern "C" int (*sdk_pdf_open)(const char * filename);
+extern "C" const char * (*sdk_pdf_error)(void);
+extern "C" const char * (*sdk_pdf_page)(int p);
+extern "C" const char * (*sdk_pdf_rect)(int p,double x0,double y0,double x1,double y1);
+extern "C" const char * (*sdk_file_dialog)(const char * title); // the file chooser of the system: "" cancelled, 0 none
+extern "C" int sdk_file_pending; // (web) a file opened by the page (KEY_PHOTO_OCR): sdk_file_dialog gives its name
+#ifndef KEY_SESSION_SHARE
+#define KEY_SESSION_SHARE 31134 // k_csdk.h: shift QR, the link of the session shared
+#endif
+extern "C" int sdk_share_url(const char * title,const char * url); // k_csdk.c
+extern bool session_share; // save: the link of the session shared (not its QR code)
+extern int mi_pending_key; // several lines sent by the page while the 2D editor was open: for the console
+#endif
+extern bool mi_hist2d; // the history in 2D or as text (Config menu)
+bool mi_symbol_glyph(const char * name,int x,int y,int adv,bool small); // mathinput_glue.cc: a greek letter, pi, oo drawn
+void mi_release(); // mathinput.cc: the layout's work arrays freed (taken again when needed)
+// rows of rowh pixels that history line s takes in 2D (at most maxrows); its drawing
+int mi_hist_rows(const char * s,bool output,int rowh,int maxrows);
+bool mi_hist_draw(const char * s,bool output,int top,int height,int ymin,int ymax,int scroll);
+int mi_hist_hscroll(const char * s,bool output);
+bool mi_hist_shows(const char * s,int rowh,int maxrows); // result s drawn in 2D in the history
+bool mi_hist_row1(const char * s,bool output,int rowh); // history line s drawn in 2D on its row
+// graph thumbnails in the history
+bool mi_thumb_size(const char * s,int * w,int * h);
+const char * mi_thumb_text(const char * s,int * len);
+char * mi_thumb_capture();
+char * mi_thumb_capture_rect(int w,int h); // a w x h graph at the top left, a pixel for a pixel
+int mi_thumb_w(); // the size of the thumbnail of a 2D graph
+int mi_thumb_h();
+void mi_thumb_draw(const char * s,int x0,int y0,int ymin,int ymax);
 /* ************************************************************
 **************************************************************
 ***********************************************************  */
@@ -713,7 +840,11 @@ namespace giac {
     char* nodatamsg; // message to show when there are no menu items to display
     int startX=1; //X where to start drawing the menu. NOTE this is not absolute pixel coordinates but rather character coordinates
     int startY=0; //Y where to start drawing the menu. NOTE this is not absolute pixel coordinates but rather character coordinates
+#if defined HPG2 && !defined TARGET_ARM
+    int width=(LCD_WIDTH_PX-20)/10; // 30 chars on 320 pixels, more on a wider screen (simulators, --width)
+#else
     int width=30; // NOTE this is not absolute pixel coordinates but rather character coordinates
+#endif
 #ifdef HP39
     int height=8;
 #else

@@ -411,7 +411,8 @@ Boolean isLegalUTF8Sequence(const UTF8 *source, const UTF8 *sourceEnd);
   extern int SOLVER_MAX_ITERATE;
   extern int MAX_PRINTABLE_ZINT;
   extern int MAX_RECURSION_LEVEL;
-  extern int GBASIS_DETERMINISTIC;
+  extern int GBASIS_DETERMINISTIC; // a basis over Q with at most these elements
+  extern int GBASIS_DETERMINISTIC_TERMS; // and these terms is certified (proba_epsilon set to 0)
   extern int GBASISF4_MAX_TOTALDEG;
   extern int GBASISF4_MAXITER;
   extern int GBASIS_COEFF_STRATEGY;
@@ -451,7 +452,7 @@ Boolean isLegalUTF8Sequence(const UTF8 *source, const UTF8 *sourceEnd);
 
   // void control_c();
   // note that ctrl_c=false was removed, should be done before calling eval
-#if defined (NSPIRE) || defined(FXCG)
+#if defined (NSPIRE) || defined(FXCG)  || defined HPG1
   void control_c();
 #elif defined FIR
 #define control_c()

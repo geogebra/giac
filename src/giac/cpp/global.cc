@@ -585,7 +585,7 @@ std::vector<fileinfo_t> tar_fileinfo(const char * buffer,size_t byteLength){
   char star[]={0,'u','s','t','a','r',0};
   if (memcmp(buffer+0x100,star,6)){
     offset=0x200000;
-    printf("tar_fileinfo warning: buffer does not point to a tarfile, trying at offset %i\n",offset);
+    fprintf(stdout,"tar_fileinfo warning: buffer does not point to a tarfile, trying at offset %i\n",offset); // (not printf: a macro of kdisplay.h, KhiCAS)
     if (memcmp(buffer+offset+0x100,star,6))
       return fileInfo;
   }
@@ -2192,6 +2192,13 @@ namespace giac {
   }
 #endif
 
+#ifdef HPG1
+  extern "C" int sdk_ctrl_c;
+  void control_c(){
+    if (sdk_ctrl_c){ ctrl_c=true; interrupted=true; sdk_ctrl_c=0;}
+  }
+#endif
+
 #ifdef TIMEOUT
 #if !defined(EMCC) && !defined(EMCC2)
   double time(int ){
@@ -2203,7 +2210,7 @@ namespace giac {
   double caseval_maxtime=15; // max 15 seconds
   double caseval_steps=0,caseval_stepmark=0,caseval_maxsteps=0;
   int caseval_n=0,caseval_mod=0,caseval_unitialized=-123454321;
-#if !defined POCKETCAS
+#if !defined POCKETCAS && !defined HPG1
   void control_c(){
 #if defined NSPIRE || defined KHICAS || defined SDL_KHICAS
     if (
@@ -4014,6 +4021,7 @@ extern "C" void Sleep(unsigned int miliSecond);
   int GBASIS_COEFF_STRATEGY=0;
   float GBASIS_COEFF_MAXLOGRATIO=2;
   int GBASIS_DETERMINISTIC=20;
+  int GBASIS_DETERMINISTIC_TERMS=2000;
   int GBASISF4_MAX_TOTALDEG=1024;
   int GBASISF4_MAXITER=256;
   int RUR_PARAM_MAX_DEG=128;
@@ -4069,7 +4077,8 @@ extern "C" void Sleep(unsigned int miliSecond);
   int MAX_RECURSION_LEVEL=100;
   int GBASIS_COEFF_STRATEGY=0;
   float GBASIS_COEFF_MAXLOGRATIO=2;
-  int GBASIS_DETERMINISTIC=50;
+  int GBASIS_DETERMINISTIC=20;
+  int GBASIS_DETERMINISTIC_TERMS=2000;
   int GBASISF4_MAX_TOTALDEG=16384;
   int GBASISF4_MAXITER=1024;
   int RUR_PARAM_MAX_DEG=128;
@@ -7824,8 +7833,13 @@ unsigned int ConvertUTF8toUTF162 (
 
   void (*my_gprintf)(unsigned special,const string & format,const vecteur & v,GIAC_CONTEXT)=0;
 
+  // Xcas for the web: gprintf writes mixed text/mathml; not KhiCAS in a browser (no mathml
+  // there: _mathml throws, and step_func's catch made tabvar return undef)
+#if !defined(UPSILON) && (defined(EMCC) || defined(EMCC2)) && !defined(KHICAS)
+#define GPRINTF_HTML
+#endif
 
-#if defined(EMCC) || defined(EMCC2)
+#if (defined(EMCC) || defined(EMCC2)) && !defined(KHICAS) // (GPRINTF_HTML without UPSILON)
   static void newlinestobr(string &s,const string & add){
     int l=int(add.size());
     for (int i=0;i<l;++i){
@@ -7854,7 +7868,7 @@ unsigned int ConvertUTF8toUTF162 (
     }
     string s;
     int pos=0;
-#if !defined(UPSILON) && (defined(EMCC) || defined(EMCC2))
+#ifdef GPRINTF_HTML
     *logptr(contextptr) << char(2) << '\n'; // start mixed text/mathml
 #endif
     for (unsigned i=0;i<v.size();++i){
@@ -7862,7 +7876,7 @@ unsigned int ConvertUTF8toUTF162 (
       if (p<0 || p>=int(format.size()))
 	break;
       newlinestobr(s,format.substr(pos,p-pos));
-#if !defined(UPSILON) && (defined(EMCC) || defined(EMCC2))
+#ifdef GPRINTF_HTML
       gen tmp;
       if (v[i].is_symb_of_sommet(at_pnt))
 	tmp=_svg(v[i],contextptr);
@@ -7876,7 +7890,7 @@ unsigned int ConvertUTF8toUTF162 (
     }
     newlinestobr(s,format.substr(pos,format.size()-pos));
     *logptr(contextptr) << s << '\n';
-#if !defined(UPSILON) && (defined(EMCC) || defined(EMCC2))
+#ifdef GPRINTF_HTML
     //*logptr(contextptr) << char(3);
     //if (logptr(contextptr)) logptr(contextptr)->flush(); // end mixed text/mathml    
     *logptr(contextptr) << char(3) << '\n'; // end mixed text/mathml
@@ -9447,6 +9461,9 @@ void update_lexer_localization(const std::vector<int> & v,std::map<std::string,s
 
   // optional, call it just before exiting
   int release_globals(){
+#ifdef HPG2
+    return 0; // we don't release globals, because console_main can be called several times
+#endif
 #if !defined VISUALC && !defined KHICAS
     delete normal_sin_pi_12_ptr_();
     delete normal_cos_pi_12_ptr_();

@@ -124,6 +124,8 @@ namespace giac {
 
   gen _gbasis(const gen & args,GIAC_CONTEXT);
   extern const unary_function_ptr * const  at_gbasis ;
+  gen _grobx(const gen & args,GIAC_CONTEXT);
+  extern const unary_function_ptr * const  at_grobx ;
 
   gen _eliminate(const gen & args,GIAC_CONTEXT);
   extern const unary_function_ptr * const  at_eliminate ;

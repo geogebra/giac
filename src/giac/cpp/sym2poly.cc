@@ -856,14 +856,18 @@ namespace giac {
       int nd=save_decimal_digits+extra;
       set_decimal_digits(nd,contextptr);
       gen z,zr,zi;
+#ifndef NO_STDEXCEPT
       try {
+#endif
 	z=evalf(numprev,1,contextptr);
 	zr=re(z,contextptr);
 	zi=im(z,contextptr);
+#ifndef NO_STDEXCEPT
       } catch (...) {
 	set_decimal_digits(save_decimal_digits,contextptr);
 	throw;
       }
+#endif
       set_decimal_digits(save_decimal_digits,contextptr);
       if ((zr.type!=_REAL && zr.type!=_DOUBLE_) || (zi.type!=_REAL && zi.type!=_DOUBLE_ && !is_exactly_zero(zi)))
 	return;

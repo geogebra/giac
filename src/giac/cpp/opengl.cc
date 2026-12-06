@@ -58,6 +58,7 @@
 using namespace std;
 using namespace giac;
 
+#ifndef HPG2
 #if defined(EMCC) || defined(EMCC2)
 // missing from emscripten
 void glPointSize(GLint){ }
@@ -4313,6 +4314,7 @@ int giac_renderer(const char * ch){
 #ifndef NO_NAMESPACE_GIAC
 } // namespace giac
 #endif // ndef NO_NAMESPACE_GIAC
+#endif HPG2
 
 #if defined(EMCC) || defined(EMCC2)
 #ifdef GIAC_GGB
@@ -4320,6 +4322,32 @@ const char * gettext(const char * s) {
   return s;
 }
 #else // GIAC_GGB
+
+void deleteAllFilesInPath(const char* pathToRM) {
+  console_log(pathToRM);
+  DIR  *d;
+  struct dirent *dir;
+  d = opendir(pathToRM);
+  if (d)
+  {
+    while ((dir = readdir(d)) != NULL)
+    {
+    	std::string fullpath(pathToRM);
+    	fullpath += '/' + std::string(dir->d_name);
+
+    	if ((dir->d_type == DT_DIR) && strcmp(dir->d_name,".")!=0 && strcmp(dir->d_name,"..")!=0) {
+    	  deleteAllFilesInPath(fullpath.c_str());
+    	} else if (dir->d_type != DT_DIR) {
+    	  if (remove(fullpath.c_str()) != 0){
+    	    console_log("FAILED to delete file");
+	    console_log(dir->d_name);
+	  }
+    	}
+    }
+
+    closedir(d);
+  }
+}
 
 #ifdef SDL_KHICAS
 extern "C" int xcas_python_eval;
@@ -4365,8 +4393,6 @@ const char * gettext(const char * s) {
 
 int xcas_python_eval=0;
 char * python_heap=0;
-
-#ifdef __EMSCRIPTEN__ // loading state must be done after syncfs
   void Bfile_WriteFile_OS(char * & buf,const void * ptr,size_t len){
     memcpy(buf,ptr,len);
     buf += len;
@@ -4422,7 +4448,7 @@ std::string init_filename;
   int save_link(const char * s,const char * filename,int mode){
     if (!s)
       return -1;
-    fprintf(stdout,"link=%s\n",s);
+    EM_ASM({ console.log('checkpoint 1'); });
     init_filename=filename;
     int xcas_mode=0;
     vector<string> Line; vector<unsigned char> Type;
@@ -4432,9 +4458,11 @@ std::string init_filename;
       if (*s=='#')
 	break;
     }
+    EM_ASM({ console.log('checkpoint 2'); });
     if (!*s) // no & found
       return -1;
     for (;*s;){
+      EM_ASM({ console.log('checkpoint 3'); });
       fprintf(stdout,"remaining %s\n",s);
       string cur;
       for (++s;*s;++s){
@@ -4658,9 +4686,14 @@ std::string init_filename;
       return write_file(init_filename.c_str(),savebuf,len);
     }
   }
+#endif // ndef SDL_KHICAS
+
+#ifdef __EMSCRIPTEN__ // loading state must be done after syncfs
 
 void save_link_as_session(const char * link){
-#ifdef EMCC2
+  chdir("/data");
+  fprintf(stdout,"save_link_at_session\n");
+#if defined EMCC2 && !defined SDL_KHICAS
   save_link(link,"session.xws",1);
 #else
   save_link(link,"session.xw",1);
@@ -4668,31 +4701,6 @@ void save_link_as_session(const char * link){
   // ext_main(); // does not work
 }
 
-void deleteAllFilesInPath(const char* pathToRM) {
-  console_log(pathToRM);
-  DIR  *d;
-  struct dirent *dir;
-  d = opendir(pathToRM);
-  if (d)
-  {
-    while ((dir = readdir(d)) != NULL)
-    {
-    	std::string fullpath(pathToRM);
-    	fullpath += '/' + std::string(dir->d_name);
-
-    	if ((dir->d_type == DT_DIR) && strcmp(dir->d_name,".")!=0 && strcmp(dir->d_name,"..")!=0) {
-    	  deleteAllFilesInPath(fullpath.c_str());
-    	} else if (dir->d_type != DT_DIR) {
-    	  if (remove(fullpath.c_str()) != 0){
-    	    console_log("FAILED to delete file");
-	    console_log(dir->d_name);
-	  }
-    	}
-    }
-
-    closedir(d);
-  }
-}
 
 void dir(const char * dirname){
   console_log((std::string("ls ")+dirname).c_str());
@@ -4735,7 +4743,7 @@ int init_fs(){
 #endif
             ){
 	  ccall('save_link_as_session',null,['string'],[s]);
-	  FS.syncfs(true,function (err) {
+	  FS.syncfs(true,function (err) { window.khicasFsReady=1;
 	      console.log('syncfs error=',err);
               if (err){ alert('Error syncing filesystem '+err); return -1;}
 	    });
@@ -4745,7 +4753,7 @@ int init_fs(){
       else {
 	pos=s.search('#clear');
         if (pos>0 && confirm('Clear all sessions?')){
-          FS.syncfs(true,function (err) {
+          FS.syncfs(true,function (err) { window.khicasFsReady=1;
               console.log('syncfs error=',err);
               if (err){ alert('Error syncing filesystem '+err); return -1;}
             });
@@ -4755,21 +4763,41 @@ int init_fs(){
               if (err){  alert('Error deleting filesystem '+err); return -1; }
             });
         }
+	else {
+          FS.syncfs(true,function (err) { window.khicasFsReady=1;
+              console.log('syncfs error=',err);
+              if (err){ alert('Error syncing filesystem '+err); return -1;}
+            });
+	}
       }
       return 0;
     });
+  // FS.syncfs is asynchronous: the files of /data (the IndexedDB of the browser, the session)
+  // loaded before the session is restored (at most 5 s)
+  for (int i=0;i<500 && !EM_ASM_INT({ return window.khicasFsReady?1:0; });++i)
+    emscripten_sleep(10);
+  // khicas.html?newsession (a shortcut of the installed app): the session put aside, a new one
+  // (session_bak.xw: it can be opened again), ?newsession removed from the address (a reload)
+  if (EM_ASM_INT({ return location.search.indexOf('newsession')>=0?1:0; })){
+    remove("/data/session_bak.xw");
+    rename("/data/session.xw","/data/session_bak.xw");
+    EM_ASM({
+      FS.syncfs(false,function(err){ if (err) console.log('newsession syncfs',err); });
+      history.replaceState(history.state,'',location.pathname+location.hash);
+    });
+  }
+  chdir("/data");
   return res;
 }
 #endif // _EMSCRIPTEN__
 
-#endif // ndef SDL_KHICAS
 
 #ifdef MICROPY_LIB
 extern "C" {
   int do_file(const char *file){
     return 0;
   }
-#ifdef SDL_KHICAS
+#if defined SDL_KHICAS && !defined HPG2
   char * micropy_init(int stack_size,int heap_size);
   int micropy_eval(const char * line);
 #else

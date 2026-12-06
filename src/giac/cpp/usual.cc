@@ -635,12 +635,16 @@ namespace giac {
       int nd=nd0+extra;
       set_decimal_digits(nd,contextptr);
       gen q;
+#ifndef NO_STDEXCEPT
       try {
+#endif
 	q=evalf(x/cste+plus_one_half,1,contextptr);
+#ifndef NO_STDEXCEPT
       } catch (...) {
 	set_decimal_digits(save_decimal_digits,contextptr);
 	throw;
       }
+#endif
       set_decimal_digits(save_decimal_digits,contextptr);
       if (q.type!=_REAL && q.type!=_DOUBLE_)
 	return false;
@@ -1617,16 +1621,20 @@ namespace giac {
     int save_decimal_digits=decimal_digits(contextptr);
     gen ev,t,rv;
     set_decimal_digits(save_decimal_digits+20,contextptr);
+#ifndef NO_STDEXCEPT
     try {
+#endif
       ev=evalf(e,1,contextptr);
       if (ev.type==_CPLX){
 	t=fn==0?cos(ev,contextptr):(fn==1?sin(ev,contextptr):tan(ev,contextptr));
 	rv=evalf(r,1,contextptr);
       }
+#ifndef NO_STDEXCEPT
     } catch (...) {
       set_decimal_digits(save_decimal_digits,contextptr);
       throw;
     }
+#endif
     set_decimal_digits(save_decimal_digits,contextptr);
     if (ev.type!=_CPLX && e_.type!=_CPLX)
       return is_positive(e_,contextptr)?1:-1;
@@ -2734,12 +2742,16 @@ namespace giac {
 	int save_decimal_digits=decimal_digits(contextptr);
 	set_decimal_digits(nd,contextptr);
 	gen q;
+#ifndef NO_STDEXCEPT
 	try {
+#endif
 	  q=evalf(e._SYMBptr->feuille/cste,1,contextptr);
+#ifndef NO_STDEXCEPT
 	} catch (...) {
 	  set_decimal_digits(save_decimal_digits,contextptr);
 	  throw;
 	}
+#endif
 	set_decimal_digits(save_decimal_digits,contextptr);
 	if (q.type!=_REAL && q.type!=_DOUBLE_)
 	  return symb_asin(e);
@@ -2763,12 +2775,16 @@ namespace giac {
 	    int nd=save_decimal_digits+extra;
 	    set_decimal_digits(nd,contextptr);
 	    gen q;
+#ifndef NO_STDEXCEPT
 	    try {
+#endif
 	      q=evalf(e._SYMBptr->feuille/cste,1,contextptr);
+#ifndef NO_STDEXCEPT
 	    } catch (...) {
 	      set_decimal_digits(save_decimal_digits,contextptr);
 	      throw;
 	    }
+#endif
 	    set_decimal_digits(save_decimal_digits,contextptr);
 	    if (q.type!=_REAL && q.type!=_DOUBLE_)
 	      return symb_asin(e);
@@ -12516,3 +12532,16 @@ namespace giac {
 #ifndef NO_NAMESPACE_GIAC
 } // namespace giac
 #endif // ndef NO_NAMESPACE_GIAC
+
+#ifdef KHICAS
+// showsteps (showsteps.cc): nothing calls it, so in libgiac.a its object would not be linked and
+// the command would not be registered; this reference links it
+#ifndef NO_NAMESPACE_GIAC
+namespace giac {
+#endif // ndef NO_NAMESPACE_GIAC
+  extern const unary_function_ptr * const at_showsteps;
+  __attribute__((used)) const unary_function_ptr * const * showsteps_link=&at_showsteps;
+#ifndef NO_NAMESPACE_GIAC
+} // namespace giac
+#endif // ndef NO_NAMESPACE_GIAC
+#endif

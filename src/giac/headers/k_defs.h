@@ -180,6 +180,8 @@
 #define KEY_CTRL_MATR 31111
 #define KEY_CTRL_HOME 31112
 #define KEY_CTRL_USER 31113
+#define KEY_CTRL_TRIG 31114 // trig catalog (TI-83 Premium CE trig key)
+#define KEY_CTRL_SOLVE 31115 // solve catalog (TI-83 Premium CE resol key)
 #define KEY_MOUSE_PUSH 31120
 #define KEY_MOUSE_MOVE 31121
 #define KEY_SELECT_LEFT       31200

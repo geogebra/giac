@@ -431,6 +431,9 @@ namespace giac {
   extern const unary_function_ptr * const  at_pointminus ;
 
   gen symb_prod(const gen & a,const gen & b);
+  gen symb_neg(const gen & a); // (one argument: the symbolic of the sequence a)
+  gen symb_plus(const gen & a);
+  gen symb_prod(const gen & a);
   gen _prod(const gen & args,GIAC_CONTEXT);
   extern const unary_function_ptr * const  at_prod ;
 

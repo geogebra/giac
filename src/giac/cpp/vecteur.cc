@@ -9130,6 +9130,8 @@ namespace giac {
   // rref_or_det_or_lu = 0 for rref, 1 for det, 2 for lu, 
   // 3 for lu without permutation
   // fullreduction=0 or 1, use 2 if the right part of a is idn
+  // empty lines are moved at end in one pass and not reduced (rref)
+  bool smallmodrref_skip_empty=true;
   void smallmodrref(int nthreads,vector< vector<int> > & N,vecteur & pivots,vector<int> & permutation,vector<int> & maxrankcols,longlong & idet,int l, int lmax, int c,int cmax,int fullreduction,int dont_swap_below,int modulo,int rref_or_det_or_lu,bool reset,smallmodrref_temp_t * workptr,bool allow_block,int carac){
     bool inverting=fullreduction==2;
     int linit=l;//,previous_l=l;
@@ -9149,13 +9151,35 @@ namespace giac {
     int ilmax=lmax;
     if (allow_block){
       // move empty lines at end
-      for (int i=0;i<lmax-1;++i){
-        if (N[i].empty()){
-          // beware this will modify permutation wrt normal Gaussian elimination
-          for (int j=i;j<lmax-1;++j){
-            swap(N[j],N[j+1]);
-            swap(permutation[j],permutation[j+1]);
-            idet=-idet;
+      // beware this will modify permutation wrt normal Gaussian elimination
+      if (smallmodrref_skip_empty){
+        // in one pass, non empty lines keep their order, then for a rref
+        // reduce only the non empty lines (an empty line is a zero line,
+        // the determinant is 0 anyway if there is one)
+        int k=l;
+        for (int i=l;i<lmax;++i){
+          if (N[i].empty())
+            continue;
+          if (i!=k){
+            swap(N[k],N[i]);
+            swap(permutation[k],permutation[i]);
+          }
+          ++k;
+        }
+        if (k<lmax){
+          idet=0;
+          if (rref_or_det_or_lu==0)
+            lmax=k;
+        }
+      }
+      else {
+        for (int i=0;i<lmax-1;++i){
+          if (N[i].empty()){
+            for (int j=i;j<lmax-1;++j){
+              swap(N[j],N[j+1]);
+              swap(permutation[j],permutation[j+1]);
+              idet=-idet;
+            }
           }
         }
       }

@@ -2063,6 +2063,7 @@ void rgbSetBkColor(unsigned c){ g_bgcolor=c;}
 
 #endif
 
+#include <stdarg.h>
 // Fonction basique pour afficher directement aux coordonnées choisies
 void PrintfXY(int x, int y, const char *format, ...) {
   char buffer[128];
