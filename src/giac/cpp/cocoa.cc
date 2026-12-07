@@ -322,7 +322,8 @@ namespace giac {
 #ifdef __APPLE__
     return r_usage.ru_maxrss;
 #else
-    return giacmax(longlong(r_usage.ru_maxrss)*1000,gbasis_peak_saved);
+    longlong res=longlong(r_usage.ru_maxrss)*1000; // giacmax is for int
+    return res>gbasis_peak_saved?res:gbasis_peak_saved;
 #endif
 #endif
     return -1;
@@ -19356,7 +19357,7 @@ void G_idn(vector<unsigned> & G,size_t s){
         longlong est=(gbasis_hwm()-mem_before)/(th+1);
         if (est>0){
           if (count>0){
-            mem_perprime=mem_replay?giacmax(mem_perprime,est):est;
+            mem_perprime=(mem_replay && mem_perprime>est)?mem_perprime:est; // giacmax is for int
             mem_replay=true;
           }
           else if (!mem_replay)
@@ -20368,11 +20369,19 @@ void G_idn(vector<unsigned> & G,size_t s){
 	gbasis_logz_age=0; // special sorting is not meaningfull after 1 reinjection, and we want to have interreduction
     }
   }
-  // multimodular gbasis: 60 bits primes (if available, not for rur), otherwise 31 bits primes (4 at a time with AVX2)
+  // multimodular gbasis: 55 bits primes (if available, not for rur, not for cofactors with AVX2), otherwise 31 bits primes (4 at a time with AVX2)
   template<class tdeg_t>
   bool mod_gbasis_q(vectpoly8<tdeg_t> & res,bool modularcheck,bool zdata,int & rur,GIAC_CONTEXT,gbasis_param_t gbasis_param,vector< vectpoly8<tdeg_t> > * coeffsmodptr=0){
 #ifdef GBASIS_LLPRIMES
-    if (gbasis_llprimes && !rur && zdata)
+    static bool llenv=!getenv("GIAC_LLPRIMES") || atoi(getenv("GIAC_LLPRIMES"));
+#ifdef GBASIS_4PRIMES
+    // with cofactors, the replays are not faster than the learning run and the
+    // basis often has small coefficients: 4 primes in 1 run are faster
+    bool cofactors=coeffsmodptr!=0;
+#else
+    bool cofactors=false;
+#endif
+    if (gbasis_llprimes && llenv && !rur && zdata && !cofactors)
       return mod_gbasis<tdeg_t,longlong,int128_t>(res,modularcheck,zdata,rur,contextptr,gbasis_param,coeffsmodptr);
 #endif
     return mod_gbasis<tdeg_t,qmodint,qmodint2>(res,modularcheck,zdata,rur,contextptr,gbasis_param,coeffsmodptr);
