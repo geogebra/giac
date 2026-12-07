@@ -85,19 +85,16 @@ extern "C" uint32_t mainThreadStack[];
 #include <emscripten/bind.h>  
 #endif
 
-#if (defined EMCC || defined EMCC2) && !defined GIAC_GGB
-#include "kdisplay.h"
-
-#if 0 // def EMCC_GLUT
-#include <GL/glut.h>
-#else
-#include "SDL/SDL.h"
-#include <SDL/SDL_ttf.h>
+#if (defined EMCC || defined EMCC2)
 #include <emscripten.h>
-//#include "SDL/SDL_image.h"
-#include "SDL/SDL_opengl.h"
 #endif
 
+#if (defined EMCC || defined EMCC2) && !defined GIAC_GGB
+#include "kdisplay.h"
+#include "SDL/SDL.h"
+#include <SDL/SDL_ttf.h>
+//#include "SDL/SDL_image.h"
+#include "SDL/SDL_opengl.h"
 #include "opengl.h"
 #endif
 
