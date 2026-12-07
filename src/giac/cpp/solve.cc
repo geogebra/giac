@@ -9893,9 +9893,9 @@ namespace giac {
 
   // save and restore the options of the multimodular algorithm over Q
   struct gbasis_lift_options {
-    bool crt_freeze,recon_chain,symbolic_hash,random_combos,keep_shape,modular_final_check,echelon_generators,fast_update,recon_skip,llprimes;
-    gbasis_lift_options():crt_freeze(gbasis_crt_freeze),recon_chain(gbasis_recon_chain),symbolic_hash(gbasis_symbolic_hash),random_combos(gbasis_random_combos),keep_shape(gbasis_keep_shape),modular_final_check(gbasis_modular_final_check),echelon_generators(gbasis_echelon_generators),fast_update(gbasis_fast_update),recon_skip(gbasis_recon_skip),llprimes(gbasis_llprimes){}
-    ~gbasis_lift_options(){ gbasis_crt_freeze=crt_freeze; gbasis_recon_chain=recon_chain; gbasis_symbolic_hash=symbolic_hash; gbasis_random_combos=random_combos; gbasis_keep_shape=keep_shape; gbasis_modular_final_check=modular_final_check; gbasis_echelon_generators=echelon_generators; gbasis_fast_update=fast_update; gbasis_recon_skip=recon_skip; gbasis_llprimes=llprimes; }
+    bool crt_freeze,recon_chain,symbolic_hash,random_combos,keep_shape,modular_final_check,echelon_generators,fast_update,recon_skip,llprimes,simult_auto,numa; double simult_mem;
+    gbasis_lift_options():crt_freeze(gbasis_crt_freeze),recon_chain(gbasis_recon_chain),symbolic_hash(gbasis_symbolic_hash),random_combos(gbasis_random_combos),keep_shape(gbasis_keep_shape),modular_final_check(gbasis_modular_final_check),echelon_generators(gbasis_echelon_generators),fast_update(gbasis_fast_update),recon_skip(gbasis_recon_skip),llprimes(gbasis_llprimes),simult_auto(gbasis_simult_auto),simult_mem(gbasis_simult_mem),numa(gbasis_numa){}
+    ~gbasis_lift_options(){ gbasis_crt_freeze=crt_freeze; gbasis_recon_chain=recon_chain; gbasis_symbolic_hash=symbolic_hash; gbasis_random_combos=random_combos; gbasis_keep_shape=keep_shape; gbasis_modular_final_check=modular_final_check; gbasis_echelon_generators=echelon_generators; gbasis_fast_update=fast_update; gbasis_recon_skip=recon_skip; gbasis_llprimes=llprimes; gbasis_simult_auto=simult_auto; gbasis_simult_mem=simult_mem; gbasis_numa=numa; }
   };
 
   // gbasis([Pi],[vars]) -> [Pi']
@@ -9926,7 +9926,7 @@ namespace giac {
         if (is_equal(v[i]) && v[i]._SYMBptr->feuille.type==_VECT && v[i]._SYMBptr->feuille._VECTptr->size()==2){
           gen a=v[i]._SYMBptr->feuille._VECTptr->front(),b=v[i]._SYMBptr->feuille._VECTptr->back();
           string key=a.type==_STRNG?*a._STRNGptr:(a.type==_IDNT?a.print(contextptr):"");
-          if (key=="crt_freeze" || key=="recon_chain" || key=="symbolic_hash" || key=="random_combos" || key=="keep_shape" || key=="modular_final_check" || key=="echelon_generators" || key=="fast_update" || key=="recon_skip" || key=="llprimes"){
+          if (key=="crt_freeze" || key=="recon_chain" || key=="symbolic_hash" || key=="random_combos" || key=="keep_shape" || key=="modular_final_check" || key=="echelon_generators" || key=="fast_update" || key=="recon_skip" || key=="llprimes" || key=="simult_auto" || key=="simult_mem" || key=="numa"){
             bool val=!is_zero(b);
             if (key=="crt_freeze")
               gbasis_crt_freeze=val;
@@ -9946,6 +9946,15 @@ namespace giac {
               gbasis_recon_skip=val;
             else if (key=="llprimes")
               gbasis_llprimes=val;
+            else if (key=="simult_auto")
+              gbasis_simult_auto=val;
+            else if (key=="numa")
+              gbasis_numa=val;
+            else if (key=="simult_mem"){
+              gen bf=evalf_double(b,1,contextptr);
+              if (bf.type==_DOUBLE_ && bf._DOUBLE_val>0)
+                gbasis_simult_mem=bf._DOUBLE_val;
+            }
             else
               gbasis_keep_shape=val;
             v.erase(v.begin()+i);

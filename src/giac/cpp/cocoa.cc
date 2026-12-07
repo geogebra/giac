@@ -20,6 +20,10 @@
 #include "modint.h"
 
 #include "giacPCH.h"
+#if defined __linux__ && defined HAVE_LIBPTHREAD
+#include <sched.h>
+#include <pthread.h>
+#endif
 //#define EMCC
 
 
@@ -187,7 +191,129 @@ namespace giac {
   bool gbasis_llprimes=false;
 #endif
   int gbasis_llprimes_bits=55;
+  // multimodular gbasis: the number of simultaneous primes (gbasis_simult_primes)
+  // is lowered if the memory of the next batch would exceed the resident memory at
+  // the beginning plus gbasis_simult_mem * the available memory (Linux)
+  bool gbasis_simult_auto=true;
+  double gbasis_simult_mem=0.8;
+  // multimodular gbasis with several primes in parallel (Linux, several NUMA nodes):
+  // the threads of a prime run on the same node
+  bool gbasis_numa=true;
   double gbasis_echelon_maxcoeffs=4e7;
+
+  // Linux: resident memory (VmRSS), peak since the last reset (VmHWM), available memory, in bytes, 0 if unknown
+  longlong gbasis_proc_kb(const char * file,const char * key){
+#ifdef __linux__
+    FILE * f=fopen(file,"r");
+    if (!f) return 0;
+    char buf[256]; size_t l=strlen(key); longlong res=0;
+    while (fgets(buf,sizeof(buf),f)){
+      if (strncmp(buf,key,l)==0){
+        res=atoll(buf+l);
+        break;
+      }
+    }
+    fclose(f);
+    return res*1024;
+#else
+    return 0;
+#endif
+  }
+#if defined __linux__ && defined HAVE_LIBPTHREAD && !defined EMCC && !defined EMCC2 && !defined __EMSCRIPTEN__ && defined CPU_SETSIZE
+#define GBASIS_NUMA
+  // the CPUs allowed for the process (sched_getaffinity, e.g. taskset), grouped by NUMA node
+  void gbasis_numa_nodes(vector< vector<int> > & nodes){
+    nodes.clear();
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0,sizeof(allowed),&allowed))
+      return;
+    if (getenv("GIAC_NUMA_FAKE")){ // tests: split the allowed CPUs in k nodes
+      int k=atoi(getenv("GIAC_NUMA_FAKE"));
+      vector<int> cpus;
+      for (int c=0;c<CPU_SETSIZE;++c){
+        if (CPU_ISSET(c,&allowed))
+          cpus.push_back(c);
+      }
+      if (k<1) k=1;
+      nodes.resize(k);
+      for (size_t i=0;i<cpus.size();++i)
+        nodes[i*k/cpus.size()].push_back(cpus[i]);
+      return;
+    }
+    for (int n=0;n<256;++n){
+      char fname[64];
+      sprintf(fname,"/sys/devices/system/node/node%d/cpulist",n);
+      FILE * f=fopen(fname,"r");
+      if (!f)
+        continue;
+      char buf[4096];
+      if (!fgets(buf,sizeof(buf),f))
+        buf[0]=0;
+      fclose(f);
+      vector<int> cpus;
+      // parse a list like 0-19,40-59
+      for (char * ptr=buf;*ptr;){
+        if (*ptr<'0' || *ptr>'9'){
+          ++ptr;
+          continue;
+        }
+        int a=int(strtol(ptr,&ptr,10)),b=a;
+        if (*ptr=='-')
+          b=int(strtol(ptr+1,&ptr,10));
+        for (int c=a;c<=b && c<CPU_SETSIZE;++c){
+          if (CPU_ISSET(c,&allowed))
+            cpus.push_back(c);
+        }
+      }
+      if (!cpus.empty())
+        nodes.push_back(cpus);
+    }
+  }
+
+  // CPU masks for the th+1 primes of a batch, each prime uses parallel threads:
+  // a prime goes to the node with the most free CPUs
+  bool gbasis_numa_masks(const vector< vector<int> > & nodes,int nprimes,int parallel,vector<cpu_set_t> & masks){
+    if (nodes.size()<2 || nprimes<2)
+      return false;
+    masks.resize(nprimes);
+    vector<int> used(nodes.size());
+    for (int t=0;t<nprimes;++t){
+      int best=0;
+      for (int n=1;n<int(nodes.size());++n){
+        if (int(nodes[n].size())-used[n]>int(nodes[best].size())-used[best])
+          best=n;
+      }
+      used[best] += parallel;
+      CPU_ZERO(&masks[t]);
+      for (size_t c=0;c<nodes[best].size();++c)
+        CPU_SET(nodes[best][c],&masks[t]);
+    }
+    return true;
+  }
+#endif
+
+  longlong gbasis_rss(){ return gbasis_proc_kb("/proc/self/status","VmRSS:"); }
+  longlong gbasis_hwm(){ return gbasis_proc_kb("/proc/self/status","VmHWM:"); }
+  longlong gbasis_memavailable(){ return gbasis_proc_kb("/proc/meminfo","MemAvailable:"); }
+  // peak resident memory before the resets of VmHWM, in the units of memory_usage
+  // (getrusage ru_maxrss is reset too on Linux)
+  longlong gbasis_peak_saved=0;
+  // reset VmHWM to the current resident memory
+  bool gbasis_reset_hwm(){
+#ifdef __linux__
+    longlong hwm=gbasis_hwm()/1024*1000;
+    if (hwm>gbasis_peak_saved)
+      gbasis_peak_saved=hwm;
+    FILE * f=fopen("/proc/self/clear_refs","w");
+    if (!f) return false;
+    bool ok=fputs("5",f)>=0;
+    fclose(f);
+    return ok;
+#else
+    return false;
+#endif
+  }
 
   longlong memory_usage(){
 #if defined HAVE_SYS_RESOURCE_H && !defined NSPIRE && !defined NSPIRE_NEWLIB
@@ -196,7 +322,7 @@ namespace giac {
 #ifdef __APPLE__
     return r_usage.ru_maxrss;
 #else
-    return r_usage.ru_maxrss*1000;
+    return giacmax(longlong(r_usage.ru_maxrss)*1000,gbasis_peak_saved);
 #endif
 #endif
     return -1;
@@ -7768,8 +7894,271 @@ This will be performed only in case of success (i.e. the leading will be reduced
     }
   }
 
-  // lower reduction (row echelon form, pivots normalized to 1)
-  // same interface as smallmodrref for the arguments used by zf4denselinalg
+  // dense reduction mod p (p<2^62): a row is reduced in an int128_t buffer by
+  // pivot rows (normalized to 1, entries in [0,p)) taken in increasing column
+  // order, 1 multiplication per coefficient, reduction mod p every
+  // gbasis_llprimes_lazy(p) pivot rows. Rows are independent, therefore the work
+  // is shared between threads by blocks of rows.
+  // piv: (column,row index) of the pivot rows, sorted by increasing column
+
+  // reduce row N[i] by the pivots piv[k0..k1), w is a work buffer of size cmax
+  void ll_reduce_row(vector< vector<longlong> > & N,int i,const vector< pair<int,int> > & piv,int k0,int k1,int cmax,longlong p,int128_t * w){
+    vector<longlong> & row=N[i];
+    if (row.empty())
+      return;
+    longlong * x=&row.front();
+    int k=k0;
+    for (;k<k1;++k){
+      if (x[piv[k].first])
+        break;
+    }
+    if (k==k1)
+      return;
+    int start=piv[k].first;
+    for (int j=start;j<cmax;++j)
+      w[j]=x[j];
+    unsigned lazy=gbasis_llprimes_lazy(p),cnt=0;
+    // pivots are applied by groups of 4: the multipliers are computed one after
+    // the other on the pivot columns, then 1 pass on the row (4x less memory traffic)
+    for (;k<k1;){
+      int g=0,C0=-1;
+      ulonglong cs[4]; const longlong * ys[4]; int cols[4];
+      for (;k<k1 && g<4;++k){
+        int C=piv[k].first;
+        int128_t v=w[C];
+        for (int t=0;t<g;++t)
+          v -= int128_t(cs[t])*ys[t][C];
+        if (v==0)
+          continue;
+        longlong c=ll_mod128(v,p);
+        if (c==0)
+          continue;
+        if (c<0) c+=p;
+        if (g==0) C0=C;
+        cs[g]=c; ys[g]=&N[piv[k].second].front(); cols[g]=C;
+        ++g;
+      }
+      if (g==0)
+        break;
+      cnt += g;
+      if (cnt>=lazy){
+        cnt=g;
+        for (int j=C0+1;j<cmax;++j){
+          if (w[j])
+            w[j]=ll_mod128(w[j],p);
+        }
+      }
+      int j=C0+1;
+      if (g==4){
+        const longlong *y0=ys[0],*y1=ys[1],*y2=ys[2],*y3=ys[3];
+        ulonglong c0=cs[0],c1=cs[1],c2=cs[2],c3=cs[3];
+        for (;j<cmax;++j)
+          w[j] -= uint128_t(c0)*ulonglong(y0[j])+uint128_t(c1)*ulonglong(y1[j])+uint128_t(c2)*ulonglong(y2[j])+uint128_t(c3)*ulonglong(y3[j]);
+      }
+      else {
+        for (int t=0;t<g;++t){
+          const longlong * y=ys[t];
+          ulonglong c=cs[t];
+          for (j=cols[t]+1;j<cmax;++j)
+            w[j] -= uint128_t(c)*ulonglong(y[j]);
+        }
+      }
+      for (int t=0;t<g;++t)
+        w[cols[t]]=0;
+    }
+    for (int j=start;j<cmax;++j){
+      longlong r=w[j]?ll_mod128(w[j],p):0;
+      x[j]=r<0?r+p:r;
+    }
+  }
+
+  struct ll_reduce_rows_t {
+    vector< vector<longlong> > * N;
+    int r0,r1;
+    const vector< pair<int,int> > * piv;
+    int k0,k1,cmax;
+    longlong p;
+    int128_t * w; // work buffer of size cmax (not initialized)
+  };
+
+  // rows are reduced by tiles of LL_TILE rows, the pivots by panels of LL_PANEL:
+  // the multipliers of a panel are computed on the pivot columns (small
+  // triangular system), then the tile is updated by the panel column chunk by
+  // column chunk (like a matrix product, each pivot row is read once per tile
+  // instead of once per row, the chunk of the tile stays in L1 cache)
+#define LL_TILE 4
+#define LL_PANEL 64
+#define LL_CHUNK 512
+  void ll_reduce_tile(vector< vector<longlong> > & N,const int * rows,int R,const vector< pair<int,int> > & piv,int k0,int k1,int cmax,longlong p,int128_t * wbuf){
+    int128_t * w[LL_TILE]; longlong * x[LL_TILE];
+    int start=piv[k0].first;
+    for (int i=0;i<R;++i){
+      w[i]=wbuf+size_t(i)*cmax;
+      x[i]=&N[rows[i]].front();
+      for (int j=start;j<cmax;++j)
+        w[i][j]=x[i][j];
+    }
+    unsigned lazy=gbasis_llprimes_lazy(p),cnt=0;
+    ulonglong c[LL_TILE][LL_PANEL];
+    longlong T[LL_PANEL][LL_PANEL]; // T[k][k2]=Y_k2[pc_k], k2<k
+    const longlong * Y[LL_PANEL]; int pc[LL_PANEL];
+    for (int ks=k0;ks<k1;ks+=LL_PANEL){
+      int np=giacmin(LL_PANEL,k1-ks);
+      for (int k=0;k<np;++k){
+        pc[k]=piv[ks+k].first;
+        Y[k]=&N[piv[ks+k].second].front();
+      }
+      for (int k=0;k<np;++k){
+        for (int k2=0;k2<k;++k2)
+          T[k][k2]=Y[k2][pc[k]];
+      }
+      // multipliers
+      bool nonzero=false;
+      for (int i=0;i<R;++i){
+        for (int k=0;k<np;++k){
+          int128_t v=w[i][pc[k]];
+          for (int k2=0;k2<k;++k2)
+            v -= uint128_t(c[i][k2])*ulonglong(T[k][k2]);
+          longlong ck=v==0?0:ll_mod128(v,p);
+          if (ck<0) ck+=p;
+          c[i][k]=ck;
+          if (ck) nonzero=true;
+        }
+      }
+      if (!nonzero)
+        continue;
+      cnt += np;
+      if (cnt>=lazy){
+        cnt=np;
+        for (int i=0;i<R;++i){
+          for (int j=pc[0]+1;j<cmax;++j){
+            if (w[i][j])
+              w[i][j]=ll_mod128(w[i][j],p);
+          }
+        }
+      }
+      // update W -= C*Y for columns > pc[0], by chunks
+      for (int j0=pc[0]+1;j0<cmax;j0+=LL_CHUNK){
+        int j1=giacmin(cmax,j0+LL_CHUNK);
+        int k=0;
+        for (;k+4<=np;k+=4){
+          if (pc[k]>=j1) break;
+          const longlong *y0=Y[k],*y1=Y[k+1],*y2=Y[k+2],*y3=Y[k+3];
+          int jb=giacmax(j0,pc[k]+1);
+          for (int i=0;i<R;++i){
+            ulonglong c0=c[i][k],c1=c[i][k+1],c2=c[i][k+2],c3=c[i][k+3];
+            if ((c0|c1|c2|c3)==0) continue;
+            int128_t * wi=w[i];
+            for (int j=jb;j<j1;++j)
+              wi[j] -= uint128_t(c0)*ulonglong(y0[j])+uint128_t(c1)*ulonglong(y1[j])+uint128_t(c2)*ulonglong(y2[j])+uint128_t(c3)*ulonglong(y3[j]);
+          }
+        }
+        for (;k<np;++k){
+          if (pc[k]>=j1) break;
+          const longlong *y0=Y[k];
+          int jb=giacmax(j0,pc[k]+1);
+          for (int i=0;i<R;++i){
+            ulonglong c0=c[i][k];
+            if (!c0) continue;
+            int128_t * wi=w[i];
+            for (int j=jb;j<j1;++j)
+              wi[j] -= uint128_t(c0)*ulonglong(y0[j]);
+          }
+        }
+      }
+      for (int i=0;i<R;++i){
+        for (int k=0;k<np;++k)
+          w[i][pc[k]]=0;
+      }
+    }
+    for (int i=0;i<R;++i){
+      for (int j=start;j<cmax;++j){
+        longlong r=w[i][j]?ll_mod128(w[i][j],p):0;
+        x[i][j]=r<0?r+p:r;
+      }
+    }
+  }
+
+  void * ll_reduce_rows(void * ptr_){
+    ll_reduce_rows_t * ptr=(ll_reduce_rows_t *) ptr_;
+    if (ptr->r0>=ptr->r1)
+      return ptr;
+    vector< vector<longlong> > & N=*ptr->N;
+    const vector< pair<int,int> > & piv=*ptr->piv;
+    int rows[LL_TILE],R=0;
+    for (int i=ptr->r0;i<ptr->r1;++i){
+      // skip the rows that are 0 on the pivot columns
+      if (N[i].empty())
+        continue;
+      const longlong * x=&N[i].front();
+      int k=ptr->k0;
+      for (;k<ptr->k1;++k){
+        if (x[piv[k].first])
+          break;
+      }
+      if (k==ptr->k1)
+        continue;
+      rows[R]=i;
+      ++R;
+      if (R==LL_TILE){
+        ll_reduce_tile(N,rows,R,piv,ptr->k0,ptr->k1,ptr->cmax,ptr->p,ptr->w);
+        R=0;
+      }
+    }
+    if (R)
+      ll_reduce_tile(N,rows,R,piv,ptr->k0,ptr->k1,ptr->cmax,ptr->p,ptr->w);
+    return ptr;
+  }
+
+  // reduce the rows r0..r1 by piv[k0..k1), with nthreads threads,
+  // wbuf: work buffers allocated once by the caller (nthreads*cmax, not initialized)
+  void ll_reduce_rows(vector< vector<longlong> > & N,int r0,int r1,const vector< pair<int,int> > & piv,int k0,int k1,int cmax,longlong p,int nthreads,int128_t * wbuf){
+    if (r0>=r1 || k0>=k1)
+      return;
+    static int maxth=getenv("GIAC_LLDENSE_THREADS")?atoi(getenv("GIAC_LLDENSE_THREADS")):MAXNTHREADS;
+    if (nthreads>maxth)
+      nthreads=giacmax(1,maxth);
+    if (nthreads>MAXNTHREADS)
+      nthreads=MAXNTHREADS;
+    // at least about 1e5 coefficients operations by thread
+    double work=double(r1-r0)*(k1-k0)*(cmax-piv[k0].first);
+    if (work<2e5*nthreads)
+      nthreads=giacmax(1,int(work/2e5));
+    if (nthreads>r1-r0)
+      nthreads=r1-r0;
+    ll_reduce_rows_t param[MAXNTHREADS];
+    for (int j=0;j<nthreads;++j){
+      ll_reduce_rows_t tmp={&N,r0+int((longlong(r1-r0)*j)/nthreads),r0+int((longlong(r1-r0)*(j+1))/nthreads),&piv,k0,k1,cmax,p,wbuf+size_t(j)*LL_TILE*cmax};
+      param[j]=tmp;
+    }
+#ifdef HAVE_LIBPTHREAD
+    pthread_t tab[MAXNTHREADS];
+    bool created[MAXNTHREADS];
+    for (int j=0;j<nthreads-1;++j)
+      created[j]=pthread_create(&tab[j],(pthread_attr_t *) NULL,ll_reduce_rows,(void *) &param[j])==0;
+    for (int j=0;j<nthreads-1;++j){
+      if (!created[j])
+        ll_reduce_rows((void *)&param[j]);
+    }
+    ll_reduce_rows((void *)&param[nthreads-1]);
+    for (int j=0;j<nthreads-1;++j){
+      if (created[j]){
+        void * ptr_=0;
+        pthread_join(tab[j],&ptr_);
+      }
+    }
+#else
+    for (int j=0;j<nthreads;++j)
+      ll_reduce_rows((void *)&param[j]);
+#endif
+  }
+
+  // lower reduction (row echelon form, pivots normalized to 1, entries in [0,p))
+  // same interface as smallmodrref for the arguments used by zf4denselinalg.
+  // Rows are reduced by blocks: first by the pivots of the previous blocks (in
+  // parallel), then one after the other by the pivots of the current block.
+  // The result does not depend on the number of threads. At the end, the
+  // pivot rows are sorted by increasing pivot column, followed by the 0 rows.
   void smallmodrref(int nthreads,vector< vector<longlong> > & N,vecteur & pivots,vector<int> & permutation,vector<int> & maxrankcols,longlong & idet,int l, int lmax, int c,int cmax,int fullreduction,int dont_swap_below,longlong modulo,int rref_or_det_or_lu,bool reset,smallmodrref_temp_t * workptr,bool allow_block,int carac){
     if (reset){
       idet=1;
@@ -7779,82 +8168,127 @@ This will be performed only in case of success (i.e. the leading will be reduced
       for (int i=0;i<lmax;++i)
 	permutation.push_back(i);
     }
-    ulonglong p=modulo;
-    for (int i=l;i<lmax;++i){
-      vector<longlong> & Ni=N[i];
-      for (int j=0;j<int(Ni.size());++j){
-	longlong x=Ni[j]%modulo;
-	Ni[j]=x<0?x+modulo:x;
+    longlong p=modulo;
+    vector< pair<int,int> > piv,newpiv; // (column,row)
+    if (nthreads<1) nthreads=1;
+    if (nthreads>MAXNTHREADS) nthreads=MAXNTHREADS;
+    // work buffers allocated once (no initialization needed), the main thread uses the first one
+    int128_t * wbuf=new int128_t[size_t(nthreads)*LL_TILE*cmax+1];
+    int128_t * w=wbuf;
+    // block size: enough rows for every thread in the parallel part, few rows
+    // for the sequential part (reduction by the pivots of the block)
+    const int B=nthreads>1?giacmax(32,giacmin(256,8*nthreads)):256;
+    for (int i0=l;i0<lmax;i0+=B){
+      int i1=giacmin(lmax,i0+B);
+      // reduction by the pivots of the previous blocks
+      ll_reduce_rows(N,i0,i1,piv,0,int(piv.size()),cmax,p,nthreads,wbuf);
+      // reduction by the pivots of this block
+      newpiv.clear();
+      for (int i=i0;i<i1;++i){
+        vector<longlong> & row=N[i];
+        if (row.empty())
+          continue;
+        if (!newpiv.empty())
+          ll_reduce_row(N,i,newpiv,0,int(newpiv.size()),cmax,p,w);
+        longlong * x=&row.front();
+        int C=c;
+        for (;C<cmax;++C){
+          longlong t=x[C]%p;
+          if (t<0) t+=p;
+          x[C]=t;
+          if (t)
+            break;
+        }
+        if (C==cmax)
+          continue; // 0 row
+        for (int j=C+1;j<cmax;++j){
+          longlong t=x[j]%p;
+          x[j]=t<0?t+p:t;
+        }
+        if (x[C]!=1){
+          longlong inv=invmod(x[C],p);
+          if (inv<0) inv+=p;
+          ll_rowmul(x,C,cmax,inv,p);
+          x[C]=1;
+        }
+        pair<int,int> pc(C,i);
+        newpiv.insert(lower_bound(newpiv.begin(),newpiv.end(),pc),pc);
+        piv.insert(lower_bound(piv.begin(),piv.end(),pc),pc);
       }
     }
-    int L=l;
-    for (int C=c;C<cmax && L<lmax;++C){
-      int r;
-      for (r=L;r<lmax;++r){
-	if (!N[r].empty() && N[r][C])
-	  break;
+    delete [] wbuf;
+    // pivot rows sorted by column, then the 0 rows
+    int n=lmax-l,r=int(piv.size());
+    vector<char> ispiv(n,0);
+    vector<int> order; order.reserve(n);
+    for (int k=0;k<r;++k){
+      order.push_back(piv[k].second);
+      ispiv[piv[k].second-l]=1;
+      pivots.push_back(piv[k].first);
+    }
+    for (int i=l;i<lmax;++i){
+      if (!ispiv[i-l]){
+        order.push_back(i);
+        // a 0 row
+        vector<longlong> & row=N[i];
+        for (size_t j=0;j<row.size();++j)
+          row[j]=0;
       }
-      if (r==lmax)
-	continue;
-      if (r!=L){
-	swap(N[r],N[L]);
-	swap(permutation[r],permutation[L]);
-	idet=-idet;
-      }
-      longlong * y=&N[L].front();
-      if (y[C]!=1){
-	longlong inv=invmod(y[C],modulo);
-	if (inv<0) inv+=modulo;
-	ll_rowmul(y,C,cmax,inv,p);
-      }
-      y[C]=1;
-      for (int i=L+1;i<lmax;++i){
-	if (N[i].empty())
-	  continue;
-	longlong * x=&N[i].front();
-	longlong xc=x[C];
-	if (!xc)
-	  continue;
-	x[C]=0;
-	ll_rowsub(x,y,C+1,cmax,xc,p);
-      }
-      pivots.push_back(C);
-      ++L;
-    }  }
+    }
+    vector< vector<longlong> > tmp(n);
+    vector<int> perm(n);
+    for (int k=0;k<n;++k){
+      tmp[k].swap(N[order[k]]);
+      perm[k]=permutation[order[k]];
+    }
+    for (int k=0;k<n;++k){
+      N[l+k].swap(tmp[k]);
+      permutation[l+k]=perm[k];
+    }
+    if (r<n)
+      idet=0;
+  }
 
-  // upper reduction of a row echelon form with pivots normalized to 1
-  void smallmodrref_upper(vector< vector<longlong> > & N,int l,int lmax,int c,int cmax,longlong modulo){
-    ulonglong p=modulo;
-    vector<int> pivcol(lmax,-1);
+  // upper reduction of a row echelon form with pivots normalized to 1 (rows
+  // sorted by pivot column), by blocks of pivot rows from the bottom: the rows
+  // of a block are reduced one after the other, then all the rows above the block
+  // are reduced by the block (in parallel)
+  void thread_smallmodrref_upper(vector< vector<longlong> > & N,int l,int lmax,int c,int cmax,longlong modulo,int parallel){
+    vector< pair<int,int> > piv;
     for (int i=l;i<lmax;++i){
       if (N[i].empty())
 	continue;
-      for (int j=c;j<cmax;++j){
-	if (N[i][j]){
-	  pivcol[i]=j;
+      const longlong * x=&N[i].front();
+      int j=c;
+      for (;j<cmax;++j){
+	if (x[j])
 	  break;
-	}
       }
+      if (j<cmax)
+        piv.push_back(pair<int,int>(j,i));
     }
-    for (int k=lmax-1;k>=l;--k){
-      int C=pivcol[k];
-      if (C<0)
-	continue;
-      const longlong * y=&N[k].front();
-      for (int i=l;i<k;++i){
-	if (N[i].empty())
-	  continue;
-	longlong * x=&N[i].front();
-	longlong xc=x[C];
-	if (!xc)
-	  continue;
-	x[C]=0;
-	ll_rowsub(x,y,C+1,cmax,xc,p);
+    int r=int(piv.size());
+    if (r==0)
+      return;
+    if (parallel<1) parallel=1;
+    if (parallel>MAXNTHREADS) parallel=MAXNTHREADS;
+    int128_t * wbuf=new int128_t[size_t(parallel)*LL_TILE*cmax+1];
+    const int B=64;
+    for (int b=r;b>0;){
+      int a=giacmax(0,b-B);
+      for (int k=b-2;k>=a;--k)
+        ll_reduce_row(N,piv[k].second,piv,k+1,b,cmax,modulo,wbuf);
+      if (a>0){
+        // rows above the block, piv[0..a) are rows l..piv[a].second
+        ll_reduce_rows(N,l,piv[a].second,piv,a,b,cmax,modulo,parallel,wbuf);
       }
+      b=a;
     }
+    delete [] wbuf;
   }
-  void thread_smallmodrref_upper(vector< vector<longlong> > & N,int l,int lmax,int c,int cmax,longlong modulo,int parallel){
-    smallmodrref_upper(N,l,lmax,c,cmax,modulo);
+
+  void smallmodrref_upper(vector< vector<longlong> > & N,int l,int lmax,int c,int cmax,longlong modulo){
+    thread_smallmodrref_upper(N,l,lmax,c,cmax,modulo,1);
   }
 
   // g mod m in [0,m), g integer or fraction, returns false if not defined
@@ -14463,9 +14897,9 @@ template<class tdeg_t,class modint_t,class modint_t2>
 	if (debug_infolevel>1)
 	  CERR << CLOCK()*1e-6 << " rref_upper " << '\n';
 	int Ksize=int(K.size());
-	if (//1
-	    usedcount<=2*Ksize 
-	    || parallel==1 || Ksize<50
+	if (sizeof(modint_t)!=sizeof(longlong) && // the longlong version decides itself
+	    (usedcount<=2*Ksize 
+	     || parallel==1 || Ksize<50)
 	    )
 	  smallmodrref_upper(K,0,Ksize,0,usedcount,env);
 	else { 
@@ -18705,6 +19139,34 @@ void G_idn(vector<unsigned> & G,size_t s){
     int recon_n2=-1,recon_n1=-1,recon_n0=-1,recon_added=0,recon_count=0,gbasis_size=-1,jpos_start=-1; // reconstr. gbasis element number history
     double augmentgbasis=gbasis_reinject_ratio,prevreconpart=1.0,time1strun=-1.0,time2ndrun=-1.0; current_orig=res; current_gbasis=res;
     int primecount=0;
+    // automatic number of simultaneous primes: memory budget, memory of one prime
+    // run measured on the previous batch (peak resident memory - memory before)
+    longlong mem_budget=0,mem_perprime=0,mem_before=0; int mem_sp=0; bool mem_replay=false;
+#ifdef GBASIS_NUMA
+    // threads of a prime on the same NUMA node
+    vector< vector<int> > numa_nodes;
+    vector<cpu_set_t> numa_masks;
+    cpu_set_t numa_mainmask;
+    bool numa_pin=false;
+    if (gbasis_numa && nthreads>1){
+      gbasis_numa_nodes(numa_nodes);
+      if (numa_nodes.size()>1 && pthread_getaffinity_np(pthread_self(),sizeof(numa_mainmask),&numa_mainmask)==0){
+        if (debug_infolevel){
+          CERR << "// " << numa_nodes.size() << " NUMA nodes, the threads of a prime will run on the same node:";
+          for (size_t n=0;n<numa_nodes.size();++n)
+            CERR << " " << numa_nodes[n].size();
+          CERR << " CPUs\n";
+        }
+      }
+      else
+        numa_nodes.clear();
+    }
+#endif
+    if (gbasis_simult_auto && nthreads>1){
+      longlong rss=gbasis_rss(),avail=gbasis_memavailable();
+      if (rss>0 && avail>0)
+        mem_budget=rss+longlong(gbasis_simult_mem*avail);
+    }
     // if the ratio of reconstructed is more than augmentgbasis,
     // we clear info and add reconstruction to the gbasis
     for (int count=0;ok;++count,++recon_count){
@@ -18718,9 +19180,25 @@ void G_idn(vector<unsigned> & G,size_t s){
 	  sp=simult_primes2;
 	if (count>=simult_primes_seuil3)
 	  sp=simult_primes3;
+        if (mem_budget>0 && mem_perprime>0){
+          longlong rss=gbasis_rss();
+          longlong spm=(mem_budget-rss)/mem_perprime;
+          if (spm<1) spm=1;
+          if (spm<sp){
+            if (spm!=mem_sp && (debug_infolevel || spm<giacmin(int(sp),nthreads)))
+              *logptr(contextptr) << "// memory: " << spm << " simultaneous primes instead of " << sp << " (" << mem_perprime/1048576 << "M per prime, " << rss/1048576 << "M used, budget " << mem_budget/1048576 << "M)" << '\n';
+            mem_sp=int(spm);
+            sp=unsigned(spm);
+          }
+        }
 	th=giacmin(nthreads-1,sp-1); // no more than simult_primes 
 	th=giacmin(th,MAXNTHREADS-1);
 	parallel=nthreads/(th+1);
+      }
+      if (mem_budget>0){
+        mem_before=gbasis_rss();
+        if (!gbasis_reset_hwm())
+          mem_budget=0; // no peak measure
       }
       int effth=qlanes*(th+1);
       /* *************************
@@ -18762,13 +19240,35 @@ void G_idn(vector<unsigned> & G,size_t s){
       }
       p_qmodint=prevprime_qmodint(p_qmodint,llcm); 
       pthread_p[th]=p_qmodint; pthread_mod[th]=&resmod;
+#ifdef GBASIS_NUMA
+      numa_pin=gbasis_numa_masks(numa_nodes,th+1,parallel,numa_masks);
+      if (numa_pin && debug_infolevel>1){
+        for (int t=0;t<=int(th);++t)
+          CERR << "// prime " << t << " CPU " << CPU_COUNT(&numa_masks[t]) << " first " << (CPU_ISSET(0,&numa_masks[t])?0:1) << '\n';
+      }
+#endif
       for (unsigned j=0;j<th;++j){      
 	bool res=true;
 	// CERR << "write " << j << " " << p << '\n';
+#ifdef GBASIS_NUMA
+        if (numa_pin){
+          // threads created by this thread inherit its CPU mask
+          pthread_attr_t attr;
+          pthread_attr_init(&attr);
+          pthread_attr_setaffinity_np(&attr,sizeof(cpu_set_t),&numa_masks[j]);
+          res=pthread_create(&tab[j],&attr,thread_gbasis<tdeg_t,qmodint_t,qmodint_t2>,(void *) &gbasis_param[j]);
+          pthread_attr_destroy(&attr);
+        }
+        else
+#endif
 	res=pthread_create(&tab[j],(pthread_attr_t *) NULL,thread_gbasis<tdeg_t,qmodint_t,qmodint_t2>,(void *) &gbasis_param[j]);
 	if (res)
 	  thread_gbasis<tdeg_t,qmodint_t,qmodint_t2>((void *)&gbasis_param[j]);
       }
+#ifdef GBASIS_NUMA
+      if (numa_pin) // main thread computes the last prime of the batch
+        pthread_setaffinity_np(pthread_self(),sizeof(cpu_set_t),&numa_masks[th]);
+#endif
 #else // PTHREAD
       p_qmodint=prevprime_qmodint(p_qmodint,llcm); 
 #endif // PTHREAD
@@ -18845,6 +19345,26 @@ void G_idn(vector<unsigned> & G,size_t s){
 	}
       }
       double t_1=CLOCK()*1e-6;
+#ifdef GBASIS_NUMA
+      if (numa_pin){ // restore the CPU mask of the main thread
+        pthread_setaffinity_np(pthread_self(),sizeof(cpu_set_t),&numa_mainmask);
+        numa_pin=false;
+      }
+#endif
+      if (mem_budget>0){
+        // memory of one prime run, the learning run is used until a replay batch is measured
+        longlong est=(gbasis_hwm()-mem_before)/(th+1);
+        if (est>0){
+          if (count>0){
+            mem_perprime=mem_replay?giacmax(mem_perprime,est):est;
+            mem_replay=true;
+          }
+          else if (!mem_replay)
+            mem_perprime=est;
+        }
+        if (debug_infolevel)
+          CERR << "// memory per prime " << mem_perprime/1048576 << "M, resident " << gbasis_rss()/1048576 << "M\n";
+      }
       if (time1strun<0){
 	time1strun=t_1-t_0;
 	prevreconpart=0.0; // (1.0+res.size())/G.size();
