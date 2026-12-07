@@ -39,10 +39,11 @@ pipeline {
                 sh '''
                   export SVN_REVISION=`git log -1 | grep "\\S" | tail -n 1 | sed "s/.*@\\([0-9]*\\).*/\\1/"`
                   ./gradlew clean publishMavenZipPublicationToMavenRepository -Prevision=$SVN_REVISION'''
-                }
+                
                 script {
                   currentBuild.displayName = "${currentBuild.displayName} (${env.SVN_REVISION})"
                 }
+              }
             }
           }
           post {
