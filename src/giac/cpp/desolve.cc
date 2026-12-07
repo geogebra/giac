@@ -1596,7 +1596,12 @@ namespace giac {
 	}
       }
       gen vx,vy;
-      lv=lidnt(evalf(args,1,contextptr));
+      vecteur lv0=lidnt(args);
+      lv.clear();
+      for (unsigned i=0;i<lv0.size();++i){
+	if (evalf(lv0[i],1,contextptr).type==_IDNT)
+	  lv.push_back(lv0[i]);
+      }
       if (lv.size()==2){
 	vx=lv[0];
 	vy=lv[1];
@@ -1605,7 +1610,15 @@ namespace giac {
 	lv=lidnt(lv);
 	if (lv.size()==1 && vx==lv.front())
 	  swapgen(vx,vy);
-	return _desolve(makesequence(args,vx,vy),contextptr);
+	bool ggb_param=false;
+	if (calc_mode(contextptr)==1){
+	  gen gx,gy;
+	  ggb_varxy(args,gx,gy,contextptr);
+	  if (vy==gy && vx!=gx)
+	    ggb_param=true;
+	}
+	if (!ggb_param && (lv.empty() || equalposcomp(lv,vy)))
+	  return _desolve(makesequence(args,vx,vy),contextptr);
       }
       ggb_varxy(args,vx,vy,contextptr);
       return _desolve(makesequence(args,vx,vy),contextptr);

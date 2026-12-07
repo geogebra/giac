@@ -4364,6 +4364,11 @@ static vecteur densityscale(double xmin,double xmax,double ymin,double ymax,doub
     if (centre.type==_VECT && centre.subtype!=_POINT__VECT){ 
       // conic: return center, 1 focus, 1 point
       vecteur w=*centre._VECTptr;
+      if (calc_mode(contextptr)==1){
+	if (w.size()>=2 && (w[0]==at_ellipse || w[0]==at_hyperbole))
+	  return pnt_attrib(w[1],attributs,contextptr);
+	return undef;
+      }
       for (int i=1;i<w.size();++i)
       w[i]=pnt_attrib(w[i],attributs,contextptr);
       return w;

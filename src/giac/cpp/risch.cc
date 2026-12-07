@@ -61,6 +61,37 @@ namespace giac {
     vv.push_back(ln_exp);
     g=ratnormal(subst(g,vu,vv,true,contextptr));
     v=rlvarx(g,x);
+    if (v.size()>2){
+      gen vs=tsimplify(v,contextptr);
+      if (vs.type==_VECT && vs._VECTptr->size()==v.size()){
+	vecteur vold,vnew;
+	const vecteur & vsv=*vs._VECTptr;
+	for (unsigned i=0;i<v.size();++i){
+	  if (v[i]!=vsv[i]){
+	    vold.push_back(v[i]);
+	    vnew.push_back(vsv[i]);
+	  }
+	}
+	if (!vold.empty()){
+	  gen g2=subst(g,vold,vnew,false,contextptr);
+	  g2=ratnormal(subst(g2,vu,vv,true,contextptr));
+	  vecteur v2=rlvarx(g2,x);
+	  if (v2.size()<v.size()){
+	    bool ok2=true;
+	    for (unsigned i=0;i<v2.size();++i){
+	      if (v2[i]!=x && !v2[i].is_symb_of_sommet(at_exp) && !v2[i].is_symb_of_sommet(at_ln)){
+		ok2=false;
+		break;
+	      }
+	    }
+	    if (ok2){
+	      g=g2;
+	      v=v2;
+	    }
+	  }
+	}
+      }
+    }
     const_iterateur it=v.begin(),itend=v.end();
     for (;it!=itend;++it){
       if (*it==x)
@@ -91,6 +122,32 @@ namespace giac {
       v=v0;
     }
     return true;
+  }
+
+  // Rewrite x-dependent subexpressions (e.g. exp(-x) vs exp(x)) into existing tower variables
+  static void align_with_tower(gen & expr,const identificateur & x,const vecteur & tower,GIAC_CONTEXT){
+    vecteur xv=lvarx(expr,x);
+    bool has_extra=false;
+    for (unsigned i=0;i<xv.size();++i){
+      if (!equalposcomp(tower,xv[i])){
+	has_extra=true;
+	break;
+      }
+    }
+    if (!has_extra)
+      return;
+    vecteur dYl(tower);
+    lvar(expr,dYl);
+    vecteur tmpv(tower);
+    tmpv.push_back(expr);
+    gen tmps=tsimplify(tmpv,contextptr);
+    if (tmps.type==_VECT && tmps._VECTptr->size()==tmpv.size()){
+      gen expr2=tmps._VECTptr->back();
+      vecteur dYl2(tower);
+      lvar(expr2,dYl2);
+      if (dYl2.size()<dYl.size())
+	expr=expr2;
+    }
   }
 
   // Compute the derivative of a poly or fraction
@@ -137,7 +194,7 @@ namespace giac {
     vector<int> i=transposition(0,1,s+1);
     p1.reorder(i);
     // Change sign of p1 if first coeff is negative
-    if (is_positive(-p1.coord.front().value,context0)) // ok
+    if (!p1.coord.empty() && is_positive(-p1.coord.front().value,context0)) // ok
       p1=-p1;
     p2.reorder(i);
     polynome pres=Tresultant<gen>(p1,p2),pcontent(s);
@@ -195,7 +252,16 @@ namespace giac {
   }
 
   static bool spde_x(const polynome & S0,const polynome & R0,const polynome & T0,const vecteur & vdiff,polynome & N1,polynome & N2){ // Solve S*N+R*N'=T, R constant poly
+    if (T0.coord.empty()){
+      N1=T0;
+      N2=gen2poly(plus_one,T0.dim);
+      return true;
+    }
+    if (S0.coord.empty())
+      return false;
     gen con=gcd(Tcontent(S0),gcd(Tcontent(R0),Tcontent(T0)));
+    if (is_zero(con))
+      return false;
     polynome S(S0/con),R(R0/con),T(T0/con);
     int s=T.dim;
     if (T.coord.empty()){
@@ -217,12 +283,12 @@ namespace giac {
     fraction quo_a=fraction(quo,a).normal();
     // fraction dN(diff(quo,vdiff)/a-(diff(a,vdiff)*quo)/(a*a));
     fraction tmp1(diff(quo,vdiff));
-    tmp1.den=a*tmp1.den;
+    tmp1.den=gen(a)*tmp1.den;
     fraction tmp2(diff(a,vdiff));
     if (is_undef(tmp1.num) || is_undef(tmp2.num))
       return false;
-    tmp2.num=tmp2.num*quo;
-    tmp2.den=tmp2.den*a*a;
+    tmp2.num=tmp2.num*gen(quo);
+    tmp2.den=tmp2.den*gen(a*a);
     fraction dN((tmp1-tmp2).normal());
     polynome dNnum(R*gen2poly(dN.num,s)),dNden(gen2poly(dN.den,s));
     polynome newT(T*dNden*a-quo*S*dNden-a*dNnum);
@@ -259,7 +325,7 @@ namespace giac {
       fraction dR(diff(R,vdiff)),dV(diff(V,vdiff));
       if (is_undef(dR.num)||is_undef(dV.num))
 	return false;
-      dV.den=dV.den*c;
+      dV.den=dV.den*gen(c);
       fraction tmpfrac=fraction(V,c*c)*diff(c,vdiff);
       if (is_undef(tmpfrac.num))
 	return false;
@@ -274,7 +340,19 @@ namespace giac {
     }
     // degree(R)=0, Final resolution  
     gen Z=v.front();
-    if (Z==x || S.lexsorted_degree()){ // S*N+N'=T
+    if (S.coord.empty()){ // solve R*y'=T -> polynomial part in Z with no new logs
+      vecteur lv1(lv.begin()+1,lv.end());
+      vecteur t=polynome2poly1(T,1);
+      t=*r2sym(t,lv1,contextptr)._VECTptr;
+      gen rr=r2sym(R,lv,contextptr);
+      t=divvecteur(t,rr);
+      gen lncoeff,remains;
+      prim=zero;
+      if (!risch_poly_part(t,0,x,v,plus_one,prim,lncoeff,remains,contextptr))
+	return false;
+      return is_zero(remains) && is_zero(lncoeff);
+    }
+    if (Z==x || S.lexsorted_degree()){ // S*N+R*N'=T
       polynome N1,N2;
       if (!spde_x(S,R,T,vdiff,N1,N2))
 	return false;
@@ -287,10 +365,6 @@ namespace giac {
     t=*r2sym(t,lv1,contextptr)._VECTptr;
     gen rr=r2sym(R,lv,contextptr);
     t=divvecteur(t,rr);
-    if (S.coord.empty()){ // solve y'=T -> polynomial part with 1 less var 
-      gen lncoeff,remains;
-      return risch_poly_part(t,0,x,v1,plus_one,prim,lncoeff,remains,contextptr);
-    }
     // for each power solve a risch de with 1 less var
     if (ydeg<signed(t.size())-1 || Z.type!=_SYMB)
       return false;
@@ -321,6 +395,10 @@ namespace giac {
   // solve y'+f*y=g in rational fraction of v
   // returns true and y or false
   static bool risch_desolve(const gen & f,const gen & g,const identificateur & x,const vecteur & v,gen & y,bool f_is_derivative,GIAC_CONTEXT){
+    if (is_zero(g)){
+      y=zero;
+      return true;
+    }
     gen Z=v.front();
     int s=int(v.size());
     vecteur lv(lvar(v));
@@ -330,6 +408,7 @@ namespace giac {
       vdiff[i]=derive(v[i],x,contextptr);
       if (is_undef(vdiff[i]))
 	return false;
+      align_with_tower(vdiff[i],x,v,contextptr);
     }
     lvar(vdiff,lv);
     lvar(f,lv);
@@ -347,6 +426,8 @@ namespace giac {
     // compute denominator of y
     fraction gg(sym2r(g,lv,contextptr));
     polynome gden(gen2poly(gg.den,ss)),gnum(gen2poly(gg.num,ss));
+    if (fden.coord.empty() || gden.coord.empty())
+      return false;
     polynome gdenred(gden);
     if (Z.is_symb_of_sommet(at_exp)){
       // if Z is an exp, eliminate it in fden/gden and compute Z in D
@@ -357,65 +438,80 @@ namespace giac {
       ii[0]=-gdenv;
       gdenred=gdenred.shift(ii);
       int alpha=0,beta=fnumv-fdenv,gamma=gnumv-gdenv;
+      bool check_exp_val_cancel=false;
       if (gamma<0){
 	alpha=gamma;
 	if (beta<=0){
 	  if (beta!=0)
 	    alpha=giacmin(0,gamma-beta);
-	  else { // possible cancellation case depend of cst coeff of f
-	    vecteur vtmp(polynome2poly1(fnum,1));
-	    gen f0=r2sym(vtmp.back(),lv1,contextptr);
-	    vtmp=polynome2poly1(fdenred,1);
-	    f0=f0/r2sym(vtmp.back(),lv1,contextptr);
-#if 1
-	    gen lnc=ratnormal(-f0/derive(Z._SYMBptr->feuille,x,contextptr),contextptr);
-	    if (lnc.type==_INT_)
-	      alpha=giacmin(lnc.val,alpha);
-#else // old code, seems wrong
-	    gen lnc,prim,remains;
-	    if (in_risch(f0,x,v1,Z._SYMBptr->feuille,prim,lnc,remains,contextptr)&&lnc.type==_INT_)
-	      alpha=giacmin(lnc.val,alpha);
-#endif
-	  }
+	  else
+	    check_exp_val_cancel=true;
 	}
       }
-      if (gamma>=0 && beta==0){
-	// possible cancellation case depend of cst coeff of f
+      else if (beta==0)
+	check_exp_val_cancel=true;
+      if (check_exp_val_cancel && !fnum.coord.empty() && !fdenred.coord.empty()){
+	// possible cancellation case depends on cst coeff of f: -f0 = y_alpha'/y_alpha + alpha*z'
 	vecteur vtmp(polynome2poly1(fnum,1));
 	gen f0=r2sym(vtmp.back(),lv1,contextptr);
 	vtmp=polynome2poly1(fdenred,1);
 	f0=f0/r2sym(vtmp.back(),lv1,contextptr);
-	gen lnc=ratnormal(-f0/derive(Z._SYMBptr->feuille,x,contextptr),contextptr);
-	if (lnc.type==_INT_)
-	  alpha=giacmin(lnc.val,alpha);
+	gen dz=derive(Z._SYMBptr->feuille,x,contextptr);
+	if (!is_undef(dz) && !is_zero(dz)){
+	  gen lnc=ratnormal(-f0/dz,contextptr);
+	  if (lnc.type==_INT_)
+	    alpha=giacmin(lnc.val,alpha);
+	  else if (!v1.empty()){
+	    gen prim,lnc2,remains;
+	    if (in_risch(-f0,x,v1,zero,prim,lnc2,remains,contextptr) && is_zero(remains)){
+	      gen W=tsimplify(exp(prim,contextptr),contextptr);
+	      vecteur lv2(lv);
+	      lvar(W,lv2);
+	      if (lv2!=lv){
+		W=tsimplify(_texpand(W,contextptr),contextptr);
+		lv2=lv;
+		lvar(W,lv2);
+	      }
+	      if (lv2==lv){
+		fraction Wf(sym2r(W,lv,contextptr));
+		polynome Wn(gen2poly(Wf.num,ss)),Wd(gen2poly(Wf.den,ss));
+		if (!Wn.coord.empty() && !Wd.coord.empty()){
+		  int n=Wn.lexsorted_degree()-Wd.lexsorted_degree();
+		  alpha=giacmin(n,alpha);
+		}
+	      }
+	    }
+	  }
+	}
       }
       D=polynome(monomial<gen>(plus_one,-alpha,1,ss)); // Z^(-alpha)
     }
-    if (!f_is_derivative){
-      // Equation y'+fnum/fdenred *y=gnum/gdenred
-      // Fixme: eliminate residues in fden -> new fdenred
-      // Find degree 1 factors of fdenred, fdenred=f1*f1cofact
+    polynome D_res(gen2poly(plus_one,ss));
+    if (!fdenred.coord.empty()){
+      // Equation y'+fnum/fden *y=gnum/gden
+      // Find simple (mult 1) factors of fdenred, fden=f1*f1cofact
       // write fnum/(f1*f1cofact)=1/c*(N1/f1cofact+N2/f1)
       polynome tmpy(fdenred.derivative()),tmpw(fdenred);
       polynome tmpc(simplify(tmpy,tmpw));
       tmpy=tmpy-tmpw.derivative();
       polynome f1=simplify(tmpw,tmpy);
-      if (f1.lexsorted_degree()){ /// FIXME
-	polynome f1cofact(fdenred/f1);
+      if (f1.lexsorted_degree()){
+	polynome f1c(Tlgcd(f1));
+	if (!f1c.coord.empty())
+	  f1=f1/f1c;
+	polynome f1cofact(fden/f1);
 	polynome N1(ss),N2(ss),c(ss);
 	Tabcuv<gen>(f1,f1cofact,fnum,N1,N2,c);
         // c*fnum=f1*N1+f1cofact*N2
-        // fnum/fdenred=1/c*(N2/f1+N1/f1cofact)
+        // fnum/fden=1/c*(N2/f1+N1/f1cofact)
 	// find resultant_Z(N2-t f1' , f1)
 	polynome p1(ss);
 	polynome pres=rothstein_trager_resultant(N2,f1,vdiff,p1,contextptr);
-	// for each negative integer root of pres, multiply D
-	// find linear factors of pres -> FIXME does not work
+	// for each positive integer residue of f at f1, multiply D_res by p^residue
 	factorization vden;
 	gen extra_div=1;
 	factor(pres,N1,vden,false,false,false,1,extra_div);
 	factorization::const_iterator f_it=vden.begin(),f_itend=vden.end();
-	// bool ok=true;
 	for (;f_it!=f_itend;++f_it){
 	  int deg=f_it->fact.lexsorted_degree();
 	  if (deg!=1)
@@ -425,19 +521,21 @@ namespace giac {
 	  gen root=-r2sym(vtmp.back()/vtmp.front(),lv1,contextptr);
           gen cg=r2sym(c,lv,contextptr);
           gen residue=ratnormal(root/cg,contextptr);
-	  if (residue.type==_INT_ && residue.val<0){
+	  if (residue.type==_INT_ && residue.val>0){
 	    identificateur t(" t");
 	    gen tmp1=r2sym(p1,mergevecteur(vecteur(1,t),lv),contextptr);
 	    tmp1=subst(tmp1,t,root,false,contextptr);
 	    polynome p1subst(gen2poly(sym2r(tmp1,lv,contextptr),ss));
 	    p1subst=gcd(p1subst,f1);
-	    D=D*pow(p1subst,-residue.val);
+	    if (p1subst.lexsorted_degree())
+	      D_res=D_res*pow(p1subst,residue.val);
 	  }
 	}
       }
     }
     polynome c(gcd(fdenred,gdenred));
-    D=D*gcd(gdenred,gdenred.derivative())/gcd(c,c.derivative());
+    polynome D_g(gcd(gdenred,gdenred.derivative())/gcd(c,c.derivative()));
+    D=D*(D_res/gcd(D_res,D_g))*D_g;
     // y'+f*y=g -> let y=Y/D, y'+f*y=Y'/D+Y*(-D'/D^2+f/D)=(D*Y'+(f*D-D'))/D^2
     // new equation is R*Y'+S*Y=T, compute R=D,S=f*D-D',T=g*D^2
     fraction dD(diff(D,vdiff));
@@ -450,13 +548,13 @@ namespace giac {
     polynome R(D*lcmdeno),S(fnum*(lcmdeno/fden)*D-dDnum*(lcmdeno/dDden)),T(D*D*gnum*(lcmdeno/gden));
     if (!rischde_simplify(R,S,T))
       return false;
-    int rd=R.lexsorted_degree();
-    int sd=S.lexsorted_degree();
-    int td=T.lexsorted_degree();
+    int rd=R.coord.empty()?-1:R.lexsorted_degree();
+    int sd=S.coord.empty()?-1:S.lexsorted_degree();
+    int td=T.coord.empty()?-1:T.lexsorted_degree();
     polynome Rr(Tfirstcoeff<gen>(R)),Ss(Tfirstcoeff<gen>(S));
     // compute max possible degree of y: it depends on Z type
     int ydeg=td-sd;
-    if (ydeg==0){ // y might be a constant
+    if (ydeg==0 && !S.coord.empty() && !T.coord.empty()){ // y might be a constant
       polynome Tt(Tfirstcoeff<gen>(T));
       polynome chk=Ss*T-Tt*S;
       if (chk.coord.empty()){
@@ -470,9 +568,9 @@ namespace giac {
     gen expshift=plus_one; // multiplicative change of variable
     if (Z==x){
       ydeg=td-giacmax(rd-1,sd);
-      if (rd-1==sd){ // test whether S_s/R_r is an integer
-	gen n=Ss.coord.front().value/Rr.coord.front().value;
-	if (n.type==_INT_ && n.val>ydeg && (Ss-n*Rr).coord.empty())
+      if (rd-1==sd && !Rr.coord.empty() && !Ss.coord.empty()){ // test whether -S_s/R_r is a positive integer
+	gen n=-Ss.coord.front().value/Rr.coord.front().value;
+	if (n.type==_INT_ && n.val>ydeg && (Ss+n*Rr).coord.empty())
 	  ydeg=giacmax(ydeg,n.val);
       }
     }
@@ -480,31 +578,77 @@ namespace giac {
       if (Z.type!=_SYMB)
 	return false;
       gen z=Z._SYMBptr->feuille;
-      ydeg=td-giacmax(rd,sd);
       if (Z.is_symb_of_sommet(at_exp)){
-	if (rd==sd){ // test whether int S_s/R_r is elementary with n*z coeff
-	  gen lnc,prim,remains,tmp=r2sym(Rr,lv,contextptr)/r2sym(Ss,lv,contextptr);
-	  if (in_risch(tmp,x,v1,z,prim,lnc,remains,contextptr)&&lnc.type==_INT_)
-	    ydeg=giacmax(lnc.val,ydeg);
+	ydeg=td-giacmax(rd,sd);
+	if (rd==sd && !Rr.coord.empty() && !Ss.coord.empty()){ // test whether -S_s/R_r = y_n'/y_n + n*z'
+	  gen dz=derive(z,x,contextptr);
+	  gen ratio=ratnormal(-r2sym(Ss,lv,contextptr)/r2sym(Rr,lv,contextptr),contextptr);
+	  if (!is_undef(dz) && !is_zero(dz)){
+	    gen ncst=ratnormal(ratio/dz,contextptr);
+	    if (ncst.type==_INT_)
+	      ydeg=giacmax(ncst.val,ydeg);
+	    else if (!v1.empty()){
+	      gen lnc,prim,remains;
+	      if (in_risch(ratio,x,v1,zero,prim,lnc,remains,contextptr) && is_zero(remains)){
+		gen W=tsimplify(exp(prim,contextptr),contextptr);
+		vecteur lv2(lv);
+		lvar(W,lv2);
+		if (lv2!=lv){
+		  W=tsimplify(_texpand(W,contextptr),contextptr);
+		  lv2=lv;
+		  lvar(W,lv2);
+		}
+		if (lv2==lv){
+		  fraction Wf(sym2r(W,lv,contextptr));
+		  polynome Wn(gen2poly(Wf.num,ss)),Wd(gen2poly(Wf.den,ss));
+		  if (!Wn.coord.empty() && !Wd.coord.empty()){
+		    int n=Wn.lexsorted_degree()-Wd.lexsorted_degree();
+		    ydeg=giacmax(n,ydeg);
+		  }
+		}
+	      }
+	    }
+	  }
 	}
       }
       else {
-	if (rd==sd+1){
-	  gen lnc,prim,remains,tmp=r2sym(Rr,lv,contextptr)/r2sym(Ss,lv,contextptr);
-	  // test whether int S_s/R_r is elementary with exp also elementary
-	  if (in_risch(tmp,x,v1,plus_one,prim,lnc,remains,contextptr)){
+	// Z = ln(z): when rd == sd, test whether -S_s/R_r = u'/u for u in K(v1)
+	if (rd==sd && !Rr.coord.empty() && !Ss.coord.empty() && !v1.empty()){
+	  gen lnc,prim,remains,tmp=ratnormal(-r2sym(Ss,lv,contextptr)/r2sym(Rr,lv,contextptr),contextptr);
+	  if (in_risch(tmp,x,v1,zero,prim,lnc,remains,contextptr) && is_zero(remains)){
 	    prim=tsimplify(exp(prim,contextptr),contextptr);
 	    vecteur lv2(lv);
 	    lvar(prim,lv2);
-	    if (lv2==lv){ // the exp is elementary, change variables
+	    if (lv2==lv){ // the exp is in K(v1), change variables Y = prim * Y_tilde
 	      expshift=prim;
 	      fraction expshiftf(sym2r(prim,lv,contextptr));
 	      polynome expnum(gen2poly(expshiftf.num,ss)),expden(gen2poly(expshiftf.den,ss));
-	      R=R*Rr*expden;
-	      S=(S*Rr-R*Ss)*expden;
-	      // sd=S.lexsorted_degree();
-	      T=(T*Rr)*expnum;
+	      polynome Rold(R);
+	      R=Rold*Rr*expnum;
+	      S=(S*Rr-Rold*Ss)*expnum;
+	      T=T*Rr*expden;
+	      if (!rischde_simplify(R,S,T))
+		return false;
+	      rd=R.coord.empty()?-1:R.lexsorted_degree();
+	      sd=S.coord.empty()?-1:S.lexsorted_degree();
+	      td=T.coord.empty()?-1:T.lexsorted_degree();
+	      Rr=Tfirstcoeff<gen>(R);
+	      Ss=Tfirstcoeff<gen>(S);
 	    }
+	  }
+	}
+	// Bronstein Thm 6.2.1: if rd > sd, deg(Y) <= td - rd + 1;
+	// if rd == sd + 1, also check constant-leading-coeff cancellation n = -S_s / (R_r * Z')
+	if (rd>sd)
+	  ydeg=td-rd+1;
+	else
+	  ydeg=td-sd;
+	if (rd==sd+1 && !Rr.coord.empty() && !Ss.coord.empty()){
+	  gen dZ=derive(Z,x,contextptr);
+	  if (!is_undef(dZ) && !is_zero(dZ)){
+	    gen ncst=ratnormal(-r2sym(Ss,lv,contextptr)/(r2sym(Rr,lv,contextptr)*dZ),contextptr);
+	    if (ncst.type==_INT_ && ncst.val>ydeg)
+	      ydeg=ncst.val;
 	  }
 	}
       }
@@ -598,6 +742,8 @@ namespace giac {
     if (r_num.type==_EXT)
       return false;
     polynome den(gen2poly(r_den,s)),num(gen2poly(r_num,s));
+    if (den.coord.empty())
+      return false;
     polynome p_content(lgcd(den));
     // Square-free factorization
     factorization vden(sqff(den/p_content)); 
@@ -632,12 +778,13 @@ namespace giac {
       factor(tmp.fact,p_content,vden,false,true,true,1,extra_div); // complex+sqrt ok
       factorization::const_iterator f_it=vden.begin(),f_itend=vden.end();
       gen add_prim;
-      // bool ok=true;
+      bool ok=true;
       for (;f_it!=f_itend;++f_it){
 	int deg=f_it->fact.lexsorted_degree();
 	if (!deg)
 	  continue;
 	if (deg!=1){
+	  ok=false;
 	  remains_to_integrate=remains_to_integrate+expax*r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
 	  break;
 	}
@@ -648,11 +795,13 @@ namespace giac {
 	gen rootd=horner(itden,root);
 	root = r2sym(root,l1,contextptr);
 	if (is_zero(im(root,contextptr)) && is_zero(rea)){
-	  prim += (cos(ima*root,contextptr)+cst_i*sin(ima*root,contextptr))*(r2sym(rootn/rootd,l1,contextptr)*(symbolic(at_Ci,(imaneg?(-ima):ima)*(x-root))+(imaneg?(-cst_i):cst_i)*symbolic(at_Si,(imaneg?(-ima):ima)*(x-root))));
+	  add_prim += (cos(ima*root,contextptr)+cst_i*sin(ima*root,contextptr))*(r2sym(rootn/rootd,l1,contextptr)*(symbolic(at_Ci,(imaneg?(-ima):ima)*(x-root))+(imaneg?(-cst_i):cst_i)*symbolic(at_Si,(imaneg?(-ima):ima)*(x-root))));
 	}
 	else
-	  prim += r2sym(rootn/rootd,l1,contextptr)*exp(a*root,contextptr)*symbolic(at_Ei,a*(x-root));
+	  add_prim += r2sym(rootn/rootd,l1,contextptr)*exp(a*root,contextptr)*symbolic(at_Ei,a*(x-root));
       }
+      if (ok)
+	prim += add_prim;
     }
     return true;
   }
@@ -678,6 +827,7 @@ namespace giac {
       gen dX=ratnormal(derive(X,x,contextptr),contextptr); // diff of log
       if (is_undef(dX))
 	return false;
+      align_with_tower(dX,x,v1,contextptr);
       // log extension
       vecteur eprim(s+1);
       gen lnc,remains;
@@ -690,7 +840,9 @@ namespace giac {
 	eprim[s-1-j]=eprim[s-1-j]+rdiv(lnc,j+1,contextptr);
       }
       gen prim_add;
-      bool ok=in_risch(e[s-1]-eprim[s-1]*dX,x,v1,zero,prim_add,lnc,remains,contextptr);
+      bool ok=in_risch(e[s-1]-eprim[s-1]*dX,x,v1,allowed_lnarg,prim_add,lnc,remains,contextptr);
+      if (!is_zero(allowed_lnarg))
+	lncoeff=lnc;
       prim=prim+prim_add+symb_horner(eprim,X);
       remains_to_integrate=remains_to_integrate+remains;
       return ok;
@@ -704,6 +856,7 @@ namespace giac {
     gen dY=derive(X._SYMBptr->feuille,x,contextptr);
     if (is_undef(dY))
       return false;
+    align_with_tower(dY,x,v1,contextptr);
     for (int j=s-1;j>=0;--j){
       if (j+shift==0){
 	bool ok=in_risch(e[s-1-j],x,v1,allowed_lnarg,prim_add,lncoeff,remains,contextptr);
@@ -752,6 +905,8 @@ namespace giac {
     if (is_undef(diffv) || diffv.type!=_VECT)
       return false;
     vecteur vx=*diffv._VECTptr;
+    for (int i=0;i<vs;++i)
+      align_with_tower(vx[i],x,v,contextptr);
     lvar(vx,l);
     vecteur vl;
     int s=int(l.size());
@@ -771,6 +926,8 @@ namespace giac {
     // Square-free factorization
     // FIXME: if ex[ extension, should always treat pole 0 apart
     factorization vden;
+    if (den.coord.empty())
+      return false;
     int zeromult=den.coord.back().index.front();
     if (zeromult){
       index_t sh(den.dim);
@@ -786,6 +943,7 @@ namespace giac {
     gen ipshift;
     partfrac(num,den,vden,pfdecomp,ipnum,ipden);
     // Hermite/ln reduction and 0 isolation for exp extensions
+    gen rem_frac(zero);
     vector< pf<gen> >::iterator it=pfdecomp.begin();
     vector< pf<gen> >::const_iterator itend=pfdecomp.end();
     for (;it!=itend;++it){
@@ -796,7 +954,8 @@ namespace giac {
 	vecteur tmp=polynome2poly1(it->num,1);
 	tmp=*r2sym(tmp,l1,contextptr)._VECTptr;
 	tmp=divvecteur(tmp,r2sym(it->den.shift(i),l,contextptr));
-	if (!risch_poly_part(tmp,-it->mult,x,v,allowed_lnarg,prim,lncoeff,remains_to_integrate,contextptr) && !is_zero(allowed_lnarg))
+	gen lnc_neg;
+	if (!risch_poly_part(tmp,-it->mult,x,v,is_zero(allowed_lnarg)?zero:plus_one,prim,lnc_neg,remains_to_integrate,contextptr) && !is_zero(allowed_lnarg))
 	  return false;
       }
       else { // Hermite reduce it->num/it->den
@@ -808,13 +967,10 @@ namespace giac {
 	}
 	if (is_zero(tmp.num))
 	  continue;
-	if (!is_zero(allowed_lnarg)){ // if only 1 log allowed
-	  if (pfdecomp.size()>1)
+	if (!is_zero(allowed_lnarg)){ // if at most 1 log allowed
+	  if (is_one(allowed_lnarg))
 	    return false;
-	  // compute u'/u, must be a multiple of it->num/it->den
-	  lncoeff=normal(allowed_lnarg*r2sym(it->num,l,contextptr)/(derive(allowed_lnarg,x,contextptr)*r2sym(it->den,l,contextptr)),contextptr);
-	  if (!is_zero(derive(lncoeff,x,contextptr)))
-	    return false;
+	  rem_frac=rem_frac+r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
 	  continue;
 	}
 	// Logarithmic part: compute resultant of num - t * den
@@ -826,52 +982,156 @@ namespace giac {
 	gen extra_div=1;
 	factor(pres,p_content,vden,false,withsqrt(contextptr),true,1,extra_div);
 	factorization::const_iterator f_it=vden.begin(),f_itend=vden.end();
-	gen add_prim;
+	gen add_prim,add_ipshift;
 	bool ok=true;
 	for (;f_it!=f_itend;++f_it){
 	  int deg=f_it->fact.lexsorted_degree();
 	  if (!deg)
 	    continue;
-	  if (deg!=1){
+	  vecteur roots;
+	  if (deg==1){
+	    vecteur vtmp=polynome2poly1(f_it->fact,1);
+	    roots.push_back(-r2sym(vtmp.back()/vtmp.front(),l1,contextptr));
+	  }
+	  else if (deg==2 && withsqrt(contextptr)){
+	    vecteur vtmp=polynome2poly1(f_it->fact,1);
+	    if (vtmp.size()!=3){
+	      ok=false;
+	      remains_to_integrate=remains_to_integrate+r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
+	      break;
+	    }
+	    gen A=r2sym(vtmp[0],l1,contextptr);
+	    gen B=r2sym(vtmp[1],l1,contextptr);
+	    gen C=r2sym(vtmp[2],l1,contextptr);
+	    gen delta=ratnormal(B*B-4*A*C,contextptr);
+	    if (is_zero(delta))
+	      roots.push_back(ratnormal(-B/(2*A),contextptr));
+	    else {
+	      gen sdelta=sqrt(delta,contextptr);
+	      roots.push_back(ratnormal((-B+sdelta)/(2*A),contextptr));
+	      roots.push_back(ratnormal((-B-sdelta)/(2*A),contextptr));
+	    }
+	  }
+	  else {
 	    ok=false;
 	    remains_to_integrate=remains_to_integrate+r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
 	    break;
 	  }
-	  // extract the root
-	  vecteur vtmp=polynome2poly1(f_it->fact,1);
-	  gen root=-r2sym(vtmp.back()/vtmp.front(),l1,contextptr);
-	  if (!is_zero(derive(root,x,contextptr))){
-	    ok=false;
-	    // remains_to_integrate=remains_to_integrate+r2sym(it->num,l,contextptr)/r2sym(it->den,l,contextptr); 
-	    remains_to_integrate=remains_to_integrate+r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
-	    break;
+	  for (unsigned ri=0;ri<roots.size();++ri){
+	    gen root=roots[ri];
+	    if (is_undef(root) || !is_zero(derive(root,x,contextptr))){
+	      ok=false;
+	      remains_to_integrate=remains_to_integrate+r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
+	      break;
+	    }
+	    identificateur t(" t");
+	    gen tmp1=r2sym(p1,mergevecteur(vecteur(1,t),l),contextptr);
+	    tmp1=subst(tmp1,t,root,false,contextptr);
+	    gen tmparg=_gcd(makevecteur(recursive_normal(tmp1,contextptr),recursive_normal(r2sym(it->fact,l,contextptr),contextptr)),contextptr);
+	    if (deg==2 && (is_undef(tmparg) || is_zero(derive(tmparg,x,contextptr)))){
+	      ok=false;
+	      remains_to_integrate=remains_to_integrate+r2sym(tmp.num,l,contextptr)/r2sym(tmp.den,l,contextptr);
+	      break;
+	    }
+	    add_prim=add_prim+root*ln(tmparg,contextptr);
+	    // If tmparg is of maximal degree, this will change the integral
+	    // part of the fraction by root*_quo(tmparg',tmparg,X)
+	    add_ipshift=add_ipshift-root*_quo(makevecteur(derive(tmparg,x,contextptr),tmparg,recursive_normal(v.front(),contextptr)),contextptr);
+	    if (is_undef(add_ipshift))
+	      return false;
 	  }
-	  identificateur t(" t");
-	  gen tmp1=r2sym(p1,mergevecteur(vecteur(1,t),l),contextptr);
-	  tmp1=subst(tmp1,t,root,false,contextptr);
-	  gen tmparg=_gcd(makevecteur(recursive_normal(tmp1,contextptr),recursive_normal(r2sym(it->fact,l,contextptr),contextptr)),contextptr); 
-	  add_prim=add_prim+root*ln(tmparg,contextptr);
-	  // If tmparg is of maximal degree, this will change the integral
-	  // part of the fraction by root*_quo(tmparg',tmparg,X)
-	  ipshift=ipshift-root*_quo(makevecteur(derive(tmparg,x,contextptr),tmparg,recursive_normal(v.front(),contextptr)),contextptr);
-	  if (is_undef(ipshift))
-	    return false;
+	  if (!ok)
+	    break;
 	}
-	if (ok)
+	if (ok){
 	  prim=prim+add_prim;
+	  ipshift=ipshift+add_ipshift;
+	}
       } // end else case (non 0 pole, ie Hermite reduction)
     } // end for (all denominateurs)
+    gen poly_allowed_lnarg(allowed_lnarg);
+    gen du_poly_sub(zero);
+    bool lnc_found=false;
+    if (!is_zero(allowed_lnarg) && !is_one(allowed_lnarg)){
+      gen du=derive(allowed_lnarg,x,contextptr);
+      if (is_undef(du))
+	return false;
+      gen du_over_u=ratnormal(du/allowed_lnarg,contextptr);
+      gen du_poly(zero),du_proper(zero);
+      if (!is_zero(du_over_u)){
+	vecteur l_u(l);
+	lvar(du_over_u,l_u);
+	gen dur=e2r(du_over_u,l_u,contextptr);
+	gen dun,dud;
+	fxnd(dur,dun,dud);
+	int su=int(l_u.size());
+	polynome p_dun(gen2poly(dun,su)),p_dud(gen2poly(dud,su));
+	if (p_dud.coord.empty())
+	  return false;
+	if (p_dud.lexsorted_degree()==0)
+	  du_poly=du_over_u;
+	else {
+	  polynome q_u(su),r_u(su),a_u(su);
+	  p_dun.TPseudoDivRem(p_dud,q_u,r_u,a_u);
+	  du_poly=r2sym(q_u,l_u,contextptr)/r2sym(a_u,l_u,contextptr);
+	  du_proper=r2sym(r_u,l_u,contextptr)/(r2sym(a_u,l_u,contextptr)*r2sym(p_dud,l_u,contextptr));
+	}
+      }
+      if (!is_zero(rem_frac)){
+	if (is_zero(du_proper))
+	  return false;
+	lncoeff=ratnormal(rem_frac/du_proper,contextptr);
+	if (is_undef(lncoeff) || !is_zero(derive(lncoeff,x,contextptr)))
+	  return false;
+	du_poly_sub=lncoeff*du_poly;
+	poly_allowed_lnarg=plus_one;
+	lnc_found=true;
+      }
+      else if (!is_zero(du_proper) || is_zero(du_over_u)){
+	poly_allowed_lnarg=plus_one;
+      }
+    }
     // ipnum/ipden = the polynomial part -> integrate it
-    simplify(ipnum,ipden);
-    vecteur tmp=polynome2poly1(ipnum,1);
-    tmp=*r2sym(tmp,l1,contextptr)._VECTptr;
-    tmp=divvecteur(tmp,r2sym(ipden,l,contextptr));
-    if (tmp.empty())
-      tmp=vecteur(1,ipshift);
-    else
-      tmp.back() += ipshift;
-    if (!risch_poly_part(tmp,0,x,v,allowed_lnarg,prim,lncoeff,remains_to_integrate,contextptr) && !is_zero(allowed_lnarg))
-      return false;
+    vecteur tmp;
+    if (!is_zero(du_poly_sub)){
+      vecteur l_ip(l);
+      lvar(du_poly_sub,l_ip);
+      vecteur l_ip1(l_ip.begin()+1,l_ip.end());
+      gen ip_r=e2r(r2sym(ipnum,l,contextptr)/r2sym(ipden,l,contextptr)+ipshift-du_poly_sub,l_ip,contextptr);
+      gen ip_n,ip_d;
+      fxnd(ip_r,ip_n,ip_d);
+      int sip=int(l_ip.size());
+      polynome pn(gen2poly(ip_n,sip)),pd(gen2poly(ip_d,sip));
+      simplify(pn,pd);
+      if (pd.coord.empty() || pd.lexsorted_degree()>0)
+	return false;
+      tmp=polynome2poly1(pn,1);
+      tmp=*r2sym(tmp,l_ip1,contextptr)._VECTptr;
+      tmp=divvecteur(tmp,r2sym(pd,l_ip,contextptr));
+      if (tmp.empty())
+	tmp=vecteur(1,zero);
+    }
+    else {
+      simplify(ipnum,ipden);
+      tmp=polynome2poly1(ipnum,1);
+      tmp=*r2sym(tmp,l1,contextptr)._VECTptr;
+      tmp=divvecteur(tmp,r2sym(ipden,l,contextptr));
+      if (tmp.empty())
+	tmp=vecteur(1,ipshift);
+      else
+	tmp.back() += ipshift;
+    }
+    if (lnc_found){
+      gen lnc_poly;
+      if (!risch_poly_part(tmp,0,x,v,plus_one,prim,lnc_poly,remains_to_integrate,contextptr) || !is_zero(remains_to_integrate) || !is_zero(lnc_poly))
+	return false;
+    }
+    else {
+      if (!risch_poly_part(tmp,0,x,v,poly_allowed_lnarg,prim,lncoeff,remains_to_integrate,contextptr) && !is_zero(allowed_lnarg))
+	return false;
+      if (!is_zero(allowed_lnarg) && !is_zero(remains_to_integrate))
+	return false;
+    }
     return true;
   }
 
@@ -908,12 +1168,30 @@ namespace giac {
     vecteur v1=lop(e,at_exp),v2=v1;
     for (unsigned i=0;i<v1.size();++i){
       gen tmp=v1[i]._SYMBptr->feuille;
-      vecteur tmpv=rlvarx(tmp,x);
-      vecteur tmpw(tmpv.size());
-      gen tmpcst=subst(tmp,tmpv,tmpw,false,contextptr);
-      tmpcst=exp(tmpcst,contextptr)*exp(ratnormal(tmp-tmpcst,contextptr),contextptr);
-      if (!is_inf(tmpcst) && !is_undef(tmpcst))
-	v2[i]=tmpcst;
+      gen tmpcst(zero),tmpvar(zero);
+      gen tmp_sum=tmp.is_symb_of_sommet(at_plus)?tmp:expand(tmp,contextptr);
+      if (tmp_sum.is_symb_of_sommet(at_plus) && tmp_sum._SYMBptr->feuille.type==_VECT){
+	const vecteur & tv=*tmp_sum._SYMBptr->feuille._VECTptr;
+	for (unsigned j=0;j<tv.size();++j){
+	  if (is_constant_wrt(tv[j],x,contextptr))
+	    tmpcst += tv[j];
+	  else
+	    tmpvar += tv[j];
+	}
+      }
+      if (!is_zero(tmpcst)){
+	tmpcst=exp(tmpcst,contextptr)*exp(ratnormal(tmpvar,contextptr),contextptr);
+	if (!is_inf(tmpcst) && !is_undef(tmpcst))
+	  v2[i]=tmpcst;
+      }
+      else {
+	vecteur tmpv=rlvarx(tmp,x);
+	vecteur tmpw(tmpv.size());
+	tmpcst=subst(tmp,tmpv,tmpw,false,contextptr);
+	tmpcst=exp(tmpcst,contextptr)*exp(ratnormal(tmp-tmpcst,contextptr),contextptr);
+	if (!is_inf(tmpcst) && !is_undef(tmpcst))
+	  v2[i]=tmpcst;
+      }
     }
     if (v1!=v2)
       e=subst(e,v1,v2,false,contextptr);
@@ -978,7 +1256,7 @@ namespace giac {
         res = res+risch_lin(coeff,x,rem,contextptr);
         remsum += rem;
       }
-      if (vexp.size()>1) res = res+risch_lin(remsum,x,remains_to_integrate,contextptr); else remains_to_integrate=remsum;
+      if (vexp.size()>2) res = res+risch_lin(remsum,x,remains_to_integrate,contextptr); else remains_to_integrate=remsum;
     }
     // change for integrate((3sin(x)-sin(3x))^(1/3));
     vector<const unary_function_ptr *> vsubstin(1,at_inv);
@@ -1038,18 +1316,35 @@ namespace giac {
 
   // integer roots of a polynomial
   vecteur iroots(const polynome & p){
+    if (p.coord.empty())
+      return vecteur(0);
     int s=p.dim;
-    vecteur zerozero(s-1);
-    vecteur P0(polynome2poly1(p/lgcd(p),1));
-    vecteur P(P0);
-    // eval every coeff at (0,...,0)
-    int d=int(P.size());
-    for (int i=0;i<d;++i){
-      if (P[i].type==_POLY)
-	P[i]=peval(*P[i]._POLYptr,zerozero,0);
+    if (s<=0)
+      return vecteur(0);
+    polynome plgcd(lgcd(p));
+    if (plgcd.coord.empty())
+      return vecteur(0);
+    vecteur P0(polynome2poly1(p/plgcd,1));
+    int d=int(P0.size());
+    polynome p0(1);
+    // eval every coeff at (0,...,0), retrying with shifted points if p0 vanishes
+    for (int trial=0;trial<6;++trial){
+      vecteur pt(s-1);
+      if (trial>0){
+	for (int j=0;j<s-1;++j)
+	  pt[j]=gen(trial*(j+1));
+      }
+      vecteur P(P0);
+      for (int i=0;i<d;++i){
+	if (P[i].type==_POLY)
+	  P[i]=peval(*P[i]._POLYptr,pt,0);
+      }
+      p0=poly12polynome(P,1,1);
+      if (!p0.coord.empty())
+	break;
     }
-    // now search the integer roots of this polynomial
-    polynome p0(poly12polynome(P,1,1));
+    if (p0.coord.empty() || p0.lexsorted_degree()==0)
+      return vecteur(0);
     polynome p1=p0.derivative();
     p1=gcd(p0,p1);
     p0=p0/p1; // p0 is now squarefree with the same roots as initial p0
@@ -1072,7 +1367,7 @@ namespace giac {
 	  // extract the root
 	  vecteur vtmp=polynome2poly1(f_it->fact,1);
 	  gen root=-vtmp.back()/vtmp.front();
-	  if (root.type==_INT_)
+	  if (root.type==_INT_ && is_zero(horner(P0,root)))
 	    res.push_back(root);
 	}
 	return res;

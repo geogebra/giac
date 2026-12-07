@@ -6863,6 +6863,8 @@ static define_unary_function_eval (__os_version,&_os_version,_os_version_s);
 
   gen _caseval(const gen & args,GIAC_CONTEXT){
 #ifdef TIMEOUT
+    ctrl_c=false;
+    interrupted=false;
     caseval_begin=time(0);
 #endif
     if ( args.type==_STRNG && args.subtype==-1) return  args;

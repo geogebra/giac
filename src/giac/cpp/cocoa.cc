@@ -34,6 +34,13 @@
 #define GBASIS_4PRIMES
 #endif
 
+// GBASIS_LLPRIMES: multimodular gbasis over Q with primes of about 60 bits
+// (coefficients are longlong, a dense row is accumulated in int128_t),
+// 64 bits architectures only, 32 bits architectures (and wasm) keep 31 bits primes
+#if defined INT128 && defined __SIZEOF_LONG__ && __SIZEOF_LONG__==8 && !defined EMCC && !defined EMCC2 && !defined __EMSCRIPTEN__ && defined GIAC_SHORTSHIFTTYPE && GIAC_SHORTSHIFTTYPE==16
+#define GBASIS_LLPRIMES
+#endif
+
 #ifdef WORDS_BIGENDIAN // autoconf macro defines this (thanks to Julien Puydt for pointing this and checking for s390x architecture)
 #define BIGENDIAN
 #endif
@@ -125,6 +132,9 @@ using namespace std;
 #undef x86_64
 #endif
 
+#ifdef GBASIS_LLPRIMES
+template<> inline int128_t create(int n){ return n;}
+#endif
 inline mod4int modulo(mpz_t & z,const mod4int & m){
   mod4int res={giac::modulo(z,m.tab[0]),giac::modulo(z,m.tab[1]),giac::modulo(z,m.tab[2]),giac::modulo(z,m.tab[3])};
   return res;
@@ -170,6 +180,13 @@ namespace giac {
   bool gbasis_echelon_generators=true;
   bool gbasis_recon_skip=true; // retry a failed rational reconstruction from the coefficient that failed
   bool gbasis_fast_update=true; // pair update: B criterion without lcm, masks for M/F
+  // multimodular gbasis over Q with primes of gbasis_llprimes_bits bits (64 bits architectures)
+#ifdef GBASIS_LLPRIMES
+  bool gbasis_llprimes=true;
+#else
+  bool gbasis_llprimes=false;
+#endif
+  int gbasis_llprimes_bits=55;
   double gbasis_echelon_maxcoeffs=4e7;
 
   longlong memory_usage(){
@@ -3633,6 +3650,17 @@ namespace giac {
   }
 #endif
 
+#ifdef GBASIS_LLPRIMES
+  // longlong modint arithmetic (primes of at most 61 bits), modint2 is int128_t
+  inline int128_t extend(longlong n){ return n;}
+  inline longlong shrink(int128_t n){ return longlong(n);}
+  inline int modulo(const mpz_t & z,int m){ return modulo(z,unsigned(m)); }
+  inline longlong modulo(const mpz_t & z,longlong m){
+    // unsigned long is 64 bits, result in [0,m)
+    return longlong(mpz_fdiv_ui(z,(unsigned long) m));
+  }
+#endif
+
 
   template<class tdeg_t,class modint_t>
   struct polymod {
@@ -3775,6 +3803,11 @@ namespace giac {
     return a+((a>>31)&n);
     // return a-(a>>31)*n; // return a<0?a+n:a;
   }
+#ifdef GBASIS_LLPRIMES
+  inline longlong makepositive(longlong a,longlong n){
+    return a+((a>>63)&n);
+  }
+#endif
 
   template<class tdeg_t,class modint_t>
   void smallmultmod(modint_t a,polymod<tdeg_t,modint_t> & p,modint_t m,bool mkpositive=true){
@@ -3804,6 +3837,7 @@ namespace giac {
     tdeg_t_sort_t(order_t o):order(o) {}
     bool operator ()(const T_unsigned<modint,tdeg_t> & a,const T_unsigned<modint,tdeg_t> & b) const {return !tdeg_t_greater(b.u,a.u,order);}
     bool operator ()(const T_unsigned<mod4int,tdeg_t> & a,const T_unsigned<mod4int,tdeg_t> & b) const {return !tdeg_t_greater(b.u,a.u,order);}
+    bool operator ()(const T_unsigned<longlong,tdeg_t> & a,const T_unsigned<longlong,tdeg_t> & b) const {return !tdeg_t_greater(b.u,a.u,order);}
     bool operator ()(const T_unsigned<gen,tdeg_t> & a,const T_unsigned<gen,tdeg_t> & b) const {return !tdeg_t_greater(b.u,a.u,order);}
     bool operator ()(const tdeg_t & a,const tdeg_t & b) const {return !tdeg_t_greater(b,a,order);}
     bool operator ()(const pair<int,tdeg_t> & a,const pair<int,tdeg_t> & b) const {return !tdeg_t_greater(b.second,a.second,order);}
@@ -7550,6 +7584,491 @@ This will be performed only in case of success (i.e. the leading will be reduced
     return store_coeffs(v64,firstcol,lescoeffs,bitmap,used,env);
   }
 
+
+#ifdef GBASIS_LLPRIMES
+  // ****************************************************************
+  // primes of about 60 bits: coefficients are longlong in (-p,p),
+  // a dense row is accumulated in int128_t without reduction,
+  // and reduced mod p every gbasis_llprimes_lazy(p) pivot rows
+  // ****************************************************************
+  inline int ll_nbits(longlong p){ return 64-__builtin_clzll((ulonglong) p); }
+
+  // number of a*b (|a|,|b|<p) that can be subtracted from |x|<p without int128_t overflow
+  inline unsigned gbasis_llprimes_lazy(longlong p){
+    int k=125-2*ll_nbits(p);
+    if (k<0) k=0;
+    if (k>20) k=20;
+    return 1u<<k;
+  }
+
+  // x mod p with the sign of x (like %), |x|<2^127, 0<p<2^63
+  inline longlong ll_mod128(int128_t x,longlong p){
+    bool neg=x<0;
+    uint128_t u=neg?-(uint128_t)x:(uint128_t)x;
+    ulonglong hi=ulonglong(u>>64),lo=ulonglong(u),P=p,r;
+    if (hi==0)
+      r=lo%P;
+    else {
+#if defined __x86_64__ || defined __amd64__
+      if (hi>=P)
+        hi%=P;
+      ulonglong q;
+      __asm__("divq %4" : "=a"(q),"=d"(r) : "a"(lo),"d"(hi),"rm"(P));
+#else
+      r=ulonglong(u%P);
+#endif
+    }
+    return neg?-longlong(r):longlong(r);
+  }
+
+  // store the non zero coefficients of v64 mod env in lescoeffs, clear v64
+  unsigned store_coeffs(vector<int128_t> &v64,unsigned firstcol,vector<longlong> & lescoeffs,unsigned * bitmap,vector<used_t> & used,longlong env){
+    unsigned res=0; bool found=false;
+    used_t * uit=&used.front();
+    int128_t * wt0=&v64.front(),* wt=wt0+firstcol,* wtend=wt0+v64.size();
+    for (;wt<wtend;++wt){
+      if (*wt==0)
+        continue;
+      longlong i=ll_mod128(*wt,env);
+      *wt=0;
+      if (i==0)
+        continue;
+      unsigned I=unsigned(wt-wt0);
+      if (!found){
+        found=true;
+        res=I;
+      }
+      *(uit+I)=1; // used[i]=1;
+      bitmap[I>>5] |= (1<<(I&0x1f));
+      lescoeffs.push_back(i);
+    }
+    if (!res)
+      res=unsigned(v64.size());
+    return res;
+  }
+
+  inline void ll_next_index(int128_t * & pos,const shifttype * & it){
+    if (*it)
+      pos += (*it);
+    else { // next will make the shift
+      ++it;
+      pos += (*it << 16);
+      ++it;
+      pos += *it;
+    }
+    ++it;
+  }
+
+  inline void f4_innerloop_ll(int128_t * wt,const longlong * jt,const longlong * jtend,longlong C,const shifttype* it){
+    int128_t c=C;
+    jtend -= 8;
+    for (;jt<=jtend;jt+=8,it+=8){
+      wt += it[0]; *wt -= c*jt[0];
+      wt += it[1]; *wt -= c*jt[1];
+      wt += it[2]; *wt -= c*jt[2];
+      wt += it[3]; *wt -= c*jt[3];
+      wt += it[4]; *wt -= c*jt[4];
+      wt += it[5]; *wt -= c*jt[5];
+      wt += it[6]; *wt -= c*jt[6];
+      wt += it[7]; *wt -= c*jt[7];
+    }
+    jtend += 8;
+    for (;jt!=jtend;++jt,++it){
+      wt += *it; *wt -= c*(*jt);
+    }
+  }
+
+  unsigned reducef4buchbergersplit(vector<int128_t> &v64,const vector< vector<shifttype> > & M,const vector<unsigned> & firstpos,unsigned firstcol,const vector< vector<longlong> > & coeffs,const vector<coeffindex_t> & coeffindex,vector<longlong> & lescoeffs,unsigned * bitmap,vector<used_t> & used,longlong env){
+    vector<unsigned>::const_iterator fit=firstpos.begin(),fit0=fit,fitend=firstpos.end(),fit1=fit+firstcol,fit2;
+    if (fit1>fitend)
+      fit1=fitend;
+    while (fit+1<fit1){
+      fit2=fit+(fit1-fit)/2;
+      if (*fit2>firstcol)
+	fit1=fit2;
+      else
+	fit=fit2;
+    }
+    int128_t * wt0=&v64.front(),* wtend=wt0+v64.size();
+    unsigned lazy=gbasis_llprimes_lazy(env),redno=0;
+    for (;fit!=fitend;++fit){
+      if (wt0[*fit]==0)
+	continue;
+      unsigned i=unsigned(fit-fit0);
+      const vector<shifttype> & mindex=M[i];
+      const shifttype * it=&mindex.front();
+      unsigned pos=0;
+      next_index(pos,it);
+      int128_t * wt=wt0+pos;
+      const vector<longlong> & mcoeff=coeffs[coeffindex[i].u];
+      bool shortshifts=coeffindex[i].b;
+      if (mcoeff.empty())
+	continue;
+      const longlong * jt=&mcoeff.front(),*jtend=jt+mcoeff.size();
+      longlong c=ll_mod128(*wt,env);
+      *wt=0;
+      if (!c)
+	continue;
+      if (c<0) c += env;
+      ++redno;
+      if (redno>=lazy){
+	redno=1;
+	for (int128_t * wt2=wt+1;wt2<wtend;++wt2){
+	  if (*wt2)
+	    *wt2=ll_mod128(*wt2,env);
+	}
+      }
+      ++jt;
+      if (shortshifts)
+	f4_innerloop_ll(wt,jt,jtend,c,it);
+      else {
+	int128_t C=c;
+	for (;jt!=jtend;++jt){
+	  ll_next_index(wt,it);
+	  *wt -= C*(*jt);
+	}
+      }
+    }
+    if (!bitmap)
+      return 0; // result in v64, for multiple uses
+    return store_coeffs(v64,firstcol,lescoeffs,bitmap,used,env);
+  }
+
+  // never called (doubles are used for primes<2^24 with EMCC only)
+  unsigned reducef4buchbergersplitdouble(vector<double> &v64,const vector< vector<shifttype> > & M,const vector<unsigned> & firstpos,unsigned firstcol,const vector< vector<longlong> > & coeffs,const vector<coeffindex_t> & coeffindex,vector<longlong> & lescoeffs,unsigned * bitmap,vector<used_t> & used,longlong env){
+    return 0;
+  }
+
+  // dense linear algebra mod p (p<2^62), entries in [0,p)
+  // Shoup multiplication by a fixed b, bp=floor(b*2^64/p)
+  inline ulonglong ll_shoup(ulonglong b,ulonglong p){
+    return ulonglong((uint128_t(b)<<64)/p);
+  }
+  inline ulonglong ll_mulmod_shoup(ulonglong a,ulonglong b,ulonglong bp,ulonglong p){
+    ulonglong q=ulonglong((uint128_t(a)*bp)>>64);
+    ulonglong r=a*b-q*p;
+    return r>=p?r-p:r;
+  }
+  // x[j] -= c*y[j] mod p for j in [c0,c1)
+  inline void ll_rowsub(longlong * x,const longlong * y,int c0,int c1,ulonglong c,ulonglong p){
+    ulonglong cp=ll_shoup(c,p);
+    for (int j=c0;j<c1;++j){
+      ulonglong yj=y[j];
+      if (!yj)
+	continue;
+      longlong r=x[j]-longlong(ll_mulmod_shoup(yj,c,cp,p));
+      x[j]=r<0?r+longlong(p):r;
+    }
+  }
+  inline void ll_rowmul(longlong * x,int c0,int c1,ulonglong c,ulonglong p){
+    ulonglong cp=ll_shoup(c,p);
+    for (int j=c0;j<c1;++j){
+      if (x[j])
+	x[j]=ll_mulmod_shoup(x[j],c,cp,p);
+    }
+  }
+
+  // lower reduction (row echelon form, pivots normalized to 1)
+  // same interface as smallmodrref for the arguments used by zf4denselinalg
+  void smallmodrref(int nthreads,vector< vector<longlong> > & N,vecteur & pivots,vector<int> & permutation,vector<int> & maxrankcols,longlong & idet,int l, int lmax, int c,int cmax,int fullreduction,int dont_swap_below,longlong modulo,int rref_or_det_or_lu,bool reset,smallmodrref_temp_t * workptr,bool allow_block,int carac){
+    if (reset){
+      idet=1;
+      pivots.clear();
+      permutation.clear();
+      maxrankcols.clear();
+      for (int i=0;i<lmax;++i)
+	permutation.push_back(i);
+    }
+    ulonglong p=modulo;
+    for (int i=l;i<lmax;++i){
+      vector<longlong> & Ni=N[i];
+      for (int j=0;j<int(Ni.size());++j){
+	longlong x=Ni[j]%modulo;
+	Ni[j]=x<0?x+modulo:x;
+      }
+    }
+    int L=l;
+    for (int C=c;C<cmax && L<lmax;++C){
+      int r;
+      for (r=L;r<lmax;++r){
+	if (!N[r].empty() && N[r][C])
+	  break;
+      }
+      if (r==lmax)
+	continue;
+      if (r!=L){
+	swap(N[r],N[L]);
+	swap(permutation[r],permutation[L]);
+	idet=-idet;
+      }
+      longlong * y=&N[L].front();
+      if (y[C]!=1){
+	longlong inv=invmod(y[C],modulo);
+	if (inv<0) inv+=modulo;
+	ll_rowmul(y,C,cmax,inv,p);
+      }
+      y[C]=1;
+      for (int i=L+1;i<lmax;++i){
+	if (N[i].empty())
+	  continue;
+	longlong * x=&N[i].front();
+	longlong xc=x[C];
+	if (!xc)
+	  continue;
+	x[C]=0;
+	ll_rowsub(x,y,C+1,cmax,xc,p);
+      }
+      pivots.push_back(C);
+      ++L;
+    }  }
+
+  // upper reduction of a row echelon form with pivots normalized to 1
+  void smallmodrref_upper(vector< vector<longlong> > & N,int l,int lmax,int c,int cmax,longlong modulo){
+    ulonglong p=modulo;
+    vector<int> pivcol(lmax,-1);
+    for (int i=l;i<lmax;++i){
+      if (N[i].empty())
+	continue;
+      for (int j=c;j<cmax;++j){
+	if (N[i][j]){
+	  pivcol[i]=j;
+	  break;
+	}
+      }
+    }
+    for (int k=lmax-1;k>=l;--k){
+      int C=pivcol[k];
+      if (C<0)
+	continue;
+      const longlong * y=&N[k].front();
+      for (int i=l;i<k;++i){
+	if (N[i].empty())
+	  continue;
+	longlong * x=&N[i].front();
+	longlong xc=x[C];
+	if (!xc)
+	  continue;
+	x[C]=0;
+	ll_rowsub(x,y,C+1,cmax,xc,p);
+      }
+    }
+  }
+  void thread_smallmodrref_upper(vector< vector<longlong> > & N,int l,int lmax,int c,int cmax,longlong modulo,int parallel){
+    smallmodrref_upper(N,l,lmax,c,cmax,modulo);
+  }
+
+  // g mod m in [0,m), g integer or fraction, returns false if not defined
+  bool gen_mod_ll(const gen & g,longlong m,longlong & res){
+    if (g.type==_INT_){
+      res=g.val%m;
+      if (res<0) res+=m;
+      return true;
+    }
+    if (g.type==_ZINT){
+      res=modulo(*g._ZINTptr,m);
+      return true;
+    }
+    if (g.type==_FRAC){
+      longlong n,d;
+      if (!gen_mod_ll(g._FRACptr->num,m,n) || !gen_mod_ll(g._FRACptr->den,m,d) || d==0)
+        return false;
+      d=invmod(d,m);
+      if (d<0) d+=m;
+      res=longlong((int128_t(n)*d)%m);
+      return true;
+    }
+    CERR << "Unknown type in reconstruction " << g << '\n';
+    return false;
+  }
+
+  // a == p mod m (p any representative)
+  bool chk_equal_mod(const gen & a,longlong p,longlong m){
+    if (a.type==_FRAC){
+      longlong N,D;
+      if (!gen_mod_ll(a._FRACptr->num,m,N) || !gen_mod_ll(a._FRACptr->den,m,D))
+        return false;
+      return (N-(int128_t(p)*D)%m)%m==0;
+    }
+    longlong A;
+    if (!gen_mod_ll(a,m,A))
+      return false;
+    return (int128_t(A)-p)%m==0;
+  }
+
+  template<class tdeg_t>
+  bool chk_equal_mod(const poly8<tdeg_t> & v,const polymod<tdeg_t,longlong> & p,longlong m){
+    // sizes may differ if a coeff of v is 0 mod m
+    if (v.coord.size()<p.coord.size())
+      return false;
+    if (v.coord.empty())
+      return true;
+    unsigned s = unsigned(v.coord.size());
+    longlong lc,vi;
+    if (!gen_mod_ll(v.coord[0].g,m,lc))
+      return false;
+    longlong lcp=p.coord.empty()?1:p.coord[0].g;
+    unsigned j=0; // position in p
+    for (unsigned i=0;i<s;++i){
+      // lcp*v_i == lc*p_j mod m
+      longlong pj=0;
+      if (j<p.coord.size() && v.coord[i].u==p.coord[j].u){
+        pj=p.coord[j].g;
+        ++j;
+      }
+      if (!gen_mod_ll(v.coord[i].g,m,vi))
+        return false;
+      if ((int128_t(lcp)*vi-(int128_t(lc)*pj)%m)%m!=0)
+        return false;
+    }
+    return j==p.coord.size();
+  }
+
+  // chinese remaindering of the coefficients [a,b) of P (same support as Q)
+  template<class tdeg_t>
+  struct ll_chinrem_t {
+    poly8<tdeg_t> * P;
+    const polymod<tdeg_t,longlong> * Q;
+    size_t a,b;
+    longlong U,q;
+    const mpz_t * pmod;
+  };
+
+  template<class tdeg_t>
+  void * ll_thread_chinrem(void * ptr_){
+    ll_chinrem_t<tdeg_t> * ptr=(ll_chinrem_t<tdeg_t> *) ptr_;
+    longlong U=ptr->U,q=ptr->q;
+    for (size_t k=ptr->a;k<ptr->b;++k){
+      gen & g=ptr->P->coord[k].g;
+      if (g.type!=_ZINT)
+        g.uncoerce();
+      mpz_t & z=*g._ZINTptr;
+      longlong amodq=modulo(z,q);
+      longlong b=ptr->Q->coord[k].g%q;
+      if (b<0) b+=q;
+      if (amodq==b)
+        continue;
+      // z += pmod*K, K=U*(b-amodq) mod q
+      longlong K=longlong((int128_t(U)*(b-amodq))%q);
+      if (K>=0)
+        mpz_addmul_ui(z,*ptr->pmod,(unsigned long) K);
+      else
+        mpz_submul_ui(z,*ptr->pmod,(unsigned long) -K);
+    }
+    return ptr;
+  }
+
+  // set P mod p*q to be chinese remainder of P mod p and Q mod q
+  template<class tdeg_t>
+  bool chinrem(poly8<tdeg_t> &P,const gen & pmod,const polymod<tdeg_t,longlong> & Q,longlong qmodval,poly8<tdeg_t> & tmp,int nthreads=1){
+    gen u,v,d,qg(qmodval),pqmod(qg*pmod);
+    egcd(pmod,qg,u,v,d);
+    if (d==-1){ u=-u; v=-v; d=1; }
+    if (d!=1)
+      return false;
+    u=smod(u,qg);
+    longlong U=u.type==_ZINT?modulo(*u._ZINTptr,qmodval):u.val;
+    if (U<0) U+=qmodval;
+    typename vector< T_unsigned<gen,tdeg_t> >::iterator it=P.coord.begin(),itend=P.coord.end();
+    typename vector< T_unsigned<longlong,tdeg_t> >::const_iterator jt=Q.coord.begin(),jtend=Q.coord.end();
+    if (pmod.type==_ZINT && P.coord.size()==Q.coord.size()){
+      for (;it!=itend;++it,++jt){
+	if (it->u!=jt->u)
+	  break;
+      }
+      if (it==itend){
+        size_t S=P.coord.size();
+        if (nthreads>1){
+          double work=double(S)*sizeinbase2(pmod)/256/29;
+          if (work/nthreads<128)
+            nthreads=giacmin(nthreads,giacmax(1,int(work/128)));
+        }
+        if (nthreads>MAXNTHREADS)
+          nthreads=MAXNTHREADS;
+        // uncoerce in the main thread (memory allocation)
+        for (it=P.coord.begin();it!=itend;++it){
+          if (it->g.type!=_ZINT)
+            it->g.uncoerce();
+        }
+        ll_chinrem_t<tdeg_t> param[MAXNTHREADS];
+#ifdef HAVE_LIBPTHREAD
+        pthread_t tab[MAXNTHREADS];
+#else
+        nthreads=1;
+#endif
+        for (int j=0;j<nthreads;++j){
+          ll_chinrem_t<tdeg_t> tmpp={&P,&Q,j*S/nthreads,(j+1)*S/nthreads,U,qmodval,(const mpz_t *) pmod._ZINTptr};
+          param[j]=tmpp;
+          bool res=true;
+#ifdef HAVE_LIBPTHREAD
+          if (j<nthreads-1)
+            res=pthread_create(&tab[j],(pthread_attr_t *) NULL,ll_thread_chinrem<tdeg_t>,(void *) &param[j]);
+#endif
+          if (res)
+            ll_thread_chinrem<tdeg_t>((void *)&param[j]);
+        }
+#ifdef HAVE_LIBPTHREAD
+        for (int j=0;j<nthreads-1;++j){
+          void * ptr_=(void *)&nthreads;
+          pthread_join(tab[j],&ptr_);
+        }
+#endif
+        return true;
+      }
+    }
+    tmp.coord.clear(); tmp.dim=P.dim; tmp.order=P.order;
+    tmp.coord.reserve(P.coord.size()+3); // allow 3 more terms in Q without realloc
+    for (it=P.coord.begin(),jt=Q.coord.begin();it!=itend && jt!=jtend;){
+      if (it->u==jt->u){
+	gen g=it->g+u*(gen(jt->g)-it->g)*pmod;
+	tmp.coord.push_back(T_unsigned<gen,tdeg_t>(smod(g,pqmod),it->u));
+	++it; ++jt;
+	continue;
+      }
+      if (tdeg_t_strictly_greater(it->u,jt->u,P.order)){
+	gen g=it->g-u*(it->g)*pmod;
+	tmp.coord.push_back(T_unsigned<gen,tdeg_t>(smod(g,pqmod),it->u));
+	++it;
+      }
+      else {
+	gen g=u*(gen(jt->g)*pmod);
+	tmp.coord.push_back(T_unsigned<gen,tdeg_t>(smod(g,pqmod),jt->u));
+	++jt;
+      }
+    }
+    for (;it!=itend;++it){
+      gen g=it->g-u*(it->g)*pmod;
+      tmp.coord.push_back(T_unsigned<gen,tdeg_t>(smod(g,pqmod),it->u));
+    }
+    for (;jt!=jtend;++jt){
+      gen g=u*(gen(jt->g)*pmod);
+      tmp.coord.push_back(T_unsigned<gen,tdeg_t>(smod(g,pqmod),jt->u));
+    }
+    swap(P.coord,tmp.coord);
+    return true;
+  }
+
+  template<class tdeg_t>
+  int chinrem(vectpoly8<tdeg_t> &P,const gen & pmod,const vectpolymod<tdeg_t,longlong> & Q,longlong qmod,poly8<tdeg_t> & tmp,int start=0,int nthreads=1){
+    if (P.size()!=Q.size())
+      return 0;
+    for (unsigned i=start;i<P.size();++i){
+      if (P[i].coord.empty() && Q[i].coord.empty())
+	continue;
+      if (P[i].coord.empty())
+	return 0;
+      if (Q[i].coord.empty())
+	return 0;
+      if (P[i].coord.front().u!=Q[i].coord.front().u)
+	return 0;
+    }
+    for (unsigned i=start;i<P.size();++i){
+      if (!chinrem(P[i],pmod,Q[i],qmod,tmp,nthreads))
+	return -1;
+    }
+    return 1;
+  }
+#endif // GBASIS_LLPRIMES
+
 #ifdef CPU_SIMD
   inline void special_mod(mod4int2 & x,const Vec4q & C,const mod4int & d,const Vec4q & P){
     Vec4q A;
@@ -10165,6 +10684,14 @@ template<class tdeg_t,class modint_t,class modint_t2>
     return false;
   }
 
+#ifdef GBASIS_LLPRIMES
+  // the multimodular algorithm with 60 bits primes uses zdata
+  template<class tdeg_t>
+  bool in_gbasisf4buchbergermod(vectpoly8<tdeg_t> & res8,vectpolymod<tdeg_t,longlong> &res,vector<unsigned> & G,longlong env,bool totdeg,vector< paire > * pairs_reducing_to_zero,vector< info_t<tdeg_t,longlong> > * f4buchberger_info,bool recomputeR){
+    return false;
+  }
+#endif
+
   // set P mod p*q to be chinese remainder of P mod p and Q mod q 
   template<class tdeg_t>
   bool chinrem(poly8<tdeg_t> &P,const gen & pmod,poly8<tdeg_t> & Q,const gen & qmod,poly8<tdeg_t> & tmp){
@@ -10760,7 +11287,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
   int fracmod(const poly8<tdeg_t> &P,const gen & p,
 	       mpz_t & d,mpz_t & d1,mpz_t & absd1,mpz_t &u,mpz_t & u1,mpz_t & ur,mpz_t & q,mpz_t & r,mpz_t &sqrtm,mpz_t & tmp,
 	       poly8<tdeg_t> & Q,
-               polymod<tdeg_t,modint_t> * chkptr=0,int chkp=0,bool chain=false,int * failidx=0,gen * failL=0){
+               polymod<tdeg_t,modint_t> * chkptr=0,longlong chkp=0,bool chain=false,int * failidx=0,gen * failL=0){
     if (failidx)
       *failidx=-1;
     if (chain && p.type==_ZINT){
@@ -10805,7 +11332,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
           g=is_one(L)?num:gen(fraction(num,L));
         }
         Q.coord.push_back(T_unsigned<gen,tdeg_t>(g,P.coord[i].u));
-        if (chkptr && !chk_equal_mod(g,chkptr->coord[i].g,chkp)){
+        if (chkptr && !chk_equal_mod(g,chkptr->coord[i].g,(modint_t)chkp)){
           if (debug_infolevel)
             CERR << CLOCK()*1e-6 << " early fracmod chk failure position " << i << " (" << P.coord.size() << ")\n";
           return 2;
@@ -10852,7 +11379,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
 	tryL=is_greater(p,L*L,context0);
       }
       Q.coord.push_back(T_unsigned<gen,tdeg_t>(g,P.coord[i].u));
-      if (chkptr && !chk_equal_mod(g,chkptr->coord[i].g,chkp)){
+      if (chkptr && !chk_equal_mod(g,chkptr->coord[i].g,(modint_t)chkp)){
         if (debug_infolevel)
           CERR << CLOCK()*1e-6 << " early fracmod chk failure position " << i << " (" << P.coord.size() << ")\n";
         return 2;
@@ -15072,6 +15599,70 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
     return true;
   }
 
+#ifdef GBASIS_LLPRIMES
+  template<class tdeg_t>
+  bool zechelon_generators(vectpolymod<tdeg_t,longlong> & resmod,unsigned & ressize,longlong env){
+    if (ressize==0)
+      return false;
+    order_t order=resmod.front().order;
+    int dim=resmod.front().dim;
+    if (ressize<16 || ressize<2*unsigned(dim))
+      return false;
+    vector<tdeg_t> mons;
+    for (unsigned i=0;i<ressize;++i){
+      for (unsigned j=0;j<resmod[i].coord.size();++j)
+        mons.push_back(resmod[i].coord[j].u);
+    }
+    tdeg_t_sort_t<tdeg_t> cmp(order); // decreasing order
+    sort(mons.begin(),mons.end(),cmp);
+    mons.erase(unique(mons.begin(),mons.end()),mons.end());
+    unsigned n=ressize,m=unsigned(mons.size());
+    if (double(n)*m>gbasis_echelon_maxcoeffs/2) // longlong coefficients
+      return false;
+    vector< vector<longlong> > K(n,vector<longlong>(m));
+    for (unsigned i=0;i<n;++i){
+      vector<longlong> & Ki=K[i];
+      for (unsigned j=0;j<resmod[i].coord.size();++j){
+        typename vector<tdeg_t>::const_iterator it=lower_bound(mons.begin(),mons.end(),resmod[i].coord[j].u,cmp);
+        longlong c=resmod[i].coord[j].g % env;
+        if (c<0) c+=env;
+        Ki[it-mons.begin()]=c;
+      }
+    }
+    vecteur pivots; vector<int> permutation,maxrankcols; longlong idet=1;
+    smallmodrref(1,K,pivots,permutation,maxrankcols,idet,0,int(n),0,int(m),1/* fullreduction*/,0/*dontswapbelow*/,env,0/* rref*/,true,0,true,-1);
+    smallmodrref_upper(K,0,int(n),0,int(m),env);
+    unsigned r=0;
+    for (unsigned i=0;i<n;++i){
+      vector<longlong> & Ki=K[i];
+      unsigned j=0;
+      for (;j<Ki.size();++j){
+        if (Ki[j])
+          break;
+      }
+      if (j==Ki.size())
+        continue;
+      // pivots are normalized to 1 by smallmodrref
+      polymod<tdeg_t,longlong> & p=resmod[r];
+      p.coord.clear();
+      p.order=order;
+      p.dim=dim;
+      for (;j<Ki.size();++j){
+        longlong c=Ki[j];
+        if (c)
+          p.coord.push_back(T_unsigned<longlong,tdeg_t>(smod(c,env),mons[j]));
+      }
+      ++r;
+    }
+    if (debug_infolevel>1)
+      CERR << CLOCK()*1e-6 << " Gaussian elimination of " << n << " initial generators over " << m << " monomials, rank " << r << '\n';
+    for (unsigned i=r;i<n;++i)
+      resmod[i].coord.clear();
+    ressize=r;
+    return true;
+  }
+#endif
+
 #ifdef GBASIS_4PRIMES
   template<class tdeg_t>
   bool zechelon_generators(vectpolymod<tdeg_t,mod4int> & resmod,unsigned & ressize,mod4int env){
@@ -15575,7 +16166,7 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
           typename vector< T_unsigned<modint_t,tdeg_t> >::iterator it=TMP1.coord.begin(),itend=TMP1.coord.end();
           for (;it!=itend;++it){
             // if (it->g<0) it->g += env;
-            it->g += ((it->g>>31)&env);
+            it->g=makepositive(it->g,env);
           }
           // reducemod(TMP1,resmod,G,-1,TMP1,env,true);
           if (debug_infolevel>3){
@@ -15770,7 +16361,7 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
 	typename vector< T_unsigned<modint_t,tdeg_t> >::iterator it=TMP1.coord.begin(),itend=TMP1.coord.end();
 	for (;it!=itend;++it){
 	  // if (it->g<0) it->g += env;
-          it->g += ((it->g>>31)&env);
+          it->g=makepositive(it->g,env);
 	}
 	// reducemod(TMP1,resmod,G,-1,TMP1,env,true);
 	if (debug_infolevel>2){
@@ -16056,6 +16647,13 @@ void G_idn(vector<unsigned> & G,size_t s){
   bool rur_compute(vectpolymod<tdeg_t,mod4int> & gbmod,polymod<tdeg_t,mod4int> & lm,polymod<tdeg_t,mod4int> & lmmodradical,mod4int p,polymod<tdeg_t,modint> & s,vector<int> * initsep,vectpolymod<tdeg_t,mod4int> & rur);
   template<class tdeg_t>
   bool rur_compute(vectpolymod<tdeg_t,modint> & gbmod,polymod<tdeg_t,modint> & lm,polymod<tdeg_t,modint> & lmmodradical,int p,polymod<tdeg_t,modint> & s,vector<int> * initsep,vectpolymod<tdeg_t,modint> & rur);
+#ifdef GBASIS_LLPRIMES
+  // rur is computed with 31 bits primes
+  template<class tdeg_t>
+  bool rur_compute(vectpolymod<tdeg_t,longlong> & gbmod,polymod<tdeg_t,longlong> & lm,polymod<tdeg_t,longlong> & lmmodradical,longlong p,polymod<tdeg_t,modint> & s,vector<int> * initsep,vectpolymod<tdeg_t,longlong> & rur){
+    return false;
+  }
+#endif
 
 
   template<class tdeg_t,class modint_t,class modint_t2>
@@ -17931,6 +18529,56 @@ void G_idn(vector<unsigned> & G,size_t s){
 #endif // GBASIS_4PRIMES
 
   // return 0 (failure), 1 (success), -1: parts of the gbasis reconstructed
+  template<class tdeg_t>
+  bool rur_minpoly_ext(const vectpolymod<tdeg_t,modint> & gbmod,const polymod<tdeg_t,modint> & lm,const polymod<tdeg_t,modint> & s,modint p,vecteur & m,matrice & M){
+    return rur_minpoly<tdeg_t,modint,modint2>(gbmod,lm,s,p,m,M);
+  }
+#ifdef GBASIS_LLPRIMES
+  // rur is computed with 31 bits primes
+  template<class tdeg_t>
+  bool rur_minpoly_ext(const vectpolymod<tdeg_t,longlong> & gbmod,const polymod<tdeg_t,longlong> & lm,const polymod<tdeg_t,longlong> & s,longlong p,vecteur & m,matrice & M){
+    return false;
+  }
+#endif
+  // number of primes in a qmodint_t, type of the coefficients extracted for one prime
+  template<class qmodint_t> struct gbasis_qmodint_traits { enum { lanes=sizeof(qmodint_t)/sizeof(modint) }; typedef modint ext_t; };
+  inline void init_qmodint(modint & p,int pstart){ p=pstart; }
+#ifdef GBASIS_4PRIMES
+  inline void init_qmodint(mod4int & p,int pstart){ p=mkmod4int(pstart); }
+#endif
+#ifdef GBASIS_LLPRIMES
+  template<> struct gbasis_qmodint_traits<longlong> { enum { lanes=1 }; typedef longlong ext_t; };
+  inline void init_qmodint(longlong & p,int pstart){
+    int bits=gbasis_llprimes_bits;
+    if (getenv("GIAC_LLBITS")) bits=atoi(getenv("GIAC_LLBITS"));
+    bits=giacmax(31,giacmin(bits,61));
+    p=(longlong(1)<<bits)-(longlong(1<<29)-pstart);
+  }
+  longlong prevprime_qmodint(longlong & p,const gen & llcm){
+    // find a prime not dividing llcm (the lcm of the leading coeffs of the initial basis)
+    for (;;){
+      gen g=prevprime(gen(p-1));
+      if (g.type==_INT_)
+        p=g.val;
+      else
+        p=mpz_get_si(*g._ZINTptr);
+      if (!is_zero(llcm % g))
+        break;
+    }
+    return p;
+  }
+  inline longlong getint(longlong p,int pos){ return p; }
+  template<class tdeg_t> void copy(const polymod<tdeg_t,longlong> & src, polymod<tdeg_t,longlong> & target){
+    target=src;
+  }
+  template<class tdeg_t> void convert(const polymod<tdeg_t,longlong> & src, polymod<tdeg_t,longlong> & target,int pos){
+    target=src;
+  }
+  template<class tdeg_t> void convert(const vectpolymod<tdeg_t,longlong> & src, vectpolymod<tdeg_t,longlong> & target,int pos){
+    target=src;
+  }
+#endif
+
   template<class tdeg_t,class qmodint_t,class qmodint_t2>
   int in_mod_gbasis(vectpoly8<tdeg_t> & res,bool modularcheck,bool zdata,int & rur,GIAC_CONTEXT,gbasis_param_t gbasis_par,int gbasis_logz_age,vector< vectpoly8<tdeg_t> > * coeffsmodptr=0){
     gen llcm=1;
@@ -17987,7 +18635,9 @@ void G_idn(vector<unsigned> & G,size_t s){
     // if (order!=_REVLEX_ORDER) zdata=false;
     vectpoly8<tdeg_t> current,current_orig,current_gbasis,vtmp,afewpolys;
     vectpolymod<tdeg_t,qmodint_t> resmod;
-    vectpolymod<tdeg_t,modint> gbmod;
+    typedef typename gbasis_qmodint_traits<qmodint_t>::ext_t emodint_t;
+    const int qlanes=gbasis_qmodint_traits<qmodint_t>::lanes;
+    vectpolymod<tdeg_t,emodint_t> gbmod;
     poly8<tdeg_t> poly8tmp;
 #if defined(EMCC) || defined(EMCC2)
     // use smaller primes
@@ -17996,12 +18646,9 @@ void G_idn(vector<unsigned> & G,size_t s){
 #else
     int pstart=(1<<29)-_floor(giac_rand(contextptr)/1e3,contextptr).val;
 #endif
-#ifdef GBASIS_4PRIMES
-    qmodint_t p_qmodint=mkmod4int(pstart);
-#else
-    qmodint_t p_qmodint=pstart;
-#endif
-    int pcur; 
+    qmodint_t p_qmodint;
+    init_qmodint(p_qmodint,pstart);
+    emodint_t pcur; 
     // unless we are unlucky these lists should contain only 1 element
     vector< vectpoly8<tdeg_t> > V; // list of (chinrem reconstructed) modular groebner basis
     vector< vectpoly8<tdeg_t> > W; // list of rational reconstructed groebner basis
@@ -18014,8 +18661,9 @@ void G_idn(vector<unsigned> & G,size_t s){
     // variables for rational univar. reconstr.
     polymod<tdeg_t,qmodint_t> lmmod,lmmodradical,prevgblm,mainthrurlm,mainthrurlmsave,mainthrurlmmodradical,mainthrurgblm;
     vectpolymod<tdeg_t,qmodint_t> mainthrurv; 
-    polymod<tdeg_t,modint> rurs,cur_gblm,prev_gblm,zlmmod,zlmmodradical;
-    vectpolymod<tdeg_t,modint> rurv;
+    polymod<tdeg_t,modint> rurs;
+    polymod<tdeg_t,emodint_t> cur_gblm,prev_gblm,zlmmod,zlmmodradical;
+    vectpolymod<tdeg_t,emodint_t> rurv;
     // zrur is !=0 if rur computation was already done in zgbasis
     int prevrqi; int zrur=0,rurinzgbasis=0,mainthrurinzgbasis=0;
     // environment env;
@@ -18074,7 +18722,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 	th=giacmin(th,MAXNTHREADS-1);
 	parallel=nthreads/(th+1);
       }
-      int effth=sizeof(qmodint_t)/sizeof(modint)*(th+1);
+      int effth=qlanes*(th+1);
       /* *************************
        *  FIND PRIMES AND COMPUTE
        ****************************  */
@@ -18203,7 +18851,7 @@ void G_idn(vector<unsigned> & G,size_t s){
       }
       else {
 	if (time2ndrun<0){
-	  time2ndrun=(t_1-t_0)/((th+1)*(sizeof(qmodint_t)/sizeof(modint))); // we are computing th+1 primes (times 4 with GBASIS_4PRIMES)
+	  time2ndrun=(t_1-t_0)/((th+1)*(qlanes)); // we are computing th+1 primes (times 4 with GBASIS_4PRIMES)
 	  if (time1strun>=1 || debug_infolevel)
 	    CERR << "// Timing for 2nd run " << time2ndrun << " 1st run " << time1strun << " speed ratio " << time2ndrun/time1strun << " [current reconstructed ratio for reinjection=" <<  gbasis_reinject_ratio << " speed_ratio for reinjection=" << gbasis_reinject_speed_ratio << " modifiable by gbasis_reinject(reconstructed_ratio,speed_ratio) command]" << '\n';
 	  if (time2ndrun<time1strun*gbasis_reinject_speed_ratio 
@@ -18225,8 +18873,8 @@ void G_idn(vector<unsigned> & G,size_t s){
       unsigned i=0; // effth==th+1 or ==(th+1)*4
       for (int efft=0;efft<effth;++efft){
         ++primecount;
-	int t=efft*sizeof(modint)/sizeof(qmodint_t);
-	int ttab=efft % (sizeof(qmodint_t)/sizeof(modint));
+	int t=efft/qlanes;
+	int ttab=efft % (qlanes);
 	rurv.clear();
 	if (t==th){
           pcur=getint(p_qmodint,ttab);
@@ -18325,7 +18973,7 @@ void G_idn(vector<unsigned> & G,size_t s){
           remove_zero(gbmod);
           // if augmentgbasis>0 (at least) gbmod must be sorted
           //if (augmentgbasis>0)
-          sort(gbmod.begin(),gbmod.end(),tripolymod_tri<polymod<tdeg_t,modint> >(gbasis_logz_age));
+          sort(gbmod.begin(),gbmod.end(),tripolymod_tri<polymod<tdeg_t,emodint_t> >(gbasis_logz_age));
         }
 	rur_gblm(gbmod,cur_gblm);
 	if (prev_gblm.coord.empty())
@@ -18407,10 +19055,10 @@ void G_idn(vector<unsigned> & G,size_t s){
 	  }
 	  else {
 #ifdef GBASIS_4PRIMES
-            polymod<tdeg_t,modint> mainthrurgblm_,mainthrurlmsave_;
+            polymod<tdeg_t,emodint_t> mainthrurgblm_,mainthrurlmsave_;
             convert(mainthrurgblm,mainthrurgblm_,ttab);
             convert(mainthrurlmsave,mainthrurlmsave_,ttab);
-	    rqi=rur_quotient_ideal_dimension<tdeg_t,modint>(gbmod,zlmmod,&mainthrurgblm_,&mainthrurlmsave_);
+	    rqi=rur_quotient_ideal_dimension<tdeg_t,emodint_t>(gbmod,zlmmod,&mainthrurgblm_,&mainthrurlmsave_);
             // FIXME??
             // convert(mainthrurgblm_,mainthrurgblm);
             // convert(mainthrurlmsave_,mainthrurlmsave);
@@ -18442,11 +19090,11 @@ void G_idn(vector<unsigned> & G,size_t s){
 	    CERR << CLOCK()*1e-6 << " begin modular rur check" << '\n';
 	  if (rur==2){
 	    vecteur m,M,res; 
-	    polymod<tdeg_t,modint> s(order,dim);
+	    polymod<tdeg_t,emodint_t> s(order,dim);
 	    index_t l(dim);
 	    l[dim-1]=1;
-	    s.coord.push_back(T_unsigned<modint,tdeg_t>(1,tdeg_t(l,order)));
-	    ok=rur_minpoly<tdeg_t,modint,modint2>(gbmod,zlmmod,s,pcur,m,M);
+	    s.coord.push_back(T_unsigned<emodint_t,tdeg_t>(1,tdeg_t(l,order)));
+	    ok=rur_minpoly_ext(gbmod,zlmmod,s,pcur,m,M);
 	    rur_convert_univariate(m,dim-1,gbmod[0]);
 	    gbmod.resize(1);
 	  }
@@ -18580,8 +19228,8 @@ void G_idn(vector<unsigned> & G,size_t s){
 	      // then check
 	      if (jpos==early.size()){
 		for (jpos=0;jpos<early.size();++jpos){
-		  polymod<tdeg_t,modint> tmp(gbmod[jpos]);
-		  smallmultmod(early[jpos].coord.front().g.val,tmp,pcur);
+		  polymod<tdeg_t,emodint_t> tmp(gbmod[jpos]);
+		  smallmultmod(emodint_t(early[jpos].coord.front().g.val),tmp,pcur);
 		  if (!chk_equal_mod(early[jpos],tmp,pcur)){
 		    if (debug_infolevel>1)
 		      COUT << "early recons. failure jpos=" << jpos << " " << early[jpos] << " " << tmp << " modulo " << pcur << '\n';
@@ -18642,7 +19290,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 		  dobrk=true;
 		  break;
 		}
-		modint gg=gbmod[jpos].coord[Vijs].g;
+		emodint_t gg=gbmod[jpos].coord[Vijs].g;
 		if (!chk_equal_mod(num/den,gg,pcur)){
 		  rechecked=0;
 		  if (debug_infolevel>1)
@@ -18737,7 +19385,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 	  recon_n1=recon_n0;
 	  recon_n0=Wlast[i].size();
 	  if (eps>1e-20 && !gbasis_par.gbasis &&
-	      ttab==sizeof(qmodint_t)/sizeof(modint)-1 && // check only for the last prime of parallel threads
+	      ttab==qlanes-1 && // check only for the last prime of parallel threads
 	      // recon_n2==recon_n1 && recon_n1==recon_n0 &&
 	      zdata && augmentgbasis && t==th && i==0){
 	    if (rur_gbasis && rur==1 && recon_n2>=gbasis_size){ // the gbasis is known
@@ -18854,7 +19502,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 	    ok=false;
 	    continue;
 	  }
-	  P[i]=pcur*P[i];
+	  P[i]=gen(pcur)*P[i];
 	  continue; // next prime
 	}
 	else if (Wrur.size()<dim+4) { // was dim+2, but dim+4 required if gbasis_par.gbasis is true
@@ -19200,6 +19848,16 @@ void G_idn(vector<unsigned> & G,size_t s){
 	gbasis_logz_age=0; // special sorting is not meaningfull after 1 reinjection, and we want to have interreduction
     }
   }
+  // multimodular gbasis: 60 bits primes (if available, not for rur), otherwise 31 bits primes (4 at a time with AVX2)
+  template<class tdeg_t>
+  bool mod_gbasis_q(vectpoly8<tdeg_t> & res,bool modularcheck,bool zdata,int & rur,GIAC_CONTEXT,gbasis_param_t gbasis_param,vector< vectpoly8<tdeg_t> > * coeffsmodptr=0){
+#ifdef GBASIS_LLPRIMES
+    if (gbasis_llprimes && !rur && zdata)
+      return mod_gbasis<tdeg_t,longlong,int128_t>(res,modularcheck,zdata,rur,contextptr,gbasis_param,coeffsmodptr);
+#endif
+    return mod_gbasis<tdeg_t,qmodint,qmodint2>(res,modularcheck,zdata,rur,contextptr,gbasis_param,coeffsmodptr);
+  }
+
 #ifndef BIGENDIAN
 #define GBASIS_SWAP 
 #endif
@@ -20944,7 +21602,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 	CLOCK_T c=CLOCK();
 	if (modularalgo && (!env || env->modulo==0 || env->moduloon==false)){
           std::vector<giac::vectpoly8<tdeg_t14> > gbasis_coeffs;
-	  if (mod_gbasis<tdeg_t14,qmodint,qmodint2>(res,modularcheck,
+	  if (mod_gbasis_q<tdeg_t14>(res,modularcheck,
 			 //order.o==_REVLEX_ORDER /* zdata*/,
 			 1 || !rur /* zdata*/,
 			 rur,contextptr,gbasis_param,coeffsptr?&gbasis_coeffs:0)){
@@ -21009,7 +21667,7 @@ void G_idn(vector<unsigned> & G,size_t s){
       CLOCK_T c=CLOCK();
       if (modularalgo && (!env || env->modulo==0 || env->moduloon==false)){
         std::vector<giac::vectpoly8<tdeg_t11> > gbasis_coeffs;
-	if (mod_gbasis<tdeg_t11,qmodint,qmodint2>(res,modularcheck,
+	if (mod_gbasis_q<tdeg_t11>(res,modularcheck,
 		       //order.o==_REVLEX_ORDER /* zdata*/,
 		       1 || !rur /* zdata*/,
 		       rur,contextptr,gbasis_param,coeffsptr?&gbasis_coeffs:0)){
@@ -21072,7 +21730,7 @@ void G_idn(vector<unsigned> & G,size_t s){
       CLOCK_T c=CLOCK();
       if (modularalgo && (!env || env->modulo==0 || env->moduloon==false)){
         std::vector<giac::vectpoly8<tdeg_t15> > gbasis_coeffs;
-	if (mod_gbasis<tdeg_t15,qmodint,qmodint2>(res,modularcheck,
+	if (mod_gbasis_q<tdeg_t15>(res,modularcheck,
 		       //order.o==_REVLEX_ORDER /* zdata*/,
 		       1 || !rur /* zdata*/,
 		       rur,contextptr,gbasis_param,coeffsptr?&gbasis_coeffs:0)){
@@ -21136,7 +21794,7 @@ void G_idn(vector<unsigned> & G,size_t s){
     CLOCK_T c=CLOCK();
     if (modularalgo && (!env || env->modulo==0 || env->moduloon==false)){
       std::vector<giac::vectpoly8<tdeg_t64> > gbasis_coeffs;
-      if (mod_gbasis<tdeg_t64,qmodint,qmodint2>(res,modularcheck,
+      if (mod_gbasis_q<tdeg_t64>(res,modularcheck,
 		     //order.o==_REVLEX_ORDER /* zdata*/,
 		     1 || !rur /* zdata*/,
 		     rur,contextptr,gbasis_param,coeffsptr?&gbasis_coeffs:0)){

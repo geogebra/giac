@@ -4529,13 +4529,12 @@ namespace giac {
   }
 
   int gen::bindigits() const{
-    int res,valeur;
+    int res;
     switch (type ) {
     case _INT_: 
       res=0;
-      valeur=val;
-      for (;valeur;res++)
-	valeur = valeur >> 1;
+      for (unsigned u=(val<0)?(0u-unsigned(val)):unsigned(val);u;res++)
+	u = u >> 1;
       return res; 
     case _ZINT:
       return mpz_sizeinbase(*_ZINTptr,2)+1;
@@ -8832,14 +8831,40 @@ namespace giac {
   }
 
   bool is_strictly_positive(const gen & a,GIAC_CONTEXT){
-    if (a.type==_REAL){
-      if (a._REALptr->maybe_zero())
+    switch (a.type){
+    case _INT_:
+      return a.val>0;
+    case _CPLX:
+      return is_zero(*(a._CPLXptr+1)) && is_strictly_positive(*a._CPLXptr,contextptr);
+    case _REAL:
+      return !a._REALptr->maybe_zero() && (a._REALptr->is_positive()>0);
+    case _ZINT:
+      return mpz_sgn(*a._ZINTptr)>0;
+    case _POLY:
+      return !a._POLYptr->coord.empty() && is_strictly_positive(a._POLYptr->coord.front().value,contextptr);
+    case _FRAC:
+      return (is_strictly_positive(a._FRACptr->num,contextptr) && is_strictly_positive(a._FRACptr->den,contextptr)) || (is_strictly_positive(-a._FRACptr->num,contextptr) && is_strictly_positive(-a._FRACptr->den,contextptr));
+    case _EXT:
+      return false;
+    case _SYMB:
+      if (a==plus_inf)
+	return true;
+      if (a==minus_inf)
 	return false;
-    } else {
-      if (is_exactly_zero(a))
-	return false;
+      if (a._SYMBptr->sommet==at_exp)
+	return true;
+      if (a._SYMBptr->sommet==at_ln)
+	return is_strictly_positive(a._SYMBptr->feuille-1,contextptr);
+      if (a._SYMBptr->sommet==at_program)
+	return true;
+      if (a._SYMBptr->sommet==at_unit)
+	return is_strictly_positive(a._SYMBptr->feuille[0],contextptr);
+      return is_strictly_greater(a,0,contextptr);
+    case _FUNC:
+      return true;
+    default:
+      return is_strictly_greater(a,0,contextptr);
     }
-    return is_positive(a,contextptr);
   }
 
   bool ck_is_greater(const gen & a,const gen &b,GIAC_CONTEXT){
@@ -10002,9 +10027,9 @@ namespace giac {
   gen gen::operator () (const gen & i,const gen & progname,const context * contextptr) const{
     bool isprog=type==_FUNC || this->is_symb_of_sommet(at_program) || this->is_symb_of_sommet(*at_program);
     if (!isprog){
-      if (i.is_symb_of_sommet(at_equal))
+      if (i.is_symb_of_sommet(at_equal) && (type!=_IDNT || *this==i._SYMBptr->feuille[0]))
 	return _subst(makesequence(*this,i),contextptr);
-      if (i.type==_VECT){
+      if (i.type==_VECT && !i._VECTptr->empty()){
 	vecteur & v = *i._VECTptr;
 	vecteur vin,vout;
 	for (unsigned j=0;j<v.size();++j){
@@ -10013,7 +10038,7 @@ namespace giac {
 	  vin.push_back(v[j]._SYMBptr->feuille[0]);
 	  vout.push_back(v[j]._SYMBptr->feuille[1]);
 	}
-	if (vin.size()==v.size())
+	if (vin.size()==v.size() && (type!=_IDNT || equalposcomp(vin,*this)))
 	  return subst(*this,vin,vout,false,contextptr);
       }
     }
@@ -10245,8 +10270,18 @@ namespace giac {
       return is_greater(abs(*this,context0),abs(other,context0),context0);
     case _CPLX: 
       {
-	gen a1=abs(*this,context0),a2=abs(other,context0);
-	//gen a1=squarenorm(context0),a2=other.squarenorm(context0);
+	gen a1,a2;
+	if ((_CPLXptr->type==_INT_ || _CPLXptr->type==_ZINT || _CPLXptr->type==_FRAC) &&
+	    ((_CPLXptr+1)->type==_INT_ || (_CPLXptr+1)->type==_ZINT || (_CPLXptr+1)->type==_FRAC) &&
+	    (other._CPLXptr->type==_INT_ || other._CPLXptr->type==_ZINT || other._CPLXptr->type==_FRAC) &&
+	    ((other._CPLXptr+1)->type==_INT_ || (other._CPLXptr+1)->type==_ZINT || (other._CPLXptr+1)->type==_FRAC)){
+	  a1=squarenorm(context0);
+	  a2=other.squarenorm(context0);
+	}
+	else {
+	  a1=abs(*this,context0);
+	  a2=abs(other,context0);
+	}
 	if (a1!=a2)
 	  return is_strictly_greater(a1,a2,context0);
 	a1=re(context0);
@@ -11151,64 +11186,70 @@ namespace giac {
     return d;
   }
 
-  static gen _CPLXgcd(const gen & a,const gen & b){ // a & b must be gen
-    if (!is_cinteger(a) || !is_cinteger(b) )
-      return plus_one;
-    gen acopy(a),bCopy(b),r;
+  static gen _CPLXgcd_euclid(gen acopy,gen bCopy){
+    gen r;
     for (;;){
       if (is_exactly_zero(bCopy)){
-#if 0 
-	complex<double> c=gen2complex_d(acopy);
-	double d=arg(c);
-	int quadrant=int(std::floor((2*d)/M_PI));
-        reim(acopy,bCopy,r,context0);
-        if (!is_positive(-bCopy,context0)){
-          if (is_positive(r,context0)){
-            if (quadrant!=0)
-              CERR << "cplxgcd 0 " << acopy << "\n";
-            return acopy;
-          }
-          if (quadrant!=-1)
-            CERR << "cplxgcd -1 " << acopy << "\n";
-          // re>=0, im<0
-	  return acopy*cst_i;          
-        }
-        else {
-          if (is_positive(-r,context0)){
-            if (is_zero(bCopy))
-              return -r;
-            if (quadrant!=-2 && quadrant!=2)
-              CERR << "cplxgcd 2 " << acopy << "\n";
-            return -acopy;
-          }
-          if (is_zero(bCopy))
-            return r;
-          if (quadrant!=1)
-            CERR << "cplxgcd 1 " << acopy << "\n";
-          return -acopy*cst_i;
-        }
-#else
-	complex<double> c=gen2complex_d(acopy);
-	double d=arg(c);
-	int quadrant=int(std::floor((2*d)/M_PI));
-	switch (quadrant){
-	case 0:
+	if (is_exactly_zero(acopy))
 	  return acopy;
-	case 1:
-	  return acopy*(-cst_i);
-	case -1:
-	  return acopy*cst_i;
-	case 2: case -2:
-	  return -acopy;
-	default:
-	  return acopy;
+	gen ar,ai;
+	reim(acopy,ar,ai,context0);
+	if (is_strictly_positive(ar,context0)){
+	  if (!is_strictly_positive(-ai,context0))
+	    return acopy; // re>0, im>=0
+	  return acopy*cst_i; // re>0, im<0 -> -im>0, re>0
 	}
-#endif
+	if (is_exactly_zero(ar)){
+	  if (is_strictly_positive(ai,context0))
+	    return ai; // 0 + ai*i -> ai
+	  return -ai; // 0 - |ai|*i -> |ai|
+	}
+	// ar < 0
+	if (is_strictly_positive(ai,context0))
+	  return acopy*(-cst_i); // re<0, im>0 -> im>0, -re>0
+	return -acopy; // re<0, im<=0 -> -re>0, -im>=0
       }
       r=acopy%bCopy;
       acopy=bCopy;
       bCopy=r;
     }
+  }
+
+  static gen _CPLXgcd(const gen & a,const gen & b){ // a & b must be gen
+    if (!is_cinteger(a) || !is_cinteger(b) )
+      return plus_one;
+    if (is_exactly_zero(b))
+      return _CPLXgcd_euclid(a,b);
+    if (is_exactly_zero(a))
+      return _CPLXgcd_euclid(b,a);
+    gen ar,ai,br,bi;
+    reim(a,ar,ai,context0);
+    reim(b,br,bi,context0);
+    if (ar.type==_ZINT || ai.type==_ZINT || br.type==_ZINT || bi.type==_ZINT){
+      gen gz=gcd(gcd(ar,ai),gcd(br,bi));
+      if (!is_one(gz)){
+	ar=iquo(ar,gz);
+	ai=iquo(ai,gz);
+	br=iquo(br,gz);
+	bi=iquo(bi,gz);
+      }
+      if (is_exactly_zero(ai) && is_exactly_zero(bi))
+	return gz;
+      gen na=ar*ar+ai*ai,nb=br*br+bi*bi;
+      gen ng=gcd(na,nb);
+      if (is_one(ng))
+	return gz;
+      int maxbits=giacmax(giacmax(ar.bindigits(),ai.bindigits()),giacmax(br.bindigits(),bi.bindigits()));
+      if (ng.bindigits()<maxbits){
+	gen q;
+	gen a1(irem(ar,ng,q),irem(ai,ng,q));
+	gen b1(irem(br,ng,q),irem(bi,ng,q));
+	gen d=_CPLXgcd_euclid(a1,b1);
+	return gz*_CPLXgcd_euclid(d,ng);
+      }
+      return gz*_CPLXgcd_euclid(gen(ar,ai),gen(br,bi));
+    }
+    return _CPLXgcd_euclid(a,b);
   }
 
   static gen polygcd(const polynome & a,const polynome & b){
