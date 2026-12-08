@@ -2372,7 +2372,7 @@ namespace giac {
       const_iterateur it=v1.begin(),itend=v1.end();
       for (;it!=itend;++it){
 	if (*it==x){
-	  res=mergevecteur(res,solve_inequation(symbolic(at_superieur_egal,gen(makevecteur(g,0),_SEQ__VECT)),x,1,contextptr)); // > replaced by >= for solve((3*abs(6-x)+2*abs(3/2*x-5))=8,x)
+	  res=mergevecteur(res,solve_inequation(symbolic(at_superieur_egal,gen(makevecteur(g,0),_SEQ__VECT)),x,0,contextptr)); // > replaced by >= for solve((3*abs(6-x)+2*abs(3/2*x-5))=8,x)
 	  continue;
 	}
 	if (contains(*it,x)){
@@ -2417,7 +2417,7 @@ namespace giac {
 	if ( (g1f.type==_DOUBLE_ || g1f.type==_FLOAT_ || g1f.type==_REAL) && is_positive(-g1,contextptr))
 	  res.push_back(*it);
 	else {
-	  if (normal(abs(g1,contextptr)+g1,contextptr)==0) 
+	  if (fastsign(simplifier(-g1,contextptr),contextptr)==1 || normal(abs(g1,contextptr)+g1,contextptr)==0) 
 	    res.push_back(*it);
 	}
       }

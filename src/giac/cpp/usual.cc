@@ -384,6 +384,8 @@ namespace giac {
   static bool inv_of_proven_positive(const gen & f,GIAC_CONTEXT){
     if (f.type==_VECT)
       return false;
+    if (calc_mode(contextptr)==1)
+      return true;
     return is_one(sign(f,contextptr));
   }
 
@@ -482,7 +484,7 @@ namespace giac {
     if (is_equal(e))
       return apply_to_equal(e,ln,contextptr);
     if (e.type==_SYMB){
-      if (e._SYMBptr->sommet==at_inv && inv_of_proven_positive(e._SYMBptr->feuille,contextptr))
+      if (e._SYMBptr->sommet==at_inv && inv_of_proven_positive(e._SYMBptr->feuille,contextptr) )
 	return -ln(e._SYMBptr->feuille,contextptr);
       if (e._SYMBptr->sommet==at_exp){ 
 	if (is_real(e._SYMBptr->feuille,contextptr) ) 
@@ -3321,7 +3323,7 @@ namespace giac {
   // static symbolic symb_acosh(const gen & e){  return symbolic(at_cosh,e);  }
   static gen acoshasln(const gen & x,GIAC_CONTEXT){
     // x>=1 only: below 1 the negated ln was the conjugate of the principal value (acosh(-2.0) = 1.317-3.142*i)
-    if (re(x,contextptr)==x && is_positive(x-1,contextptr))
+    if (re(x,contextptr)==x && calc_mode(contextptr)==0 && is_positive(x-1,contextptr))
       return ln(x+sqrt(x*x-1,contextptr),contextptr);
     return ln(x+sqrt(x+1,contextptr)*sqrt(x-1,contextptr),contextptr);
   }

@@ -3599,7 +3599,7 @@ namespace giac {
 	  i=pow(-e,expo,contextptr)*sin(cst_pi*expo,contextptr);
           return;
 	}
-        if (!is_integer(expo) && !atan_tan_no_floor(contextptr) && sign(e,contextptr)!=1){
+        if (calc_mode(contextptr)==0 && !is_integer(expo) && !atan_tan_no_floor(contextptr) && sign(e,contextptr)!=1){
 	  r=symbolic(at_re,s);
 	  i=symbolic(at_im,s);
 	  return;
