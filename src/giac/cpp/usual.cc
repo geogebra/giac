@@ -3323,8 +3323,16 @@ namespace giac {
   // static symbolic symb_acosh(const gen & e){  return symbolic(at_cosh,e);  }
   static gen acoshasln(const gen & x,GIAC_CONTEXT){
     // x>=1 only: below 1 the negated ln was the conjugate of the principal value (acosh(-2.0) = 1.317-3.142*i)
-    if (re(x,contextptr)==x && calc_mode(contextptr)==0 && is_positive(x-1,contextptr))
-      return ln(x+sqrt(x*x-1,contextptr),contextptr);
+    if (re(x,contextptr)==x){
+      if (calc_mode(contextptr)==0 && is_positive(x-1,contextptr))
+        return ln(x+sqrt(x*x-1,contextptr),contextptr);
+      if (calc_mode(contextptr)==1){
+        gen res=ln(x+sqrt(x*x-1,contextptr),contextptr);
+        if (is_positive(-x,contextptr))
+          return -res; // avoid multiple sqrt but it's the opposite for example for x non real
+        return res;
+      }
+    }
     return ln(x+sqrt(x+1,contextptr)*sqrt(x-1,contextptr),contextptr);
   }
   gen acosh(const gen & e0,GIAC_CONTEXT){

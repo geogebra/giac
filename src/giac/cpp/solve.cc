@@ -4249,16 +4249,42 @@ namespace giac {
 
   // fsolve(expr,var[,interval/guess,method])
   // the names fsolve's variable argument binds (x, x=guess, [x,y], [x=1,y=2]), and what a guess reads.
-  static void fsolve_names(const gen & g,vecteur & names,vecteur & read){
-    if (g.type==_IDNT)
-      names.push_back(g);
+  static bool fsolve_is_varspec(const gen & g,int depth=0){
+    if (depth>16)
+      return false;
+    if (g.type==_IDNT || g.is_symb_of_sommet(at_at))
+      return true;
+    if (g.is_symb_of_sommet(at_equal) && g._SYMBptr->feuille.type==_VECT && g._SYMBptr->feuille._VECTptr->size()==2)
+      return fsolve_is_varspec(g._SYMBptr->feuille._VECTptr->front(),depth+1);
+    if (g.type==_VECT && g.subtype!=_ASSUME__VECT){
+      for (size_t i=0;i<g._VECTptr->size();++i){
+	if (!fsolve_is_varspec((*g._VECTptr)[i],depth+1))
+	  return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  static void fsolve_names(const gen & g,const vecteur & eqids,vecteur & names,vecteur & read,GIAC_CONTEXT,int depth=0){
+    if (g.type==_IDNT){
+      if (depth<16){
+	gen xval;
+	if (g._IDNTptr->in_eval(0,g,xval,contextptr) && xval!=g && ((xval.type==_VECT && xval.subtype!=_ASSUME__VECT && (!xval._VECTptr->empty() || !equalposcomp(eqids,g)) && fsolve_is_varspec(xval)) ||
+			((xval.type==_IDNT || (xval.is_symb_of_sommet(at_equal) && fsolve_is_varspec(xval))) && !equalposcomp(eqids,g)))){
+	  fsolve_names(xval,eqids,names,read,contextptr,depth+1);
+	  return;
+	}
+      }
+      if (!equalposcomp(names,g))
+	names.push_back(g);
+    }
     else if (g.is_symb_of_sommet(at_equal) && g._SYMBptr->feuille.type==_VECT && g._SYMBptr->feuille._VECTptr->size()==2){
-      fsolve_names(g._SYMBptr->feuille._VECTptr->front(),names,read);
+      fsolve_names(g._SYMBptr->feuille._VECTptr->front(),eqids,names,read,contextptr,depth);
       read=mergevecteur(read,lidnt(g._SYMBptr->feuille._VECTptr->back()));
     }
     else if (g.type==_VECT){
       for (size_t i=0;i<g._VECTptr->size();++i)
-	fsolve_names((*g._VECTptr)[i],names,read);
+	fsolve_names((*g._VECTptr)[i],eqids,names,read,contextptr,depth);
     }
   }
   static void fsolve_restore(const vecteur & names,const vecteur & held,GIAC_CONTEXT){
@@ -4275,8 +4301,8 @@ namespace giac {
     // evalf's the names of its equation, and a name holding BesselJ(1,2) at 40 digits failed with Bad Argument Value.
     vecteur names,held;
     if (args.type==_VECT && args.subtype==_SEQ__VECT && args._VECTptr->size()>=2){
-      vecteur read;
-      fsolve_names((*args._VECTptr)[1],names,read);
+      vecteur eqids=lidnt((*args._VECTptr)[0]),read;
+      fsolve_names((*args._VECTptr)[1],eqids,names,read,contextptr);
       for (size_t i=2;i<args._VECTptr->size();++i)
 	read=mergevecteur(read,lidnt((*args._VECTptr)[i]));
       for (size_t i=0;i<names.size();++i){
