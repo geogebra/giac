@@ -1214,8 +1214,16 @@ SWIGEXPORT jlong JNICALL Java_javagiac_giacJNI_new_1gen_1_1SWIG_125(JNIEnv *jenv
   arg1 = &arg1_str;
   jenv->ReleaseStringUTFChars(jarg1, arg1_pstr); 
   arg2 = *(giac::context **)&jarg2; 
-  result = (giac::gen *)new giac::gen((std::string const &)*arg1,arg2);
-  *(giac::gen **)&jresult = result; 
+  try {
+    result = (giac::gen *)new giac::gen((std::string const &)*arg1,arg2);
+  } catch (std::exception &e) {
+    SWIG_JavaThrowException(jenv, SWIG_JavaRuntimeException, e.what());
+    return 0;
+  } catch (...) {
+    SWIG_JavaThrowException(jenv, SWIG_JavaRuntimeException, "Unknown C++ exception in gen constructor");
+    return 0;
+  }
+  *(giac::gen **)&jresult = result;
   return jresult;
 }
 
@@ -1460,6 +1468,12 @@ SWIGEXPORT jlong JNICALL Java_javagiac_giacJNI_gen_1eval(JNIEnv *jenv, jclass jc
       result = ((giac::gen const *)arg1)->eval(arg2,(giac::context const *)arg3); 
     } catch (std::runtime_error &e) {
       std::cout << "An exception occurred in eval: " << e.what() << "\n";
+    } catch (std::exception &e) {
+      SWIG_JavaThrowException(jenv, SWIG_JavaRuntimeException, e.what());
+      return 0;
+    } catch (...) {
+      SWIG_JavaThrowException(jenv, SWIG_JavaRuntimeException, "Unknown C++ exception in eval");
+      return 0;
     }
   }
   *(giac::gen **)&jresult = new giac::gen((const giac::gen &)result); 
@@ -1580,9 +1594,21 @@ SWIGEXPORT jstring JNICALL Java_javagiac_giacJNI_gen_1print_1_1SWIG_10(JNIEnv *j
   (void)jarg1_;
   (void)jarg2_;
   arg1 = *(giac::gen **)&jarg1; 
-  arg2 = *(giac::context **)&jarg2; 
-  result = ((giac::gen const *)arg1)->print(arg2);
-  jresult = jenv->NewStringUTF((&result)->c_str()); 
+  arg2 = *(giac::context **)&jarg2;
+  if (!arg1) {
+    SWIG_JavaThrowException(jenv, SWIG_JavaNullPointerException, "giac::gen pointer is null");
+    return 0;
+  }
+  try {
+    result = ((giac::gen const *)arg1)->print(arg2);
+  } catch (std::exception &e) {
+    SWIG_JavaThrowException(jenv, SWIG_JavaRuntimeException, e.what());
+    return 0;
+  } catch (...) {
+    SWIG_JavaThrowException(jenv, SWIG_JavaRuntimeException, "Unknown C++ exception in print");
+    return 0;
+  }
+  jresult = jenv->NewStringUTF((&result)->c_str());
   return jresult;
 }
 

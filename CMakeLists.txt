@@ -102,7 +102,19 @@ if(WIN32)
 endif()
 
 set(CMAKE_CXX_STANDARD 11)
-set(CMAKE_CXX_FLAGS "-fpermissive -std=c++0x")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fpermissive -std=c++0x -fno-strict-aliasing")
+
+option(GIAC_HARDENED_STL "Enable STL bounds checking (_GLIBCXX_ASSERTIONS / _LIBCPP_HARDENING_MODE_EXTENSIVE)" OFF)
+option(GIAC_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+if(GIAC_HARDENED_STL)
+    add_compile_definitions(GIAC_HARDENED_STL _GLIBCXX_ASSERTIONS _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE)
+endif()
+
+if(GIAC_SANITIZERS)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
 
 set(GIAC_SOURCES
         src/giac/cpp/alg_ext.cc
@@ -278,7 +290,9 @@ add_library(javagiac SHARED
 # Note the order: MPFR must precede GMP!
 target_link_libraries(javagiac ${MPFR_STATIC} ${GMP_STATIC})
 
-set_target_properties(javagiac PROPERTIES LINK_FLAGS -s) # strip
+if(NOT GIAC_SANITIZERS)
+    set_target_properties(javagiac PROPERTIES LINK_FLAGS -s) # strip
+endif()
 
 target_include_directories(javagiac PUBLIC
         ${CMAKE_SOURCE_DIR}/src/jni/jdkHeaders
@@ -301,7 +315,9 @@ endif()
 if(LINUX)
     target_include_directories(javagiac PUBLIC
         ${CMAKE_SOURCE_DIR}/src/jni/jdkHeaders/linux)
-    target_link_options(javagiac PRIVATE -static-libgcc -static-libstdc++)
+    if(NOT GIAC_SANITIZERS)
+        target_link_options(javagiac PRIVATE -static-libgcc -static-libstdc++)
+    endif()
 endif()
 
 if(WIN32)

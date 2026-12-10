@@ -188,6 +188,7 @@ def giacSpecificSettings(cppCompiler, linker, targetPlatform) {
     cppCompiler.define 'TIMEOUT'
     cppCompiler.args '-fexceptions'
     cppCompiler.args '-O2' // standard optimization (default)
+    cppCompiler.args '-fno-strict-aliasing'
     cppCompiler.args '-I.'
 
     // Architecture based settings:
@@ -224,7 +225,6 @@ def giacSpecificSettings(cppCompiler, linker, targetPlatform) {
         cppCompiler.define 'SIZEOF_VOID_P', '8'
 
         cppCompiler.args '-I', file('src/jni/jdkHeaders/linux').toString()
-        cppCompiler.args '-fno-strict-aliasing' // maybe not needed
         cppCompiler.args '-DPIC' // maybe not needed
         cppCompiler.args '-fpermissive'
 
@@ -242,7 +242,6 @@ def giacSpecificSettings(cppCompiler, linker, targetPlatform) {
         cppCompiler.args '-I', file('src/jni/jdkHeaders/linux').toString()
         // overwrite standard headers with custom android headers
         cppCompiler.args '-iquote', file("src/giac/headers/android/${targetPlatform.architecture.name}").toString()
-        cppCompiler.args '-fno-strict-aliasing' // maybe not needed
         cppCompiler.args '-DPIC' // maybe not needed
         cppCompiler.args '-fPIC' // android 6.0 doesn't load libraries which have text relocations
 
