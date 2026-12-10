@@ -1462,7 +1462,11 @@ SWIGEXPORT jlong JNICALL Java_javagiac_giacJNI_gen_1eval(JNIEnv *jenv, jclass jc
   (void)jarg3_;
   arg1 = *(giac::gen **)&jarg1; 
   arg2 = (int)jarg2; 
-  arg3 = *(giac::context **)&jarg3; 
+  arg3 = *(giac::context **)&jarg3;
+  if (!arg1) {
+    SWIG_JavaThrowException(jenv, SWIG_JavaNullPointerException, "giac::gen pointer is null");
+    return 0;
+  }
   {
     try {
       result = ((giac::gen const *)arg1)->eval(arg2,(giac::context const *)arg3); 
