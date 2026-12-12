@@ -850,7 +850,8 @@ namespace giac {
     if (is_equal(e))
       return apply_to_equal(e,atan,contextptr);
     vecteur v1(loptab(e,sincostan_tab));
-    if ((series_flags(contextptr)&8)==0 && v1.size()>1){
+    // bug for arctan((cot(x)+sqrt(a+b-sqrt(a)*sqrt(a+b))/(a+b)^(3/4)));
+    if (0 && (series_flags(contextptr)&8)==0 && v1.size()>1){
       gen e1=ratnormal(_trigtan(e,contextptr),contextptr);
       if (loptab(e1,sincostan_tab).size()<=1)
 	return atan(e1,contextptr);

@@ -19643,7 +19643,52 @@ void G_idn(vector<unsigned> & G,size_t s){
   }
 
 
+  // 4 scalar products mod p, entries in [0,p): unsigned 64 bits accumulation by
+  // blocks of K products (K*p^2<2^63: K=32 for p<2^29, K=2 for p<2^31), one reduction
+  // per block (vectorized by the compiler at -O3, with or without -mavx2; the former
+  // AVX2 code with Vec4q needed a 64 bits arithmetic shift, emulated in AVX2, and was
+  // slower than this scalar code)
+  template<int K>
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__INTEL_COMPILER)
+  __attribute__((optimize("O3")))
+#endif
+  void multmod_positive4_block(const int * a,const int * b,const int * c,const int * d,const int * w,int S,int p,int &res1,int & res2,int & res3,int & res4){
+    typedef unsigned long long ull;
+    const ull P=ull(p)*ull(p)*K;
+    ull R1=unsigned(res1),R2=unsigned(res2),R3=unsigned(res3),R4=unsigned(res4);
+    int i=0;
+    for (;i+K<=S;i+=K){
+      ull s1=0,s2=0,s3=0,s4=0;
+      for (int k=i;k<i+K;++k){
+        ull j=unsigned(w[k]);
+        s1 += ull(unsigned(a[k]))*j;
+        s2 += ull(unsigned(b[k]))*j;
+        s3 += ull(unsigned(c[k]))*j;
+        s4 += ull(unsigned(d[k]))*j;
+      }
+      R1 += s1; R1 = R1>=P?R1-P:R1;
+      R2 += s2; R2 = R2>=P?R2-P:R2;
+      R3 += s3; R3 = R3>=P?R3-P:R3;
+      R4 += s4; R4 = R4>=P?R4-P:R4;
+    }
+    for (;i<S;++i){
+      ull j=unsigned(w[i]);
+      R1 += ull(unsigned(a[i]))*j;
+      R2 += ull(unsigned(b[i]))*j;
+      R3 += ull(unsigned(c[i]))*j;
+      R4 += ull(unsigned(d[i]))*j;
+    }
+    res1=int(R1%unsigned(p)); res2=int(R2%unsigned(p)); res3=int(R3%unsigned(p)); res4=int(R4%unsigned(p));
+  }
+
   void multmod_positive4(const vector<int> & v1, const vector<int> & v2,const vector<int> & v3,const vector<int> & v4,const vector<int> & w,int p,int &res1,int & res2,int & res3,int & res4){
+    if (p>0 && !v1.empty() && v1.size()==w.size() && res1>=0 && res2>=0 && res3>=0 && res4>=0){
+      if (p<(1<<29))
+        multmod_positive4_block<32>(&v1.front(),&v2.front(),&v3.front(),&v4.front(),&w.front(),int(w.size()),p,res1,res2,res3,res4);
+      else
+        multmod_positive4_block<2>(&v1.front(),&v2.front(),&v3.front(),&v4.front(),&w.front(),int(w.size()),p,res1,res2,res3,res4);
+      return;
+    }
     longlong r1=res1,r2=res2,r3=res3,r4=res4;
     longlong p2=extend(p)*p,p4=4*p2;
     vector<int>::const_iterator it1=v1.begin(),itend=v1.end(),itend4=itend-4,it2=v2.begin(),it3=v3.begin(),it4=v4.begin(),jt=w.begin(),jtend=w.end();
@@ -19821,6 +19866,172 @@ void G_idn(vector<unsigned> & G,size_t s){
       mv[i4[i]]=multmod_positive(m[i4[i+1]],v,p);
   }
 
+  // multiplication matrices by the coordinates in the basis lm of the quotient,
+  // kept per thread (one prime) and reused for all linear forms s=sum c_i*x_i
+  // (separation search, minimal polynomial, rur_general)
+  template<class tdeg_t,class modint_t,class modint_t2>
+  void rur_multmatrix(const vectpolymod<tdeg_t,modint_t> & gbmod,const polymod<tdeg_t,modint_t> & lm,const polymod<tdeg_t,modint_t> & s,modint_t p,vector< vector<int> > & multsout,vector<int> & multvout,bool transpose);
+  struct rur_cmat_t {
+    vector<int> multv; // multv[col]>=0: x_i*lm[col]=lm[multv[col]], otherwise dense column
+    vector< vector<int> > cols; // dense columns, in col order
+  };
+  struct rur_cmat_cache_t {
+    int p,S,gbsize; const void * gbptr;
+    vector<rur_cmat_t> M; vector<bool> done;
+    rur_cmat_cache_t():p(0),S(0),gbsize(0),gbptr(0){}
+    void clear(){ M.clear(); done.clear(); p=0; S=0; gbsize=0; gbptr=0; }
+  };
+  thread_local rur_cmat_cache_t rur_cmat_cache;
+  int rur_sparse_mult=1; // use coordinate multiplication matrices for linear forms
+  int rur_separate_general=1; // 1: separating form search and RUR in the general case (rur_general)
+  // set in rur_compute: rur_minpoly may return as soon as s is known not to be cyclic
+  thread_local bool rur_quick_noncyclic=false;
+  struct rur_cmat_guard {
+    bool save;
+    rur_cmat_guard():save(rur_quick_noncyclic){ rur_quick_noncyclic=rur_separate_general!=0; }
+    ~rur_cmat_guard(){ rur_cmat_cache.clear(); rur_quick_noncyclic=save; }
+  };
+
+  template<class tdeg_t,class modint_t,class modint_t2>
+  const rur_cmat_t & rur_cmat_get(const vectpolymod<tdeg_t,modint_t> & gbmod,const polymod<tdeg_t,modint_t> & lm,int p,int i){
+    rur_cmat_cache_t & C=rur_cmat_cache;
+    int S=int(lm.coord.size()),d=rur_dim(lm.dim,lm.order);
+    if (C.p!=p || C.S!=S || C.gbsize!=int(gbmod.size()) || C.gbptr!=(const void *)&gbmod.front() || int(C.M.size())!=d){
+      C.clear();
+      C.p=p; C.S=S; C.gbsize=int(gbmod.size()); C.gbptr=(const void *)&gbmod.front();
+      C.M.resize(d); C.done.assign(d,false);
+    }
+    if (!C.done[i]){
+      polymod<tdeg_t,modint_t> xi(lm.order,lm.dim);
+      index_t l(lm.dim); l[i]=1;
+      xi.coord.push_back(T_unsigned<modint_t,tdeg_t>(1,tdeg_t(l,lm.order)));
+      rur_multmatrix<tdeg_t,modint_t,modint_t2>(gbmod,lm,xi,p,C.M[i].cols,C.M[i].multv,false);
+      C.done[i]=true;
+      if (debug_infolevel>1){
+        CERR << CLOCK()*1e-6 << " rur coordinate " << i << " multiplication matrix, dense columns " << C.M[i].cols.size() << "/" << S << '\n';
+      }
+    }
+    return C.M[i];
+  }
+
+  // s=sum c[i]*x_i (i<d) ? c positive mod p
+  template<class tdeg_t,class modint_t>
+  bool rur_linear_form(const polymod<tdeg_t,modint_t> & s,int d,int p,vector<int> & c){
+    c.assign(d,0);
+    if (s.coord.empty()) return false;
+    vector<tdeg_t> xs;
+    for (int i=0;i<d;++i){
+      index_t l(s.dim); l[i]=1;
+      xs.push_back(tdeg_t(l,s.order));
+    }
+    for (size_t k=0;k<s.coord.size();++k){
+      int i=0;
+      for (;i<d;++i){
+        if (s.coord[k].u==xs[i]) break;
+      }
+      if (i==d) return false;
+      longlong g=longlong(s.coord[k].g)%p;
+      if (g<0) g+=p;
+      c[i]=int(g);
+    }
+    return true;
+  }
+
+  // out = v*M (v row vector), M = sum c_i M_i
+  void rur_cmat_vecmul(const vector<const rur_cmat_t *> & Ms,const vector<int> & c,const vector<int> & v,int p,vector<int> & out,vector<int> & tmp){
+    int S=int(v.size());
+    bool first=true;
+    for (size_t i=0;i<Ms.size();++i){
+      if (!c[i] || !Ms[i]) continue;
+      multmod_positive(v,Ms[i]->cols,Ms[i]->multv,p,tmp);
+      if (first){
+        if (c[i]==1)
+          out.swap(tmp);
+        else {
+          out.resize(S);
+          for (int k=0;k<S;++k) out[k]=(longlong(c[i])*tmp[k])%p;
+        }
+        first=false;
+        continue;
+      }
+      if (c[i]==1){
+        for (int k=0;k<S;++k){
+          int r=out[k]+tmp[k]-p;
+          out[k]=r+((r>>31)&p);
+        }
+      }
+      else {
+        for (int k=0;k<S;++k)
+          out[k]=(out[k]+longlong(c[i])*tmp[k])%p;
+      }
+    }
+    if (first) out.assign(S,0);
+  }
+
+  // dense columns of M = sum c_i M_i (column col of M in cols[col])
+  void rur_cmat_combine(const vector<const rur_cmat_t *> & Ms,const vector<int> & c,int S,int p,vector< vector<int> > & cols){
+    cols.assign(S,vector<int>());
+    vector<longlong> acc(S);
+    vector<int> pos(Ms.size(),0);
+    longlong p2=longlong(p)*p;
+    for (int col=0;col<S;++col){
+      for (int k=0;k<S;++k) acc[k]=0;
+      for (size_t i=0;i<Ms.size();++i){
+        if (!c[i] || !Ms[i]) continue;
+        const rur_cmat_t & M=*Ms[i];
+        longlong ci=c[i];
+        int dest=M.multv[col];
+        if (dest>=0){
+          acc[dest]=(acc[dest]+ci)%p;
+          continue;
+        }
+        const vector<int> & column=M.cols[pos[i]]; ++pos[i];
+        for (int k=0;k<S;++k){
+          longlong r=acc[k]+ci*column[k]-p2;
+          acc[k]=r+((r>>63)&p2);
+        }
+      }
+      vector<int> & res=cols[col];
+      res.resize(S);
+      for (int k=0;k<S;++k) res[k]=int(acc[k]%p);
+    }
+  }
+
+  // out = M*v, M = sum c_i M_i
+  void rur_cmat_matvec(const vector<const rur_cmat_t *> & Ms,const vector<int> & c,const vector<int> & v,int p,vector<int> & out,vector<longlong> & acc){
+    int S=int(v.size());
+    longlong p2=longlong(p)*p;
+    acc.assign(S,0);
+    for (size_t i=0;i<Ms.size();++i){
+      if (!c[i] || !Ms[i]) continue;
+      const rur_cmat_t & M=*Ms[i];
+      longlong ci=c[i];
+      int j=0;
+      for (int col=0;col<S;++col){
+        int dest=M.multv[col];
+        int x=v[col];
+        if (dest>=0){
+          if (x){
+            longlong r=acc[dest]+ci*x-p2;
+            acc[dest]=r+((r>>63)&p2);
+          }
+          continue;
+        }
+        const vector<int> & column=M.cols[j]; ++j;
+        if (!x) continue;
+        longlong xc=(ci*x)%p;
+        longlong * at=&acc[0];
+        const int * ct=&column[0],* ctend=ct+S;
+        for (;ct!=ctend;++at,++ct){
+          longlong r=*at+xc*(*ct)-p2;
+          *at=r+((r>>63)&p2);
+        }
+      }
+    }
+    out.resize(S);
+    for (int k=0;k<S;++k) out[k]=int(acc[k]%p);
+  }
+
   // Compute minimal polynomial of s
   // If it has max degree, then M will contain
   //   M[0] = ? (minpoly if Hankel successful)
@@ -19844,14 +20055,40 @@ void G_idn(vector<unsigned> & G,size_t s){
       polymod<tdeg_t,modint_t> cur(order,dim);
       vector<int> tmp(S),tmp1;
       vecteur tmpv(S);
-      vector< vector<int> > mults(S,vector<int>(S)),tmpm; int multspos=0;
+      // sparse: s is a linear form, use the coordinates multiplication matrices
+      vector<int> lc,tmpv_int; vector<const rur_cmat_t *> Ms; vector<longlong> acc;
+      bool sparse=rur_sparse_mult && sizeof(modint_t)==sizeof(int) && rur_linear_form(s,rur_dim(dim,order),int(p),lc),combine=false;
+      if (sparse){
+        // cost of a product: sum of the dense columns of the coordinates
+        // (a linear form with 2 terms or more gives a dense matrix otherwise)
+        Ms.resize(lc.size());
+        size_t ncols=0,nterms=0;
+        for (size_t i=0;i<lc.size();++i){
+          if (lc[i]){
+            Ms[i]=&rur_cmat_get<tdeg_t,modint_t,modint_t2>(gbmod,lm,int(p),int(i));
+            ncols += Ms[i]->cols.size();
+            ++nterms;
+          }
+        }
+        if (nterms>1 && ncols>0.8*S){
+          sparse=false;
+          combine=true;
+        }
+      }
+      vector< vector<int> > mults((sparse||combine)?0:S,vector<int>(S)),tmpm; int multspos=0;
       vector<int> multv(S);
+      if (combine){
+        // dense matrix of s from the coordinates matrices (no reduction)
+        rur_cmat_combine(Ms,lc,S,int(p),mults);
+        for (int i=0;i<S;++i) multv[i]=-1;
+        multspos=S;
+      }
       polymod<tdeg_t,modint_t> gblm(order,dim);
       vector< polymod<tdeg_t,modint_t> > missed;
       rur_gblm(gbmod,gblm);
       reverse(gblm.coord.begin(),gblm.coord.end());
-      int miss=0; bool missed_at_end=true; vector<int> missed_pos;
-      for (int i=0;i<S;++i){
+      int miss=0; bool missed_at_end=!sparse && !combine; vector<int> missed_pos;
+      for (int i=0;!sparse && !combine && i<S;++i){
 	cur.coord.clear();
 	cur.coord.push_back(lm.coord[i]);
 	rur_mult(s,cur,p,TMP1,TMP2);
@@ -19921,8 +20158,10 @@ void G_idn(vector<unsigned> & G,size_t s){
 	}
 #endif
       }
-      mults.resize(multspos);
-      tran_vect_vector_int(mults,tmpm); tmpm.swap(mults);  
+      if (!sparse){
+        mults.resize(multspos);
+        tran_vect_vector_int(mults,tmpm); tmpm.swap(mults);
+      }
       if (debug_infolevel)
 	CERR << CLOCK()*1e-6 << " missed " << miss << ", rur * xi" << '\n';
       // s^i is obtained by multiplying mults by the coordinates of s^[i-1]
@@ -19973,7 +20212,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 	if (nonzero[i]) count++; 
       }
       if (//0 && 
-	  count<S/10){
+	  sparse || count<S/10){
 	if (debug_infolevel>1) CERR << CLOCK()*1e-6 << "Hankel start\n" ;
 	// IMPROVE: compute s^0 to s^[2S-1] (instead of s^0 to s^S)
 	// take coordinate of index corresponding to 1 in lm
@@ -20001,13 +20240,19 @@ void G_idn(vector<unsigned> & G,size_t s){
 	      hankelsystb[j][i]=multmod_positive(Kxi[j],tmp,p);
 	  }
 	  g[i]=tmp.back();
-	  multmod_positive(tmp,tmpm,multv,p,tmp1); 
+	  if (sparse)
+	    rur_cmat_vecmul(Ms,lc,tmp,p,tmp1,tmpv_int);
+	  else
+	    multmod_positive(tmp,tmpm,multv,p,tmp1); 
 	  tmp.swap(tmp1);
 	}
 	if (debug_infolevel>1) CERR << CLOCK()*1e-6 << " Hankel mult part 2\n" ;
 	for (int i=S;i<2*S;++i){
 	  g[i]=tmp.back();
-	  multmod_positive(tmp,tmpm,multv,p,tmp1); 
+	  if (sparse)
+	    rur_cmat_vecmul(Ms,lc,tmp,p,tmp1,tmpv_int);
+	  else
+	    multmod_positive(tmp,tmpm,multv,p,tmp1); 
 	  tmp.swap(tmp1);
 	}
 	if (debug_infolevel>1) CERR << CLOCK()*1e-6 << " Hankel mult end\n" ;
@@ -20028,6 +20273,12 @@ void G_idn(vector<unsigned> & G,size_t s){
 	  }
 	  //egcd_pade(x2n,V,S,A,B,&env);
 	  if (debug_infolevel) CERR << CLOCK()*1e-6 << " Hankel after Pade degrees " << S << "," << A.size() << "," << B.size() << "\n" ;
+	  if (rur_quick_noncyclic && int(B.size())<S+1){
+	    // the sequence has a recurrence of degree <S: s is not cyclic
+	    // (the general case is handled by rur_general)
+	    m=B; reverse(m.begin(),m.end()); m=trim(m,0);
+	    return true;
+	  }
 	  reverse(B.begin(),B.end());
 	  while (B.size()<S+1)
 	    B.push_back(0);
@@ -20114,7 +20365,10 @@ void G_idn(vector<unsigned> & G,size_t s){
       if (debug_infolevel>1)
 	CERR << CLOCK()*1e-6 << " rur start v<-M*v\n";
       for (int i=0;i<S;++i){
-	multmod_positive(mults,multv,tmp,p,tmp1); 
+	if (sparse)
+	  rur_cmat_matvec(Ms,lc,tmp,p,tmp1,acc);
+	else
+	  multmod_positive(mults,multv,tmp,p,tmp1); 
 	tmp.swap(tmp1);
 	K.push_back(tmp);
       }
@@ -20261,6 +20515,376 @@ void G_idn(vector<unsigned> & G,size_t s){
       if (v[j])
 	tmp.coord.push_back(T_unsigned<modint_t,tdeg_t>(v[j],tdeg_t(index_m(l),order)));
     }
+  }
+
+
+  // Separating linear forms and RUR in the general case (not necessarily cyclic
+  // quotient algebra), after Demin, Rouillier, Ruiz, "Reading Rational Univariate
+  // Representations on lexicographic Groebner bases" (2024), see also zds.mpl
+  // multiplication matrix by s in the basis lm of the quotient
+  // (partially sparse: column i is e_multv[i] if multv[i]>=0, otherwise a column of mults)
+  template<class tdeg_t,class modint_t,class modint_t2>
+  void rur_multmatrix(const vectpolymod<tdeg_t,modint_t> & gbmod,const polymod<tdeg_t,modint_t> & lm,const polymod<tdeg_t,modint_t> & s,modint_t p,vector< vector<int> > & multsout,vector<int> & multvout,bool transpose){
+    int S=int(lm.coord.size()),dim=lm.dim;
+    order_t order=lm.order;
+    polymod<tdeg_t,modint_t> TMP1(order,dim),TMP2(order,dim);
+    vector<unsigned> G; G_idn(G,gbmod.size());
+      // matrix of multiplication by s of all monomials in lm
+      // stored as a partially sparse matrix in mults/multv
+      polymod<tdeg_t,modint_t> cur(order,dim);
+      vector<int> tmp(S),tmp1;
+      vecteur tmpv(S);
+      vector< vector<int> > mults(S,vector<int>(S)),tmpm; int multspos=0;
+      vector<int> multv(S);
+      polymod<tdeg_t,modint_t> gblm(order,dim);
+      vector< polymod<tdeg_t,modint_t> > missed;
+      rur_gblm(gbmod,gblm);
+      reverse(gblm.coord.begin(),gblm.coord.end());
+      int miss=0; bool missed_at_end=true; vector<int> missed_pos;
+      for (int i=0;i<S;++i){
+	cur.coord.clear();
+	cur.coord.push_back(lm.coord[i]);
+	rur_mult(s,cur,p,TMP1,TMP2);
+	cur.coord.swap(TMP1.coord);
+	bool red=false;
+	if (cur.coord.size()==1 && cur.coord.front().g==1){
+	  // if lm*s has one monomial
+	  // it might be in the list of the basis monomials
+	  // or it might be a leading coeff of one of the gbasis elements
+	  typename std::vector< T_unsigned<modint_t,tdeg_t> >::const_iterator jt=lm.coord.begin(),jtend=lm.coord.end(),jt_=jt;
+	  if (dicho<tdeg_t,modint_t>(jt_,jtend,cur.coord.front().u,order)){
+	    multv[i]=jt_-jt;
+	    continue;
+	  }
+	  jt=gblm.coord.begin();jtend=gblm.coord.end();
+	  if (dicho<tdeg_t,modint_t>(jt,jtend,cur.coord.front().u,order)){
+	    int curpos=jtend-jt;
+	    const polymod<tdeg_t,modint_t> & curgb=gbmod[curpos-1];
+	    jt=curgb.coord.begin()+1; jtend=curgb.coord.end();
+	    cur.coord.clear(); cur.coord.reserve(jtend-jt);
+	    for (;jt!=jtend;++jt){
+	      cur.coord.push_back(T_unsigned<modint_t,tdeg_t>(-jt->g,jt->u));
+	    }
+	    red=true;
+	  }
+	}
+	if (!red){
+	  miss++;
+	  if (missed_at_end){
+	    missed.push_back(cur); 
+	    missed_pos.push_back(multspos); 
+	    cur.coord.clear();
+	  }
+	  else
+	    reducesmallmod(cur,gbmod,G,-1,p,TMP1,false);
+	}
+	multv[i]=-1;
+	rur_coordinates(cur,lm,tmp);
+	make_positive(tmp,p);
+	mults[multspos].swap(tmp); ++multspos; // mults.push_back(tmp);
+      }
+      if (missed_at_end){
+	bool doit=true;
+	if (//0 && 
+	    miss>=0.1*S){
+	  doit=zsimult_reduce<tdeg_t,modint_t,modint_t2>(missed,gbmod,p,false,1); // done if it returns 0
+	}
+	if (doit) {
+	  for (int i=0;i<miss;++i){
+	    reducesmallmod(missed[i],gbmod,G,-1,p,TMP1,false);
+	  }
+	}
+#if 1
+	for (int i=0;i<miss;++i){
+	  mults[missed_pos[i]].resize(tmp.size());
+	}
+	for (int i=0;i<miss;++i){
+	  rur_coordinates(missed[i],lm,tmp);
+	  make_positive(tmp,p);
+	  mults[missed_pos[i]].swap(tmp);
+	}
+#else
+	for (int i=0;i<miss;++i){
+	  rur_coordinates(missed[i],lm,tmp);
+	  make_positive(tmp,p);
+	  mults[missed_pos[i]]=tmp;
+	}
+#endif
+      }
+      mults.resize(multspos);
+      if (transpose){
+        tran_vect_vector_int(mults,tmpm); tmpm.swap(mults);
+      }
+    multsout.swap(mults);
+    multvout.swap(multv);
+  }
+
+  // incremental echelon form mod p of vectors of the quotient, keeping for each
+  // row its combination of the monomials (numbered by order of insertion)
+  struct rur_echelon_t {
+    int S,p;
+    vector< vector<int> > rows,comb;
+    vector<int> pivrow;
+    void init(int S_,int p_){ S=S_; p=p_; rows.clear(); comb.clear(); pivrow.assign(S,-1); }
+    // v: coordinates of monomial number mono; returns true if independent (added)
+    // otherwise dep is the relation sum dep[i]*monomial_i=0 with dep[mono]=1
+    bool add(vector<int> v,int mono,vector<int> & dep){
+      vector<int> c(mono+1);
+      c[mono]=1;
+      int first=-1;
+      for (int k=0;k<S;++k){
+        int x=v[k];
+        if (!x) continue;
+        int r=pivrow[k];
+        if (r<0){
+          if (first<0) first=k;
+          continue;
+        }
+        longlong mx=p-x;
+        const vector<int> & row=rows[r];
+        for (int l=k;l<S;++l){
+          if (row[l]) v[l]=(v[l]+mx*row[l])%p;
+        }
+        const vector<int> & cr=comb[r];
+        for (int l=0;l<int(cr.size());++l){
+          if (cr[l]) c[l]=(c[l]+mx*cr[l])%p;
+        }
+      }
+      // first nonzero
+      for (first=0;first<S;++first){
+        if (v[first]) break;
+      }
+      if (first==S){
+        dep.swap(c);
+        return false;
+      }
+      longlong inv=invmod(v[first],p); if (inv<0) inv+=p;
+      for (int l=first;l<S;++l){
+        if (v[l]) v[l]=(v[l]*inv)%p;
+      }
+      for (int l=0;l<int(c.size());++l){
+        if (c[l]) c[l]=(c[l]*inv)%p;
+      }
+      pivrow[first]=int(rows.size());
+      rows.push_back(v);
+      comb.push_back(c);
+      return true;
+    }
+  };
+
+  // polynomial mod p from int coefficients (lowest degree first) to modpoly
+  inline void rur_int2modpoly(const vector<int> & c,modpoly & res){
+    res.clear();
+    for (int i=int(c.size())-1;i>=0;--i)
+      res.push_back(c[i]);
+    res=trim(res,0);
+  }
+  inline void rur_rem(const modpoly & a,const modpoly & f,environment * env,modpoly & r){
+    modpoly q;
+    DivRem(a,f,env,q,r);
+  }
+  inline void rur_mulrem(const modpoly & a,const modpoly & b,const modpoly & f,environment * env,modpoly & r){
+    modpoly t;
+    mulmodpoly(a,b,env,t);
+    rur_rem(t,f,env,r);
+  }
+  // inverse of a modulo f (gcd(a,f)=1), false otherwise
+  inline bool rur_invrem(const modpoly & a,const modpoly & f,environment * env,modpoly & r){
+    modpoly u,v,d;
+    egcd(a,f,env,u,v,d);
+    if (d.size()!=1 || is_zero(d[0])) return false;
+    gen di=invmod(d[0],env->modulo);
+    mulmodpoly(u,di,env,r);
+    rur_rem(r,f,env,r);
+    return true;
+  }
+
+  int rur_general_debug=0;
+  // test if s separates the zeros, by computing for each coordinate x_j the
+  // lexicographic Groebner basis of the ideal intersected with K[T,x_j]
+  // (T the multiplication by s, FGLM on the monomials x_j^a*T^b).
+  // returns 1 if s is separating, then fbar is the squarefree part of the
+  // minimal polynomial of s, coords[j] the polynomial h_j with x_j=h_j(s) mod fbar
+  // returns 0 if s is not separating, failj a coordinate where it fails
+  // returns -1 on error
+  template<class tdeg_t,class modint_t,class modint_t2>
+  int rur_general(const vectpolymod<tdeg_t,modint_t> & gbmod,const polymod<tdeg_t,modint_t> & lm,const polymod<tdeg_t,modint_t> & s,modint_t p,int & failj,modpoly & fbar,vector<modpoly> & coords,const vector<int> * order_j=0,bool stop_if_cyclic=false){
+    int S=int(lm.coord.size()),dim=lm.dim;
+    order_t order=lm.order;
+    int d=rur_dim(dim,order);
+    environment env; env.modulo=p; env.moduloon=true;
+    environment * envptr=&env;
+    if (S==0) return -1;
+    vector< vector<int> > MT; vector<int> MTv;
+    vector<int> lc; vector<const rur_cmat_t *> Ms; vector<longlong> acc;
+    bool sparse=rur_sparse_mult && sizeof(modint_t)==sizeof(int) && rur_linear_form(s,d,int(p),lc);
+    if (sparse){
+      Ms.resize(d);
+      size_t ncols=0,nterms=0;
+      for (int i=0;i<d;++i){
+        if (lc[i]){
+          Ms[i]=&rur_cmat_get<tdeg_t,modint_t,modint_t2>(gbmod,lm,int(p),i);
+          ncols += Ms[i]->cols.size();
+          ++nterms;
+        }
+      }
+      if (nterms>1 && ncols>0.8*S)
+        sparse=false;
+    }
+    if (!sparse)
+      rur_multmatrix<tdeg_t,modint_t,modint_t2>(gbmod,lm,s,p,MT,MTv,true);
+    // Krylov T^b*1
+    rur_echelon_t E0; E0.init(S,p);
+    vector< vector<int> > rawT;
+    vector<int> v(S),w,dep;
+    v[S-1]=1; // the monomial 1 is the last of lm
+    int l=0;
+    for (;l<=S;++l){
+      rawT.push_back(v);
+      if (!E0.add(v,l,dep))
+        break;
+      if (sparse)
+        rur_cmat_matvec(Ms,lc,v,p,w,acc);
+      else
+        multmod_positive(MT,MTv,v,p,w);
+      v.swap(w);
+    }
+    if (l>S) return -1;
+    rawT.pop_back();
+    // minimal polynomial of T: dep (lowest degree first), degree l
+    modpoly f; rur_int2modpoly(dep,f);
+    modpoly f1=derivative(f,envptr);
+    modpoly g=gcd(f,f1,envptr);
+    fbar=operator_div(f,g,envptr);
+    if (!fbar.empty() && !is_one(fbar.front())){
+      gen c=invmod(fbar.front(),p);
+      mulmodpoly(fbar,c,envptr,fbar);
+    }
+    if (rur_general_debug)
+      CERR << CLOCK()*1e-6 << " rur_general " << s << " minpoly degree " << l << " squarefree " << int(fbar.size())-1 << " dimension " << S << '\n';
+    if (stop_if_cyclic && l==S)
+      return 2; // cyclic, the caller will use rur_minpoly
+    coords.clear(); coords.resize(d);
+    // coordinate T itself
+    vector<int> jorder;
+    if (order_j) jorder=*order_j;
+    else for (int j=d-1;j>=0;--j) jorder.push_back(j);
+    for (int jj=0;jj<int(jorder.size());++jj){
+      int j=jorder[jj];
+      polymod<tdeg_t,modint_t> xj(order,dim);
+      index_t lj(dim); lj[j]=1;
+      xj.coord.push_back(T_unsigned<modint_t,tdeg_t>(1,tdeg_t(lj,order)));
+      if (s.coord.size()==1 && s.coord.front().u==xj.coord.front().u){
+        // x_j=s/coeff
+        modint_t c=s.coord.front().g;
+        int ci=invmod(c,p); if (ci<0) ci+=p;
+        coords[j]=makevecteur(ci,0);
+        continue;
+      }
+      vector<const rur_cmat_t *> MY(1,&rur_cmat_get<tdeg_t,modint_t,modint_t2>(gbmod,lm,int(p),j));
+      vector<int> MYc(1,1);
+      rur_echelon_t E(E0);
+      // monomials: index -> (a,b)
+      vector<int> mona,monb;
+      for (int b=0;b<l;++b){ mona.push_back(0); monb.push_back(b); }
+      // previous layer raw vectors
+      vector< vector<int> > prevraw(rawT);
+      int preve=l;
+      // gb elements: degree a in x_j, coefficients a_{a,i}(T) i=0..a
+      vector<int> gbdeg;
+      vector< vector<modpoly> > gbcoeff;
+      for (int a=1;preve>0;++a){
+        vector< vector<int> > curraw;
+        int e=preve;
+        for (int b=0;b<preve;++b){
+          rur_cmat_matvec(MY,MYc,prevraw[b],p,w,acc);
+          int mono=int(mona.size());
+          if (E.add(w,mono,dep)){
+            mona.push_back(a); monb.push_back(b);
+            curraw.push_back(w);
+            continue;
+          }
+          // relation x_j^a*T^b+sum dep[i]*mono_i
+          vector< vector<int> > cf(a+1);
+          for (int i=0;i<mono;++i){
+            if (!dep[i]) continue;
+            vector<int> & ci=cf[mona[i]];
+            if (int(ci.size())<=monb[i]) ci.resize(monb[i]+1);
+            ci[monb[i]]=dep[i];
+          }
+          if (int(cf[a].size())<=b) cf[a].resize(b+1);
+          cf[a][b]=1;
+          vector<modpoly> cfp(a+1);
+          for (int i=0;i<=a;++i)
+            rur_int2modpoly(cf[i],cfp[i]);
+          gbdeg.push_back(a);
+          gbcoeff.push_back(cfp);
+          e=b;
+          break;
+        }
+        prevraw.swap(curraw);
+        preve=e;
+      }
+      // separation test and parametrization x_j=h(T) mod fbar
+      modpoly R(fbar),H,P(1,1),tmp,tmp2;
+      for (int k=0;k<int(gbdeg.size());++k){
+        int a=gbdeg[k];
+        const vector<modpoly> & cf=gbcoeff[k];
+        if (R.size()<=1) break;
+        modpoly lc; rur_rem(cf[a],R,envptr,lc);
+        modpoly G=gcd(R,lc,envptr);
+        modpoly F=operator_div(R,G,envptr);
+        R=G;
+        if (!R.empty() && !is_one(R.front())){
+          gen c=invmod(R.front(),p);
+          mulmodpoly(R,c,envptr,R);
+        }
+        if (F.size()<=1) continue;
+        // on the roots of F: cf = lc*(x_j-beta)^a
+        modpoly lcF; rur_rem(lc,F,envptr,lcF);
+        modpoly ka; mulmodpoly(lcF,gen(a),envptr,ka);
+        modpoly inv;
+        if (!rur_invrem(ka,F,envptr,inv)) return -1;
+        modpoly beta; rur_mulrem(cf[a-1],inv,F,envptr,beta); 
+        mulmodpoly(beta,gen(-1),envptr,beta); // beta=-a_{a,a-1}/(a*lc)
+        // check a_{a,i}=lc*binomial(a,i)*(-beta)^(a-i) mod F
+        modpoly mbeta,pw(1,1);
+        mulmodpoly(beta,gen(-1),envptr,mbeta);
+        gen binom=1;
+        bool ok=true;
+        for (int i=a-1;i>=0;--i){
+          // binomial(a,i)=binomial(a,i+1)*(i+1)/(a-i)
+          binom=smod(binom*gen(i+1)*gen(invmod(a-i,p)),gen(p));
+          rur_mulrem(pw,mbeta,F,envptr,pw);
+          mulmodpoly(pw,binom,envptr,tmp);
+          rur_mulrem(tmp,lcF,F,envptr,tmp);
+          rur_rem(cf[i],F,envptr,tmp2);
+          modpoly diff; submodpoly(tmp,tmp2,envptr,diff); diff=trim(diff,envptr);
+          if (!diff.empty()){ ok=false; break; }
+        }
+        if (!ok){
+          failj=j;
+          if (rur_general_debug)
+            CERR << CLOCK()*1e-6 << " rur_general " << s << " does not separate coordinate " << j << '\n';
+          return 0;
+        }
+        // H=H mod P, beta mod F: H+P*((beta-H)*inv(P) mod F)
+        if (H.empty() && P.size()==1)
+          H=beta;
+        else {
+          modpoly Pinv;
+          if (!rur_invrem(P,F,envptr,Pinv)) return -1;
+          modpoly t; submodpoly(beta,H,envptr,t);
+          rur_mulrem(t,Pinv,F,envptr,t);
+          mulmodpoly(t,P,envptr,tmp);
+          addmodpoly(tmp,H,envptr,H); H=trim(H,envptr);
+        }
+        mulmodpoly(P,F,envptr,tmp); P.swap(tmp);
+      }
+      if (R.size()>1) return -1;
+      coords[j]=H;
+    }
+    return 1;
   }
 
   // if radical==-1, shrink the ideal to radical part
@@ -20490,26 +21114,258 @@ void G_idn(vector<unsigned> & G,size_t s){
   // Arg=(f(s)==0 not necessarily sqrfree, d[k](s)*X[k]+n[k](s)
   // compute F=sqrfree(f), F1=diff(F)
   // for k=1 to dim to rur[k]=-n[k]*inv(d[k] mod F)*F1 mod F
+  int rur_separate_rouillier_tries=1000; // number of Rouillier modifications is this times the number of coordinates, then random
+  // build the rur [s, fbar, fbar', fbar'*h_j mod fbar ...] from rur_general output
+  template<class tdeg_t>
+  void rur_from_general(const polymod<tdeg_t,modint> & s,const modpoly & fbar,const vector<modpoly> & coords,int p,vectpolymod<tdeg_t,modint> & rur){
+    order_t order=s.order; int dim=s.dim;
+    environment env; env.modulo=p; env.moduloon=true;
+    rur.clear();
+    rur.push_back(s);
+    polymod<tdeg_t,modint> tmp(order,dim);
+    vector<int> m1i; vecteur2vector_int(fbar,p,m1i); make_positive(m1i,p);
+    modpoly m2=derivative(fbar,&env);
+    vector<int> m2i; vecteur2vector_int(m2,p,m2i); make_positive(m2i,p);
+    rur_convert_univariate(m1i,0,tmp);
+    rur.push_back(tmp);
+    rur_convert_univariate(m2i,0,tmp);
+    rur.push_back(tmp);
+    for (unsigned i=0;i<coords.size();++i){
+      vector<int> v,w,q;
+      vecteur2vector_int(coords[i],p,v); make_positive(v,p);
+      operator_times(v,m2i,p,w);
+      DivRem(w,m1i,p,q,v);
+      make_positive(v,p);
+      rur_convert_univariate(v,0,tmp);
+      rur.push_back(tmp);
+    }
+  }
+
+  // test the linear form s: 1 cyclic (m,M from rur_minpoly), 2 separating (fbar,coords),
+  // 0 not separating (failj), -1 error
+  // rur_general first: its Krylov sequence stops at the degree of the minimal polynomial
+  // of s, cheaper than the Hankel sequence of rur_minpoly when s is not separating
+  template<class tdeg_t>
+  int rur_try_form(vectpolymod<tdeg_t,modint> & gbmod,polymod<tdeg_t,modint> & lm,int p,polymod<tdeg_t,modint> & s,vecteur & m,matrice & M,int & failj,modpoly & fbar,vector<modpoly> & coords){
+    int S=int(lm.coord.size());
+    int r=rur_general<tdeg_t,modint,modint2>(gbmod,lm,s,p,failj,fbar,coords,0,true);
+    if (r==1) return 2;
+    if (r==0) return 0;
+    if (r<0) return -1;
+    // cyclic
+    if (!rur_minpoly<tdeg_t,modint,modint2>(gbmod,lm,s,p,m,M))
+      return -1;
+    if (int(m.size())==S+1)
+      return 1;
+    r=rur_general<tdeg_t,modint,modint2>(gbmod,lm,s,p,failj,fbar,coords);
+    if (r==1) return 2;
+    return r<0?-1:0;
+  }
+
+  int rur_separate_threads=4; // max number of linear forms tested in parallel (memory: about 2*S^2 ints per thread);
+  // coordinates are tested in parallel if threads>=2, the next values of the Rouillier coefficient if threads>=4
+
+  template<class tdeg_t>
+  struct rur_try_task_t {
+    vectpolymod<tdeg_t,modint> * gbmod;
+    polymod<tdeg_t,modint> * lm;
+    int p;
+    vector<int> c;
+    polymod<tdeg_t,modint> s;
+    vecteur m;
+    matrice M;
+    int failj,r;
+    modpoly fbar;
+    vector<modpoly> coords;
+  };
+
+  template<class tdeg_t>
+  void rur_set_form(const vector<int> & c,order_t order,int dim,polymod<tdeg_t,modint> & s){
+    s.order=order; s.dim=dim;
+    s.coord.clear();
+    for (int i=0;i<int(c.size());++i){
+      if (!c[i]) continue;
+      index_t l(dim); l[i]=1;
+      s.coord.push_back(T_unsigned<modint,tdeg_t>(c[i],tdeg_t(l,order)));
+    }
+  }
+
+  template<class tdeg_t>
+  void * rur_try_thread(void * ptr){
+    rur_try_task_t<tdeg_t> * t=(rur_try_task_t<tdeg_t> *) ptr;
+    rur_set_form(t->c,t->lm->order,t->lm->dim,t->s);
+    if (debug_infolevel)
+      CERR << CLOCK()*1e-6 << " rur separate trying " << t->s << '\n';
+    t->failj=-1;
+    t->r=rur_try_form<tdeg_t>(*t->gbmod,*t->lm,t->p,t->s,t->m,t->M,t->failj,t->fbar,t->coords);
+    return ptr;
+  }
+
+  // test the forms of tasks, in parallel if possible
+  template<class tdeg_t>
+  void rur_try_forms(vector< rur_try_task_t<tdeg_t> > & tasks){
+    int n=int(tasks.size());
+#ifdef HAVE_LIBPTHREAD
+    if (n>1){
+      vector<pthread_t> tab(n);
+      vector<bool> created(n,false);
+      for (int j=0;j<n-1;++j)
+        created[j]=pthread_create(&tab[j],(pthread_attr_t *) NULL,rur_try_thread<tdeg_t>,(void *) &tasks[j])==0;
+      rur_try_thread<tdeg_t>((void *) &tasks[n-1]);
+      for (int j=0;j<n-1;++j){
+        if (created[j]){
+          void * ret;
+          pthread_join(tab[j],&ret);
+        }
+        else
+          rur_try_thread<tdeg_t>((void *) &tasks[j]);
+      }
+      return;
+    }
+#endif
+    for (int j=0;j<n;++j)
+      rur_try_thread<tdeg_t>((void *) &tasks[j]);
+  }
+
+  // search a separating form: coordinates first (cyclic test, then general test),
+  // then (Rouillier's algorithm 6) modify the coefficient of the coordinate that
+  // is not separated, starting from the last coordinate.
+  // Several forms are tested in parallel (the result is the same as the sequential search:
+  // the next values of the coefficient of the failing coordinate are tried speculatively)
+  // returns 1 if s is separating with a cyclic quotient (m,M as in rur_minpoly)
+  // 2 if s is separating (general case, fbar/coords set), 0 on failure
+  template<class tdeg_t>
+  int rur_search_general(vectpolymod<tdeg_t,modint> & gbmod,polymod<tdeg_t,modint> & lm,int p,polymod<tdeg_t,modint> & s,vector<int> * initsep,vecteur & m,matrice & M,modpoly & fbar,vector<modpoly> & coords){
+    order_t order=lm.order;
+    int dim=lm.dim,d=rur_dim(dim,order);
+    int nthreads=1;
+#ifdef HAVE_LIBPTHREAD
+    nthreads=threads_allowed?giacmin(giacmin(threads,MAXNTHREADS),rur_separate_threads):1;
+    if (nthreads<1) nthreads=1;
+#endif
+    vector<int> c(d);
+    int failj=-1;
+    s.order=order; s.dim=dim;
+    rur_try_task_t<tdeg_t> model;
+    model.gbmod=&gbmod; model.lm=&lm; model.p=p; model.s=s; model.failj=-1; model.r=0;
+    vector< rur_try_task_t<tdeg_t> > tasks;
+    if (initsep && !initsep->empty()){
+      for (int i=0;i<d && i<int(initsep->size());++i) c[i]=(*initsep)[i];
+      tasks.assign(1,model); tasks[0].c=c;
+      rur_try_forms(tasks);
+      if (tasks[0].r<=0) return 0;
+      rur_try_task_t<tdeg_t> & t=tasks[0];
+      s=t.s; m.swap(t.m); M.swap(t.M); fbar.swap(t.fbar); coords.swap(t.coords);
+      return t.r;
+    }
+    // coordinates
+    for (int i=d-1;i>=0;){
+      tasks.clear();
+      for (int k=0;k<nthreads && i-k>=0;++k){
+        tasks.push_back(model);
+        tasks.back().c.assign(d,0);
+        tasks.back().c[i-k]=1;
+      }
+      rur_try_forms(tasks);
+      for (int k=0;k<int(tasks.size());++k){
+        rur_try_task_t<tdeg_t> & t=tasks[k];
+        if (t.r<0) return 0;
+        if (t.r>0){
+          s=t.s; m.swap(t.m); M.swap(t.M); fbar.swap(t.fbar); coords.swap(t.coords);
+          return t.r;
+        }
+        if (i-k==d-1) failj=t.failj;
+      }
+      i-=int(tasks.size());
+    }
+    c[d-1]=1;
+    for (unsigned essai=0;essai<rur_separate_max_tries;){
+      tasks.clear();
+      if (int(essai)<rur_separate_rouillier_tries*d){
+        // Rouillier: change the coefficient of the coordinate that is not separated
+        // next values of this coefficient tested in parallel
+        if (failj<0 || failj>=d) return 0;
+        vector<int> cc(c);
+        // speculative parallel tries only with enough threads (part of the work is lost)
+        int nspec=nthreads>=4?nthreads:1;
+        for (int k=0;k<nspec;++k){
+          cc[failj]=cc[failj]>0?-cc[failj]:-cc[failj]+1;
+          tasks.push_back(model);
+          tasks.back().c=cc;
+        }
+      }
+      else {
+        // fallback: random small integer combination
+        int e=essai-rur_separate_rouillier_tries*d,n=3+2*((e*e)/5),nz=0;
+        vector<int> cc(d);
+        for (int i=0;i<d;++i){
+          cc[i]=int((std_rand()/double(RAND_MAX)-0.5)*n);
+          if (cc[i]) ++nz;
+        }
+        if (nz<2){ ++essai; continue; }
+        tasks.push_back(model);
+        tasks.back().c=cc;
+      }
+      if (debug_infolevel)
+        CERR << CLOCK()*1e-6 << " rur separate general attempt " << essai << ", " << tasks.size() << " form(s)" << '\n';
+      rur_try_forms(tasks);
+      int curfail=failj;
+      for (int k=0;k<int(tasks.size());++k){
+        rur_try_task_t<tdeg_t> & t=tasks[k];
+        ++essai;
+        if (t.r<0) return 0;
+        if (t.r>0){
+          s=t.s; m.swap(t.m); M.swap(t.M); fbar.swap(t.fbar); coords.swap(t.coords);
+          return t.r;
+        }
+        c=t.c; failj=t.failj;
+        if (failj!=curfail) break; // the sequential search continues from this form
+      }
+    }
+    gensizeerr("Unable to find a separation form for the RUR computation. Try rur_separate_max_tries(n) with n larger than "+print_INT_(rur_separate_max_tries));
+    return 0;
+  }
+
   template<class tdeg_t>
   bool rur_compute(vectpolymod<tdeg_t,modint> & gbmod,polymod<tdeg_t,modint> & lm,polymod<tdeg_t,modint> & lmmodradical,int p,polymod<tdeg_t,modint> & s,vector<int> * initsep,vectpolymod<tdeg_t,modint> & rur){
     vecteur m,M,res;
+    rur_cmat_guard cmat_guard; // free the coordinates multiplication matrices at the end
     int dim=lm.dim;
     order_t order=lm.order;
     if (s.coord.empty()){
       // find separating element
-      if (!rur_separate<tdeg_t,modint,modint2>(gbmod,lm,p,s,initsep,m,M,0))
+      if (rur_separate_general){
+        modpoly fbar; vector<modpoly> coords;
+        int r=rur_search_general<tdeg_t>(gbmod,lm,p,s,initsep,m,M,fbar,coords);
+        if (r==0)
+          return false;
+        if (r==2){
+          rur_from_general(s,fbar,coords,p,rur);
+          return true;
+        }
+      }
+      else if (!rur_separate<tdeg_t,modint,modint2>(gbmod,lm,p,s,initsep,m,M,0))
 	return false;
     }
     else {
       // if lm!=lmmodradical, ideal is not radical, recompute radical part
-      if (!(lm==lmmodradical)){
+      if (!rur_separate_general && !(lm==lmmodradical)){
 	polymod<tdeg_t,modint> s1(s.order,s.dim);
 	if (!rur_separate<tdeg_t,modint,modint2>(gbmod,lm,p,s1,initsep,m,M,-1))
 	  return false;
       }
       // separating element is already known
-      if (!rur_minpoly<tdeg_t,modint,modint2>(gbmod,lm,s,p,m,M) || m.size()!=lm.coord.size()+1)
-	return false;
+      if (!rur_minpoly<tdeg_t,modint,modint2>(gbmod,lm,s,p,m,M))
+        return false;
+      if (m.size()!=lm.coord.size()+1){
+        if (!rur_separate_general)
+          return false;
+        modpoly fbar; vector<modpoly> coords; int failj=-1;
+        if (rur_general<tdeg_t,modint,modint2>(gbmod,lm,s,p,failj,fbar,coords)!=1)
+          return false;
+        rur_from_general(s,fbar,coords,p,rur);
+        return true;
+      }
     }
     // find the square-free part of m, express it as a polymod<tdeg_t,modint> using M
     environment env;
@@ -20729,6 +21585,381 @@ void G_idn(vector<unsigned> & G,size_t s){
     return res;
   }
   
+  // Multi-modular certification of one equation of the RUR (proof):
+  // P = sum_alpha w_alpha*prod_k v_k^alpha_k*dminp^(deg-|alpha|), w_alpha integers
+  // (the equation evaluated at x_k=(v_k/vden_k)/(dminp/dminpden), times L)
+  // minp | P in Q[T] <=> P=minp*Q with Q in Z[T] (Gauss, minp primitive).
+  // For primes p: P mod p from the v_k mod p (no product over Z), Q_p=P/minp mod p
+  // (remainder must be 0), Q* = CRT of the Q_p (symmetric mod N).
+  // P=minp*Q* as soon as BP+|minp|_1*|Q*|_inf<N where BP is an a priori bound of |P|_inf.
+  int rur_certify_modular=1;
+
+  static int rur_mod_p(const gen & g,int p){
+    if (g.type==_INT_){
+      int r=g.val%p;
+      return r<0?r+p:r;
+    }
+    if (g.type==_ZINT)
+      return int(mpz_fdiv_ui(*g._ZINTptr,p));
+    return -1;
+  }
+  static bool rur_mod_p(const modpoly & v,int p,vector<int> & res){
+    res.resize(v.size());
+    for (size_t i=0;i<v.size();++i){
+      int r=rur_mod_p(v[i],p);
+      if (r<0) return false;
+      res[i]=r;
+    }
+    return true;
+  }
+  // a*b mod p, 0<=a,b<p<2^30
+  static inline int rur_mulmodd(int a,int b,int p,double invp){
+    longlong ab=longlong(a)*b;
+    longlong q=longlong(double(a)*double(b)*invp);
+    longlong r=ab-q*p;
+    r -= p; r += (r>>63)&p;
+    r += (r>>63)&p;
+    return int(r);
+  }
+  static gen rur_norm1(const modpoly & v){
+    gen s(0);
+    for (size_t i=0;i<v.size();++i)
+      s += abs(v[i],context0);
+    return s;
+  }
+  static bool rur_isprime_int(int n){
+    if (n<2) return false;
+    if (n%2==0) return n==2;
+    for (int d=3;longlong(d)*d<=n;d+=2){
+      if (n%d==0) return false;
+    }
+    return true;
+  }
+  static int rur_mpz_bits(const mpz_t z){
+    return mpz_sgn(z)?int(mpz_sizeinbase(z,2)):0;
+  }
+
+  // data of one equation for the multi-modular certification
+  struct rur_cert_eq_t {
+    int i,deg,nterms,degP,degQ,maxbits,res,nprimes;
+    vector<index_t> idxs;
+    vector<int> e;
+    vecteur w;
+    mpz_t BP,N,maxQ,lhs;
+    mpz_t * Q;
+    rur_cert_eq_t():Q(0){}
+  };
+
+  // work for one prime: residues of the quotients of all the active equations
+  struct rur_cert_prime_t {
+    int p,ok; // ok: 1 prime usable, 0 skip
+    vector< vector<int> > quo; // quo[k]: equation number act[k]
+    vector<int> fail; // fail[k]: division not exact mod p
+  };
+
+  struct rur_cert_ctx_t {
+    const modpoly * minp,* dminp;
+    const vector<modpoly> * v;
+    vector<rur_cert_eq_t> * eqs;
+    vector<int> act; // active equations
+    vector<int> maxexp; // max exponent of v_k (k<dim) and dminp (k=dim) on the active equations
+    int dim,l,n;
+    vector<rur_cert_prime_t> * work;
+    int first,step; // primes handled by a thread: first, first+step, ...
+  };
+
+  void rur_cert_one_prime(const rur_cert_ctx_t & C,rur_cert_prime_t & W){
+    int p=W.p,n=C.n,l=C.l,dim=C.dim;
+    W.ok=0;
+    W.quo.assign(C.act.size(),vector<int>());
+    W.fail.assign(C.act.size(),0);
+    vector<int> minpp,tmp,Wp,minpf,inv,acc;
+    if (!rur_mod_p(*C.minp,p,minpp) || minpp.empty() || minpp.front()==0) return;
+    int wroot=nthroot(p,l);
+    if (!wroot) return;
+    double invp=1.0/p;
+    // transforms of minp, inverse point by point (batch inversion)
+    to_fft(minpp,p,wroot,Wp,n,minpf,1,false,false);
+    for (int i=0;i<n;++i){
+      int b=minpf[i]%p; b+=(b>>31)&p;
+      if (b==0) return; // minp vanishes at a point
+      minpf[i]=b;
+    }
+    inv.resize(n);
+    inv[0]=minpf[0];
+    for (int i=1;i<n;++i)
+      inv[i]=rur_mulmodd(inv[i-1],minpf[i],p,invp);
+    int I=invmod(inv[n-1],p); I+=(I>>31)&p;
+    for (int i=n-1;i>0;--i){
+      int ib=rur_mulmodd(I,inv[i-1],p,invp);
+      I=rur_mulmodd(I,minpf[i],p,invp);
+      inv[i]=ib;
+    }
+    inv[0]=I;
+    // transforms of v_k and dminp, and their powers
+    vector< vector< vector<int> > > powf(dim+1);
+    for (int k=0;k<=dim;++k){
+      if (!C.maxexp[k]) continue;
+      const modpoly & src=k<dim?(*C.v)[k]:*C.dminp;
+      if (!rur_mod_p(src,p,tmp)) return;
+      vector< vector<int> > & pk=powf[k];
+      pk.resize(C.maxexp[k]);
+      to_fft(tmp,p,wroot,Wp,n,pk[0],1,false,false);
+      vector<int> & f=pk[0];
+      for (int i=0;i<n;++i){ int r=f[i]%p; f[i]=r+((r>>31)&p); }
+      for (int a=1;a<C.maxexp[k];++a){
+        pk[a].resize(n);
+        const int * prev=&pk[a-1].front(),* base=&pk[0].front();
+        int * cur=&pk[a].front();
+        for (int i=0;i<n;++i)
+          cur[i]=rur_mulmodd(prev[i],base[i],p,invp);
+      }
+    }
+    fft_reverse(Wp,p);
+    acc.resize(n);
+    for (size_t ka=0;ka<C.act.size();++ka){
+      const rur_cert_eq_t & E=(*C.eqs)[C.act[ka]];
+      vector<longlong> accl(n,0);
+      for (int j=0;j<E.nterms;++j){
+        int wj=rur_mod_p(E.w[j],p);
+        if (wj==0) continue;
+        vector<const int *> fac;
+        for (int k=0;k<dim;++k){
+          if (E.idxs[j][k])
+            fac.push_back(&powf[k][E.idxs[j][k]-1].front());
+        }
+        if (E.e[j])
+          fac.push_back(&powf[dim][E.e[j]-1].front());
+        int nf=int(fac.size());
+        for (int i=0;i<n;++i){
+          int t=wj;
+          for (int f=0;f<nf;++f)
+            t=rur_mulmodd(t,fac[f][i],p,invp);
+          longlong r=accl[i]+t-p;
+          accl[i]=r+((r>>63)&p);
+        }
+      }
+      // quotient by minp point by point
+      for (int i=0;i<n;++i)
+        acc[i]=rur_mulmodd(int(accl[i]),inv[i],p,invp);
+      vector<int> & q=W.quo[ka];
+      from_fft(acc,p,Wp,q,true,false);
+      fast_trim_inplace(q,p);
+      if (int(q.size())>E.degQ+1){
+        W.fail[ka]=1;
+        continue;
+      }
+      for (size_t i=0;i<q.size();++i){
+        int r=q[i]%p; q[i]=r+((r>>31)&p);
+      }
+    }
+    W.ok=1;
+  }
+
+  void * rur_cert_thread(void * ptr){
+    rur_cert_ctx_t * C=(rur_cert_ctx_t *) ptr;
+    vector<rur_cert_prime_t> & work=*C->work;
+    for (int j=C->first;j<int(work.size());j+=C->step)
+      rur_cert_one_prime(*C,work[j]);
+    return ptr;
+  }
+
+  // Multi-modular certification of all the equations (see above), the Fourier transforms
+  // of minp, dminp and the v_k are shared by all the equations, the primes are shared
+  // between the threads. res[i]: 1 certified, 0 failure, -1 not decided (use the exact check)
+  template<class tdeg_t>
+  void rur_certify_modular_all(const vectpoly8<tdeg_t> & syst,const order_t & order,int dim,const modpoly & minp,const modpoly & dminp,const vector<modpoly> & v,const gen & dminpden,const vecteur & vden,int nthreads,vector<int> & res,int dbg){
+    int ns=int(syst.size());
+    res.assign(ns,-1);
+    int D=int(minp.size())-1;
+    if (D<1) return;
+    vecteur n1(dim);
+    for (int k=0;k<dim;++k)
+      n1[k]=rur_norm1(v[k]);
+    gen n1d=rur_norm1(dminp),n1m=rur_norm1(minp);
+    int bitsm=n1m.type==_ZINT?int(mpz_sizeinbase(*n1m._ZINTptr,2)):sizeinbase2(n1m.val);
+    vector<rur_cert_eq_t> eqs;
+    eqs.reserve(ns);
+    int degPmax=0;
+    for (int i=0;i<ns;++i){
+      const poly8<tdeg_t> & cur=syst[i];
+      if (cur.coord.empty()){ res[i]=1; continue; }
+      rur_cert_eq_t E;
+      E.i=i;
+      E.deg=cur.coord.front().u.total_degree(order);
+      if (rur_do_certify>0 && E.deg>rur_do_certify) continue; // not checked
+      E.nterms=int(cur.coord.size());
+      E.idxs.resize(E.nterms); E.e.resize(E.nterms);
+      vecteur dens(E.nterms);
+      gen L(1);
+      bool ok=true;
+      for (int j=0;ok && j<E.nterms;++j){
+        get_index(cur.coord[j].u,E.idxs[j],order,dim);
+        E.e[j]=E.deg-cur.coord[j].u.total_degree(order);
+        gen den(1);
+        for (int k=0;k<dim;++k){
+          for (int a=0;a<E.idxs[j][k];++a)
+            den=den*vden[k];
+        }
+        for (int a=0;a<E.e[j];++a)
+          den=den*dminpden;
+        gen c=cur.coord[j].g;
+        if (c.type==_FRAC)
+          den=den*c._FRACptr->den;
+        else if (c.type!=_INT_ && c.type!=_ZINT)
+          ok=false;
+        dens[j]=den;
+        L=lcm(L,den);
+      }
+      if (!ok) continue;
+      E.w.resize(E.nterms);
+      gen BP(0);
+      E.degP=0;
+      for (int j=0;ok && j<E.nterms;++j){
+        E.w[j]=(cur.coord[j].g*L)/dens[j];
+        if (E.w[j].type!=_INT_ && E.w[j].type!=_ZINT){ ok=false; break; }
+        gen b=abs(E.w[j],context0);
+        int dj=0;
+        for (int k=0;k<dim;++k){
+          for (int a=0;a<E.idxs[j][k];++a){
+            b=b*n1[k];
+            dj += int(v[k].size())-1;
+          }
+        }
+        for (int a=0;a<E.e[j];++a){
+          b=b*n1d;
+          dj += int(dminp.size())-1;
+        }
+        BP += b;
+        if (dj>E.degP) E.degP=dj;
+      }
+      if (!ok || E.degP<D) continue; // exact check
+      E.degQ=E.degP-D;
+      int bitsBP=BP.type==_ZINT?int(mpz_sizeinbase(*BP._ZINTptr,2)):sizeinbase2(BP.val);
+      // if minp | P, |Q|_inf <= 2^degQ*|P|_2 (Mignotte)
+      E.maxbits=E.degQ+bitsBP+sizeinbase2(E.degP+1)+bitsm+4;
+      E.res=-1; E.nprimes=0;
+      mpz_init(E.BP); mpz_init_set_ui(E.N,1); mpz_init(E.maxQ); mpz_init(E.lhs);
+      if (BP.type==_ZINT) mpz_set(E.BP,*BP._ZINTptr); else mpz_set_si(E.BP,BP.val);
+      E.Q=new mpz_t[E.degQ+1];
+      for (int a=0;a<=E.degQ;++a) mpz_init(E.Q[a]);
+      if (E.degP>degPmax) degPmax=E.degP;
+      eqs.push_back(E);
+    }
+    if (eqs.empty()) return;
+    mpz_t n1mz; mpz_init(n1mz);
+    if (n1m.type==_ZINT) mpz_set(n1mz,*n1m._ZINTptr); else mpz_set_si(n1mz,n1m.val);
+    int l=sizeinbase2(degPmax+1),n=1<<l;
+    if (l>22) l=0; // too large: exact check
+    int kp=l?((1<<29)>>l):0;
+    double t0=CLOCK();
+    int nfft=0;
+    while (l){
+      rur_cert_ctx_t C;
+      C.minp=&minp; C.dminp=&dminp; C.v=&v; C.eqs=&eqs; C.dim=dim; C.l=l; C.n=n;
+      C.maxexp.assign(dim+1,0);
+      for (int a=0;a<int(eqs.size());++a){
+        if (eqs[a].res!=-1) continue;
+        C.act.push_back(a);
+        const rur_cert_eq_t & E=eqs[a];
+        for (int j=0;j<E.nterms;++j){
+          for (int k=0;k<dim;++k)
+            C.maxexp[k]=giacmax(C.maxexp[k],int(E.idxs[j][k]));
+          C.maxexp[dim]=giacmax(C.maxexp[dim],E.e[j]);
+        }
+      }
+      if (C.act.empty()) break;
+      // next batch of Fourier primes
+      int batch=nthreads>1?4*nthreads:4;
+      vector<rur_cert_prime_t> work;
+      while (int(work.size())<batch){
+        --kp;
+        if (kp<=0) break;
+        int p=kp*n+1;
+        if (!rur_isprime_int(p)) continue;
+        rur_cert_prime_t W; W.p=p; W.ok=0;
+        work.push_back(W);
+      }
+      if (work.empty()) break;
+      C.work=&work;
+      ++nfft;
+#ifdef HAVE_LIBPTHREAD
+      if (nthreads>1){
+        int nt=giacmin(nthreads,int(work.size()));
+        vector<rur_cert_ctx_t> ctx(nt,C);
+        vector<pthread_t> tab(nt);
+        vector<bool> created(nt,false);
+        for (int j=0;j<nt;++j){ ctx[j].first=j; ctx[j].step=nt; }
+        for (int j=0;j<nt-1;++j)
+          created[j]=pthread_create(&tab[j],(pthread_attr_t *) NULL,rur_cert_thread,(void *) &ctx[j])==0;
+        rur_cert_thread((void *) &ctx[nt-1]);
+        for (int j=0;j<nt-1;++j){
+          if (created[j]){ void * ret; pthread_join(tab[j],&ret); }
+          else rur_cert_thread((void *) &ctx[j]);
+        }
+      }
+      else
+#endif
+      {
+        C.first=0; C.step=1;
+        rur_cert_thread((void *) &C);
+      }
+      // chinese remaindering, in the order of the primes
+      for (size_t pj=0;pj<work.size();++pj){
+        rur_cert_prime_t & W=work[pj];
+        if (!W.ok) continue;
+        int p=W.p;
+        for (size_t ka=0;ka<C.act.size();++ka){
+          rur_cert_eq_t & E=eqs[C.act[ka]];
+          if (E.res!=-1) continue;
+          if (W.fail[ka]){
+            if (dbg) CERR << "rur_certify modular: non exact division equation " << E.i << " modulo " << p << '\n';
+            E.res=0;
+            continue;
+          }
+          const vector<int> & quo=W.quo[ka];
+          int qs=int(quo.size());
+          ++E.nprimes;
+          unsigned long Nmodp=mpz_fdiv_ui(E.N,p);
+          longlong invN=invmod(longlong(Nmodp),p); if (invN<0) invN+=p;
+          mpz_set_ui(E.maxQ,0);
+          for (int a=0;a<=E.degQ;++a){
+            int qi=a-(E.degQ+1-qs);
+            longlong q=qi>=0?quo[qi]:0;
+            longlong r=mpz_fdiv_ui(E.Q[a],p);
+            longlong t=((q-r)%p+p)%p;
+            t=(t*invN)%p;
+            if (t>p/2) t-=p;
+            if (t>0) mpz_addmul_ui(E.Q[a],E.N,(unsigned long)t);
+            if (t<0) mpz_submul_ui(E.Q[a],E.N,(unsigned long)(-t));
+            if (mpz_cmpabs(E.Q[a],E.maxQ)>0)
+              mpz_abs(E.maxQ,E.Q[a]);
+          }
+          mpz_mul_ui(E.N,E.N,p);
+          // BP+|minp|_1*|Q*|_inf<N => P=minp*Q*
+          mpz_mul(E.lhs,n1mz,E.maxQ);
+          mpz_add(E.lhs,E.lhs,E.BP);
+          if (mpz_cmp(E.lhs,E.N)<0){
+            E.res=1;
+            if (dbg) CERR << CLOCK()*1e-6 << " rur_certify modular, equation " << E.i << " degree " << E.deg << ", " << E.nprimes << " primes, bound " << mpz_sizeinbase(E.BP,2) << " bits, quotient degree " << E.degQ << ", certified" << '\n';
+          }
+          else if (int(mpz_sizeinbase(E.N,2))>E.maxbits)
+            E.res=0; // minp does not divide P
+        }
+      }
+    }
+    if (dbg)
+      CERR << CLOCK()*1e-6 << " rur_certify modular, FFT size " << n << ", " << nfft << " batches, time " << (CLOCK()-t0)*1e-6 << '\n';
+    for (size_t a=0;a<eqs.size();++a){
+      rur_cert_eq_t & E=eqs[a];
+      res[E.i]=E.res;
+      for (int b=0;b<=E.degQ;++b) mpz_clear(E.Q[b]);
+      delete [] E.Q;
+      mpz_clear(E.BP); mpz_clear(E.N); mpz_clear(E.maxQ); mpz_clear(E.lhs);
+    }
+    mpz_clear(n1mz);
+  }
+
   template<class tdeg_t>
   void * thread_rur_certify(void * ptr)  {
     rur_certify_t<tdeg_t> * Rptr=(rur_certify_t<tdeg_t> *) ptr;
@@ -20837,6 +22068,28 @@ void G_idn(vector<unsigned> & G,size_t s){
       convert_univariate(val[gbshift+i+3],v[i]);
       lcmdeno(v[i],vden[i],context0);
     }
+    // multi-modular certification, exact check only for the equations not decided
+    vector<int> modres(syst.size(),-1);
+    if (rur_certify_modular){
+      int nt=1;
+#ifdef HAVE_LIBPTHREAD
+      nt=threads_allowed?giacmin(threads,MAXNTHREADS):1;
+#endif
+      rur_certify_modular_all(syst,order,dim,minp,dminp,v,dminpden,vden,nt,modres,debug_infolevel);
+      bool alldone=true;
+      for (size_t i=0;i<modres.size();++i){
+        if (modres[i]==0){
+          *logptr(contextptr) << "rur_certify failure equation " << i << "\n";
+          return false;
+        }
+        if (modres[i]!=1) alldone=false;
+      }
+      if (alldone){
+        if (debug_infolevel)
+          *logptr(contextptr) << "end rur_certify, certification time " << clock_realtime()-t1 << "\n";
+        return true;
+      }
+    }
 #ifdef HAVE_LIBPTHREAD
     int nthreads=threads_allowed?giacmin(threads,MAXNTHREADS):1;
     if (nthreads>1){
@@ -20847,8 +22100,10 @@ void G_idn(vector<unsigned> & G,size_t s){
       vector< rur_certify_t<tdeg_t> > rur_certify_param; rur_certify_param.reserve(nthreads);
       for (int j=0;j<nthreads;++j){
 	vector<int> chk_index;
-	for (int k=j;k<syst.size();k+=nthreads)
-	  chk_index.push_back(k);
+	for (int k=j;k<syst.size();k+=nthreads){
+	  if (modres[k]!=1)
+	    chk_index.push_back(k);
+	}
 	rur_certify_t<tdeg_t> cur={&syst,&minp,&dminp,&v,&dminpden,&vden,chk_index,order,dim,true,j,contextptr};
 	rur_certify_param.push_back(cur);
 	bool res=true;
@@ -20872,7 +22127,7 @@ void G_idn(vector<unsigned> & G,size_t s){
 #endif
     for (int i=0;i<syst.size();i++){
       const poly8<tdeg_t> & cur=syst[i];
-      if (cur.coord.empty()) continue;
+      if (cur.coord.empty() || modres[i]==1) continue;
       int deg=cur.coord.front().u.total_degree(order);
       if (debug_infolevel) *logptr(contextptr) << CLOCK()*1e-6 << " rur_certify cheking equation "<< i << " degree " << deg << "\n";
       modpoly sum; gen sumden(1);
@@ -21001,6 +22256,61 @@ void G_idn(vector<unsigned> & G,size_t s){
     return p;
   }
   inline longlong getint(longlong p,int pos){ return p; }
+  // parallel reconstruction of the elements of the basis (checking loop of mod_gbasis_q):
+  // the elements of a window are reconstructed and checked modulo the current prime in
+  // parallel, the results are used in order by the sequential loop
+  // (same results as the sequential loop, the work after the first failure is lost)
+  int gbasis_recon_threads=1; // 1: parallel reconstruction if threads>1, 0: sequential
+  template<class tdeg_t,class modint_t>
+  struct gbasis_check_task_t {
+    const vectpoly8<tdeg_t> * V;
+    const vectpolymod<tdeg_t,modint_t> * gbmod;
+    const gen * P;
+    longlong pcur;
+    bool reconskip;
+    int pbitscur,primecount;
+    const vector<int> * recon_fail,* recon_fullat,* recon_pbits;
+    const vector<gen> * recon_failL;
+    int jbeg,jend,first,step;
+    vector<int> * chkfrac,* full,* failidx;
+    vector<gen> * failL;
+    vector< poly8<tdeg_t> > * res;
+  };
+
+  template<class tdeg_t,class modint_t>
+  void * gbasis_check_thread(void * ptr){
+    gbasis_check_task_t<tdeg_t,modint_t> * T=(gbasis_check_task_t<tdeg_t,modint_t> *) ptr;
+    mpz_t zd,zd1,zabsd1,zu,zu1,zur,zq,zr,zsqrtm,ztmp;
+    mpz_init(zd); mpz_init(zd1); mpz_init(zabsd1); mpz_init(zu); mpz_init(zu1); mpz_init(zur); mpz_init(zq); mpz_init(zr); mpz_init(zsqrtm); mpz_init(ztmp);
+    // own copy of the modulus (gen reference counts are not shared between threads)
+    gen P=T->P->type==_ZINT?gen(*T->P->_ZINTptr):*T->P;
+    for (int jpos=T->jbeg+T->first;jpos<T->jend;jpos+=T->step){
+      int k=jpos-T->jbeg;
+      const poly8<tdeg_t> & Vj=(*T->V)[jpos];
+      int chkfrac=-1;
+      (*T->full)[k]=0;
+      (*T->failidx)[k]=-1;
+      if (T->reconskip){
+        int fi=(*T->recon_fail)[jpos];
+        if (fi>=0 && fi<int(Vj.coord.size()) && (*T->recon_pbits)[jpos]<T->pbitscur && T->primecount-(*T->recon_fullat)[jpos]<1+T->primecount/16){
+          if (!fracmod_chain_coeff(Vj.coord[fi].g,P,(*T->recon_failL)[jpos],zd,zd1,zu,zu1,zq,zr,ztmp))
+            chkfrac=2;
+        }
+      }
+      if (chkfrac<0){
+        int failidx=-1; gen failL;
+        poly8<tdeg_t> & res=(*T->res)[k];
+        chkfrac=fracmod(Vj,P,zd,zd1,zabsd1,zu,zu1,zur,zq,zr,zsqrtm,ztmp,res,const_cast<polymod<tdeg_t,modint_t> *>(&(*T->gbmod)[jpos]),T->pcur,gbasis_recon_chain,T->reconskip?&failidx:0,&failL);
+        (*T->full)[k]=1;
+        (*T->failidx)[k]=failidx;
+        (*T->failL)[k]=failL;
+      }
+      (*T->chkfrac)[k]=chkfrac;
+    }
+    mpz_clear(zd); mpz_clear(zd1); mpz_clear(zabsd1); mpz_clear(zu); mpz_clear(zu1); mpz_clear(zur); mpz_clear(zq); mpz_clear(zr); mpz_clear(zsqrtm); mpz_clear(ztmp);
+    return ptr;
+  }
+
   template<class tdeg_t> void copy(const polymod<tdeg_t,longlong> & src, polymod<tdeg_t,longlong> & target){
     target=src;
   }
@@ -21089,6 +22399,9 @@ void G_idn(vector<unsigned> & G,size_t s){
     // gbasis_recon_skip: per element, coefficient where the reconstruction failed,
     // lcm of the denominators before it, prime count of the last full attempt, bits of P then
     vector<int> recon_fail,recon_fullat,recon_pbits; vector<gen> recon_failL;
+    // parallel reconstruction window (see gbasis_check_thread)
+    int pchk_beg=0,pchk_end=0,pchk_i=-1,pchk_w=1; longlong pchk_prime=0;
+    vector<int> pchk_chkfrac,pchk_full,pchk_failidx; vector<gen> pchk_failL; vectpoly8<tdeg_t> pchk_res;
     int dim=0; vectpoly8<tdeg_t> Wrur; // rur reconstruction part
     vecteur P; // list of associate (product of) modulo
     // variables for rational univar. reconstr.
@@ -21846,6 +23159,74 @@ void G_idn(vector<unsigned> & G,size_t s){
                 recon_pbits.resize(gbmod.size(),0);
                 recon_failL.resize(gbmod.size(),1);
               }
+            }
+#ifdef HAVE_LIBPTHREAD
+            // parallel reconstruction of a window of elements
+            if (gbasis_recon_threads && gbasis_recon_chain && nthreads>1 && P[i].type==_ZINT){
+              if (jpos<pchk_beg || jpos>=pchk_end || pchk_prime!=longlong(pcur) || pchk_i!=int(i)){
+                pchk_beg=jpos; pchk_i=int(i);
+                // adaptive window: 1 element (as the sequential loop) after a failure,
+                // nthreads, 2*nthreads... 4*nthreads after windows without failure
+                pchk_end=giacmin(int(V[i].size()),jpos+pchk_w);
+                // stop at the first size mismatch (the sequential loop stops there)
+                for (int j=jpos;j<pchk_end;++j){
+                  if (V[i][j].coord.size()!=gbmod[j].coord.size()){
+                    pchk_end=j+1;
+                    break;
+                  }
+                }
+                pchk_prime=longlong(pcur);
+                int nw=pchk_end-pchk_beg;
+                pchk_chkfrac.assign(nw,-1); pchk_full.assign(nw,0); pchk_failidx.assign(nw,-1);
+                pchk_failL.assign(nw,1);
+                pchk_res.assign(nw,poly8<tdeg_t>(V[i][jpos].order,V[i][jpos].dim));
+                int nt=giacmin(nthreads,nw);
+                vector< gbasis_check_task_t<tdeg_t,emodint_t> > tasks(nt);
+                for (int t2=0;t2<nt;++t2){
+                  gbasis_check_task_t<tdeg_t,emodint_t> & T=tasks[t2];
+                  T.V=&V[i]; T.gbmod=&gbmod; T.P=&P[i]; T.pcur=pcur; T.reconskip=reconskip;
+                  T.pbitscur=pbitscur; T.primecount=primecount;
+                  T.recon_fail=&recon_fail; T.recon_fullat=&recon_fullat; T.recon_pbits=&recon_pbits; T.recon_failL=&recon_failL;
+                  T.jbeg=pchk_beg; T.jend=pchk_end; T.first=t2; T.step=nt;
+                  T.chkfrac=&pchk_chkfrac; T.full=&pchk_full; T.failidx=&pchk_failidx; T.failL=&pchk_failL; T.res=&pchk_res;
+                }
+                vector<pthread_t> tab(nt);
+                vector<bool> created(nt,false);
+                for (int t2=0;t2<nt-1;++t2)
+                  created[t2]=pthread_create(&tab[t2],(pthread_attr_t *) NULL,gbasis_check_thread<tdeg_t,emodint_t>,(void *) &tasks[t2])==0;
+                gbasis_check_thread<tdeg_t,emodint_t>((void *) &tasks[nt-1]);
+                for (int t2=0;t2<nt-1;++t2){
+                  if (created[t2]){ void * ret; pthread_join(tab[t2],&ret); }
+                  else gbasis_check_thread<tdeg_t,emodint_t>((void *) &tasks[t2]);
+                }
+              }
+              int k=jpos-pchk_beg;
+              chkfrac=pchk_chkfrac[k];
+              if (chkfrac!=1)
+                pchk_w=1;
+              else if (jpos==pchk_end-1)
+                pchk_w=pchk_w==1?nthreads:giacmin(4*nthreads,2*pchk_w);
+              if (pchk_full[k]){
+                poly8tmp.coord.swap(pchk_res[k].coord);
+                poly8tmp.dim=pchk_res[k].dim;
+                poly8tmp.order=pchk_res[k].order;
+                poly8tmp.sugar=pchk_res[k].sugar;
+                if (reconskip){
+                  recon_fullat[jpos]=primecount;
+                  recon_pbits[jpos]=pbitscur;
+                  recon_fail[jpos]=chkfrac==2?pchk_failidx[k]:-1;
+                  if (chkfrac==2 && pchk_failidx[k]>=0)
+                    recon_failL[jpos]=pchk_failL[k];
+                  else
+                    recon_failL[jpos]=1;
+                }
+              }
+              else
+                poly8tmp.coord.clear();
+            }
+            else
+#endif
+            if (reconskip){
               int fi=recon_fail[jpos];
               if (fi>=0 && fi<int(V[i][jpos].coord.size()) && recon_pbits[jpos]<pbitscur && primecount-recon_fullat[jpos]<1+primecount/16){
                 // test the coefficient that failed first

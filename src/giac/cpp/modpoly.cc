@@ -5567,7 +5567,7 @@ namespace giac {
       }
       int bi=b[i];
       if (bi==0) return false;
-      invmod(bi,p);
+      bi=invmod(bi,p);
       bi += (bi>>31)&p;
       res[i]=(longlong(a[i])*bi)%p;
     }

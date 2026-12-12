@@ -47,6 +47,7 @@ namespace giac {
   extern int gbasis_llprimes_bits;
   extern bool gbasis_fast_update; // pair update: B criterion without lcm, masks for M/F
   extern bool gbasis_recon_skip; // retry a failed rational reconstruction from the coefficient that failed
+  extern int gbasis_recon_threads; // 1: parallel rational reconstruction of the basis elements if threads>1
   extern bool gbasis_echelon_generators; // Gaussian elimination of many initial generators
   extern double gbasis_echelon_maxcoeffs;
   extern bool gbasis_keep_shape; // multimodular: reuse the reducers matrices shape at the other primes
