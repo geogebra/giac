@@ -9919,9 +9919,9 @@ namespace giac {
 
   // save and restore the options of the multimodular algorithm over Q
   struct gbasis_lift_options {
-    bool crt_freeze,recon_chain,symbolic_hash,random_combos,keep_shape,modular_final_check,echelon_generators,fast_update,recon_skip,llprimes,simult_auto,numa; double simult_mem;
-    gbasis_lift_options():crt_freeze(gbasis_crt_freeze),recon_chain(gbasis_recon_chain),symbolic_hash(gbasis_symbolic_hash),random_combos(gbasis_random_combos),keep_shape(gbasis_keep_shape),modular_final_check(gbasis_modular_final_check),echelon_generators(gbasis_echelon_generators),fast_update(gbasis_fast_update),recon_skip(gbasis_recon_skip),llprimes(gbasis_llprimes),simult_auto(gbasis_simult_auto),simult_mem(gbasis_simult_mem),numa(gbasis_numa){}
-    ~gbasis_lift_options(){ gbasis_crt_freeze=crt_freeze; gbasis_recon_chain=recon_chain; gbasis_symbolic_hash=symbolic_hash; gbasis_random_combos=random_combos; gbasis_keep_shape=keep_shape; gbasis_modular_final_check=modular_final_check; gbasis_echelon_generators=echelon_generators; gbasis_fast_update=fast_update; gbasis_recon_skip=recon_skip; gbasis_llprimes=llprimes; gbasis_simult_auto=simult_auto; gbasis_simult_mem=simult_mem; gbasis_numa=numa; }
+    bool crt_freeze,recon_chain,symbolic_hash,random_combos,keep_shape,modular_final_check,echelon_generators,fast_update,recon_skip,llprimes,simult_auto,numa,band,band_ll,coeffs_sugar,coeffs_f4,coeffs_f4_sugar; int coeffs_sugar_slack; double simult_mem;
+    gbasis_lift_options():crt_freeze(gbasis_crt_freeze),recon_chain(gbasis_recon_chain),symbolic_hash(gbasis_symbolic_hash),random_combos(gbasis_random_combos),keep_shape(gbasis_keep_shape),modular_final_check(gbasis_modular_final_check),echelon_generators(gbasis_echelon_generators),fast_update(gbasis_fast_update),recon_skip(gbasis_recon_skip),llprimes(gbasis_llprimes),simult_auto(gbasis_simult_auto),simult_mem(gbasis_simult_mem),numa(gbasis_numa),band(gbasis_band),band_ll(gbasis_band_ll),coeffs_sugar(gbasis_coeffs_sugar),coeffs_sugar_slack(gbasis_coeffs_sugar_slack),coeffs_f4(gbasis_coeffs_f4),coeffs_f4_sugar(gbasis_coeffs_f4_sugar){}
+    ~gbasis_lift_options(){ gbasis_crt_freeze=crt_freeze; gbasis_recon_chain=recon_chain; gbasis_symbolic_hash=symbolic_hash; gbasis_random_combos=random_combos; gbasis_keep_shape=keep_shape; gbasis_modular_final_check=modular_final_check; gbasis_echelon_generators=echelon_generators; gbasis_fast_update=fast_update; gbasis_recon_skip=recon_skip; gbasis_llprimes=llprimes; gbasis_simult_auto=simult_auto; gbasis_simult_mem=simult_mem; gbasis_numa=numa; gbasis_band=band; gbasis_band_ll=band_ll; gbasis_coeffs_sugar=coeffs_sugar; gbasis_coeffs_sugar_slack=coeffs_sugar_slack; gbasis_coeffs_f4=coeffs_f4; gbasis_coeffs_f4_sugar=coeffs_f4_sugar; }
   };
 
   // gbasis([Pi],[vars]) -> [Pi']
@@ -9952,7 +9952,7 @@ namespace giac {
         if (is_equal(v[i]) && v[i]._SYMBptr->feuille.type==_VECT && v[i]._SYMBptr->feuille._VECTptr->size()==2){
           gen a=v[i]._SYMBptr->feuille._VECTptr->front(),b=v[i]._SYMBptr->feuille._VECTptr->back();
           string key=a.type==_STRNG?*a._STRNGptr:(a.type==_IDNT?a.print(contextptr):"");
-          if (key=="crt_freeze" || key=="recon_chain" || key=="symbolic_hash" || key=="random_combos" || key=="keep_shape" || key=="modular_final_check" || key=="echelon_generators" || key=="fast_update" || key=="recon_skip" || key=="llprimes" || key=="simult_auto" || key=="simult_mem" || key=="numa"){
+          if (key=="crt_freeze" || key=="recon_chain" || key=="symbolic_hash" || key=="random_combos" || key=="keep_shape" || key=="modular_final_check" || key=="echelon_generators" || key=="fast_update" || key=="recon_skip" || key=="llprimes" || key=="simult_auto" || key=="simult_mem" || key=="numa" || key=="band" || key=="band_ll" || key=="coeffs_sugar" || key=="coeffs_sugar_slack" || key=="coeffs_f4" || key=="coeffs_f4_sugar"){
             bool val=!is_zero(b);
             if (key=="crt_freeze")
               gbasis_crt_freeze=val;
@@ -9976,6 +9976,22 @@ namespace giac {
               gbasis_simult_auto=val;
             else if (key=="numa")
               gbasis_numa=val;
+            else if (key=="band")
+              gbasis_band=val;
+            else if (key=="band_ll")
+              gbasis_band_ll=val;
+            else if (key=="coeffs_sugar")
+              gbasis_coeffs_sugar=val;
+            else if (key=="coeffs_f4")
+              gbasis_coeffs_f4=val;
+            else if (key=="coeffs_f4_sugar")
+              gbasis_coeffs_f4_sugar=val;
+            else if (key=="coeffs_sugar_slack"){
+              if (b.type==_INT_ && b.val>=0){
+                gbasis_coeffs_sugar_slack=b.val;
+                gbasis_coeffs_sugar=true;
+              }
+            }
             else if (key=="simult_mem"){
               gen bf=evalf_double(b,1,contextptr);
               if (bf.type==_DOUBLE_ && bf._DOUBLE_val>0)

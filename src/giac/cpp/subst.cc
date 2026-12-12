@@ -2110,7 +2110,9 @@ namespace giac {
       newl[i]=res;
     }
     g=subst(g,l,newl,false,contextptr);
-    g=normal(g,contextptr); 
+    gen gn=normal(g,contextptr);
+    if (!is_undef(gn))
+      g=gn;
     return g;// ratnormal(g,contextptr);
   }
   gen tsimplify(const gen & e,GIAC_CONTEXT){
@@ -2537,7 +2539,8 @@ namespace giac {
 	gen tmp1=simplify(tmp._VECTptr->front(),contextptr);
 	tmp1=pow(tmp1,tmp._VECTptr->back(),contextptr);
 	gen tmp2=normal(tmp1,contextptr);
-	*it=tmp2;
+	if (!is_undef(tmp2))
+	  *it=tmp2;
       }
     }
     // try to rewrite powers with less indep. vars
@@ -2554,7 +2557,10 @@ namespace giac {
       }
       vabs2=vabs2tmp;
 #else
-      vabs2=*tsimplify_common(vabs2,contextptr)._VECTptr;
+      gen vt=tsimplify_common(vabs2,contextptr);
+      if (vt.type!=_VECT || is_undef(vt) || vt._VECTptr->size()!=vabs.size())
+	return e_orig;
+      vabs2=*vt._VECTptr;
 #endif
       // check for rootof?
       for (int i=0;i<int(vabs2.size());++i){

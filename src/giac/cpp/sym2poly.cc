@@ -467,6 +467,20 @@ namespace giac {
       if (!is_one(g)) n=algebraic_EXTension(n_EXT,*(n._EXTptr+1));
       return g;
     }
+    if (n.type==_FRAC && n._FRACptr->num.type!=_FRAC){
+      gen nn=n._FRACptr->num, nd=n._FRACptr->den;
+      gen g=simplify3(nn,d);
+      if (!is_one(g))
+	n=is_one(nd)?nn:rdiv(nn,nd,context0);
+      return g;
+    }
+    if (d.type==_FRAC && d._FRACptr->num.type!=_FRAC){
+      gen dn=d._FRACptr->num, dd=d._FRACptr->den;
+      gen g=simplify3(n,dn);
+      if (!is_one(g))
+	d=is_one(dd)?dn:rdiv(dn,dd,context0);
+      return g;
+    }
     if ((n.type==_POLY) && (d.type==_POLY)){
       ref_polynome * pptr = new ref_polynome(n._POLYptr->dim);
       if (
@@ -482,10 +496,11 @@ namespace giac {
       }
       polynome np(*n._POLYptr),dp(*d._POLYptr);
       simplify(np,dp,pptr->t);
+      int pdim = pptr->t.dim;
       gen tmpmult(plus_one);
       lcmdeno(pptr->t,tmpmult);
       if (tmpmult.type==_POLY)
-	tmpmult=polynome(monomial<gen>(tmpmult,index_t(pptr->t.dim)));
+	tmpmult=polynome(monomial<gen>(tmpmult,index_t(pdim)));
       gen g;
       if (is_one(tmpmult))
 	g=pptr;
@@ -499,7 +514,7 @@ namespace giac {
       n=np*tmpmult;
       d=dp*tmpmult;
       // moved 18/3/2014 for simplify(acos2atan(acos(sqrt(1-x^2))+acos(x))) 
-      if (tmpmult.type==_POLY) tmpmult=polynome(monomial<gen>(tmpmult,index_t(pptr->t.dim)));
+      if (tmpmult.type==_POLY) tmpmult=polynome(monomial<gen>(tmpmult,index_t(pdim)));
       if (is_one(tmpmult))
 	return g;
       return fraction(g,tmpmult); // g*tmpmult;
@@ -837,6 +852,115 @@ namespace giac {
     return gv.type!=_CPLX || is_exactly_zero(*(gv._CPLXptr+1));
   }
 
+  static bool is_int_or_cplx_int(const gen & g){
+    if (is_integer(g))
+      return true;
+    if (g.type==_CPLX)
+      return is_integer(*g._CPLXptr) && is_integer(*(g._CPLXptr+1));
+    if (g.type==_POLY){
+      const polynome & p=*g._POLYptr;
+      for (vector< monomial<gen> >::const_iterator it=p.coord.begin();it!=p.coord.end();++it){
+	if (!is_int_or_cplx_int(it->value))
+	  return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  static bool is_unitary_minpoly(const vecteur & w,GIAC_CONTEXT);
+
+  static bool poly_inner_den_lcm(const gen & g,gen & d,GIAC_CONTEXT){
+    switch (g.type){
+    case _INT_: case _ZINT: case _DOUBLE_: case _REAL: case _FLOAT_:
+      return true;
+    case _FRAC:
+      d=lcm(d,g._FRACptr->den);
+      return true;
+    case _CPLX:
+      return poly_inner_den_lcm(*g._CPLXptr,d,contextptr) && poly_inner_den_lcm(*(g._CPLXptr+1),d,contextptr);
+    case _VECT: {
+      const vecteur & v=*g._VECTptr;
+      for (vecteur::const_iterator it=v.begin();it!=v.end();++it){
+	if (!poly_inner_den_lcm(*it,d,contextptr))
+	  return false;
+      }
+      return true;
+    }
+    case _EXT:
+      if ((g._EXTptr+1)->type==_VECT && !is_unitary_minpoly(*(g._EXTptr+1)->_VECTptr,contextptr))
+	return false;
+      return poly_inner_den_lcm(*g._EXTptr,d,contextptr);
+    case _POLY: {
+      const polynome & p=*g._POLYptr;
+      for (vector< monomial<gen> >::const_iterator it=p.coord.begin();it!=p.coord.end();++it){
+	if (!poly_inner_den_lcm(it->value,d,contextptr))
+	  return false;
+      }
+      return true;
+    }
+    case _IDNT: case _USER:
+      return true;
+    case _SYMB: {
+      if (g.is_symb_of_sommet(at_inv))
+	return false;
+      if (g.is_symb_of_sommet(at_pow)){
+	if (g._SYMBptr->feuille.type!=_VECT || g._SYMBptr->feuille._VECTptr->size()!=2)
+	  return false;
+	const gen & base=g._SYMBptr->feuille._VECTptr->front();
+	const gen & expo=g._SYMBptr->feuille._VECTptr->back();
+	if (!is_positive(expo,contextptr))
+	  return false;
+	gen dtmp(1);
+	if (!poly_inner_den_lcm(base,dtmp,contextptr) || !is_one(dtmp))
+	  return false;
+	return true;
+      }
+      if (g.is_symb_of_sommet(at_neg) || g.is_symb_of_sommet(at_plus) || g.is_symb_of_sommet(at_prod))
+	return poly_inner_den_lcm(g._SYMBptr->feuille,d,contextptr);
+      return true;
+    }
+    default:
+      return false;
+    }
+  }
+
+  static bool is_pm_one_const(gen g){
+    while (g.type==_POLY && g._POLYptr->coord.size()==1 && g._POLYptr->coord.front().index.is_zero())
+      g=g._POLYptr->coord.front().value;
+    return is_one(g) || is_minus_one(g);
+  }
+
+  static bool is_unitary_minpoly(const vecteur & w,GIAC_CONTEXT){
+    if (w.empty())
+      return false;
+    if (is_pm_one_const(w[0])){
+      bool all_int_poly=true;
+      for (vecteur::const_iterator it=w.begin();it!=w.end();++it){
+	if (!is_int_or_cplx_int(*it)){
+	  all_int_poly=false;
+	  break;
+	}
+      }
+      if (all_int_poly)
+	return true;
+    }
+    vecteur v2=w;
+    gen d(1);
+    lcmdeno_converted(v2,d,contextptr);
+    if (v2.empty() || is_undef(v2[0]))
+      return false;
+    gen d2(1);
+    for (vecteur::const_iterator it=v2.begin();it!=v2.end();++it){
+      if (!poly_inner_den_lcm(*it,d2,contextptr))
+	return false;
+    }
+    gen lc=v2[0];
+    if (!is_one(d2))
+      lc=lc*d2;
+    return is_pm_one_const(lc);
+  }
+
   // the argument of num, for the root pick of sym2rxrootnum. On the cut (the double of
   // arg(evalf(num)) within 1e-9*pi of +-pi) the sign of a rounding imaginary part chose the side: z=acosh(-1/2) is
   // ln((i*sqrt(3)-1)/2), whose evalf has a real part of -1e-15, so evalf(z^2) had arg -pi and simplify(sqrt(z^2)) took
@@ -1023,8 +1147,19 @@ namespace giac {
 				      // 0.
 				      &lvadd ,
 				      contextptr);
-	if (is_undef(new_v))
+	if (is_undef(new_v) || new_v.type!=_VECT){
+#ifndef NO_STDEXCEPT
+	  if (!is_undef(new_v))
+	    setsizeerr(gettext("sym2poly.cc/sym2rxroot"));
+#endif
 	  return false;
+	}
+	if (!is_unitary_minpoly(*new_v._VECTptr,contextptr)){
+#ifndef NO_STDEXCEPT
+	  setsizeerr("Non-unitary minpoly");
+#endif
+	  return false;
+	}
 	*(num._EXTptr+1)=a;
 	if (b.type==_FRAC){
 	  num=b._FRACptr->num;
@@ -1034,6 +1169,12 @@ namespace giac {
 	  num=b;
       }
       else {
+	if (!is_unitary_minpoly(v,contextptr)){
+#ifndef NO_STDEXCEPT
+	  setsizeerr("Non-unitary minpoly");
+#endif
+	  return false;
+	}
 	vecteur w(2);
 	w[0]=plus_one;
 	num=algebraic_EXTension(w,v);
@@ -1054,12 +1195,13 @@ namespace giac {
   }
 
   static factorization rsqff(const polynome & p){
-    polynome s(lgcd(p));
-    factorization f(sqff(p/s));
-    if (p.dim==0){
+    if (p.dim<=0){
+      factorization f;
       f.push_back(facteur<polynome>(p,1));
       return f;
     }
+    polynome s(lgcd(p));
+    factorization f(sqff(p/s));
     if (p.dim==1){
       // adjust const coeff
       gen p1=1;
@@ -1240,7 +1382,8 @@ namespace giac {
       D=doubl*D;
       v.front()=plus_one;
       v.back()=-num;
-      sym2rxrootnum(v,vecteur(l.begin()+embeddings,l.end()),num,tmpden,contextptr);
+      if (!sym2rxrootnum(v,vecteur(l.begin()+embeddings,l.end()),num,tmpden,contextptr))
+	return false;
       if (num.type==_EXT && num._EXTptr->type==_VECT){
 	num=algebraic_EXTension(multvecteur(D,*(*num._EXTptr)._VECTptr),*(num._EXTptr+1));
       }
@@ -1276,7 +1419,8 @@ namespace giac {
 	  v.back()=-num;
 	}
 #endif
-	sym2rxrootnum(v,vecteur(l.begin()+embeddings,l.end()),num,tmpden,contextptr);
+	if (!sym2rxrootnum(v,vecteur(l.begin()+embeddings,l.end()),num,tmpden,contextptr))
+	  return false;
 	if (neg)
 	  num=cst_i*num;
       }
@@ -1736,6 +1880,8 @@ namespace giac {
       }
       else
 	minpoly=common_EXT(curext,oldminpoly,&l,contextptr);
+      if (is_undef(minpoly))
+	return vecteur(1,undef);
       if (minpoly.type!=_VECT)
 	return vecteur(1,gensizeerr(contextptr));
       if (minpoly._VECTptr->size()>unsigned(MAX_COMMON_ALG_EXT_ORDER_SIZE))
@@ -1911,7 +2057,8 @@ namespace giac {
       return false;
     iext=makevecteur(1,0,1);
     gen currentext=Extension;
-    common_EXT(iext,currentext,0,contextptr);
+    if (is_undef(common_EXT(iext,currentext,0,contextptr)))
+      return false;
     if (iext.type==_VECT)
       iext=algebraic_EXTension(makevecteur(1,0),iext);
     if (currentext.type==_EXT)
@@ -2567,17 +2714,43 @@ namespace giac {
         gen rv=r2sym(v,lt,ltend,contextptr);
 	if (rv.type!=_VECT)
 	  return rv;
-	in_solve(symb_horner(*rv._VECTptr,x),x,w,1,contextptr); 
+	vecteur rv_fz_old,rv_fz_new;
+	vecteur rv_vars=lvar(rv);
+	for (unsigned rvi=0;rvi<rv_vars.size();++rvi){
+	  if (rv_vars[rvi].type==_SYMB && rv_vars[rvi]._SYMBptr->sommet!=at_pow){
+	    gen rvg=(*at_regrouper)(rv_vars[rvi],contextptr);
+	    if (rvg!=rv_vars[rvi]){
+	      rv_fz_old.push_back(rv_vars[rvi]);
+	      rv_fz_new.push_back(identificateur(" _r2f"+print_INT_(int(rv_fz_old.size()))));
+	    }
+	  }
+	}
+	gen rv_solve=rv_fz_old.empty()?rv:subst(rv,rv_fz_old,rv_fz_new,false,contextptr);
+	in_solve(symb_horner(*rv_solve._VECTptr,x),x,w,1,contextptr); 
 	if (w.empty()) // (interrupted)
 	  return undef;
+	auto thaw_w=[&](const gen & wg){
+	  return rv_fz_old.empty()?wg:subst(wg,rv_fz_new,rv_fz_old,false,contextptr);
+	};
 	if (w.size()==1)
-	  return w.front();
+	  return thaw_w(w.front());
 #ifndef NO_STDEXCEPT
 	try {
 #endif
 	  vecteur vinit(lt,ltend);
 	  if (lt!=ltend && vinit.front().type==_VECT)
 	    vinit=*vinit.front()._VECTptr;
+	  gen tmp0=r2sym(*pp._EXTptr,lt,ltend,contextptr);
+	  gen tmp1=r2sym(f,lt,ltend,contextptr);
+	  vecteur ext_vars=lvar(makevecteur(tmp0,tmp1));
+	  for (unsigned ei=0;ei<ext_vars.size();++ei){
+	    if (!equalposcomp(vinit,ext_vars[ei]))
+	      vinit.push_back(ext_vars[ei]);
+	  }
+	  for (unsigned fi=0;fi<rv_fz_old.size();++fi){
+	    if (!equalposcomp(vinit,rv_fz_old[fi]))
+	      vinit.push_back(rv_fz_old[fi]);
+	  }
 	  vecteur vassume(vinit);
 	  for (unsigned i=0;i<vassume.size();++i){
 	    if (vinit[i].type==_IDNT)
@@ -2591,8 +2764,6 @@ namespace giac {
 	  else 
 	    check_assume(vzero,vassume,contextptr);
 	  vzero=subst(vzero,vinit,vzero,false,contextptr);
-	  gen tmp0=r2sym(*pp._EXTptr,lt,ltend,contextptr);
-	  gen tmp1=r2sym(f,lt,ltend,contextptr);
 	  for (int ntry=0;ntry<10;++ntry,tst=false){
 	    gen tmp00=subst(tmp0,vinit,vzero,false,contextptr);
 	    gen tmp10=subst(tmp1,vinit,vzero,false,contextptr);
@@ -2605,21 +2776,36 @@ namespace giac {
 	      tmp00=accurate_evalf_until(tmp00,contextptr); // tmp00.evalf_double(1,contextptr); 
 	    }
 	    if (tmp00.type<=_CPLX){
-	      gen tmp3=eval(subst(w.front(),vinit,vzero,false,contextptr),1,contextptr);
+	      vecteur vinit_w(vinit),vzero_w(vzero);
+	      for (unsigned fi=0;fi<rv_fz_old.size();++fi){
+		int pos=equalposcomp(vinit,rv_fz_old[fi]);
+		if (pos>0 && pos<=int(vzero.size())){
+		  vinit_w.push_back(rv_fz_new[fi]);
+		  vzero_w.push_back(vzero[pos-1]);
+		}
+	      }
+	      gen tmp3=eval(subst(w.front(),vinit_w,vzero_w,false,contextptr),1,contextptr);
 	      tmp3=accurate_evalf_until(tmp3,contextptr); // tmp3.evalf_double(1,contextptr); 
-	      gen tmp2=eval(subst(w.back(),vinit,vzero,false,contextptr),1,contextptr);
+	      gen tmp2=eval(subst(w.back(),vinit_w,vzero_w,false,contextptr),1,contextptr);
 	      tmp2=accurate_evalf_until(tmp2,contextptr);// tmp2.evalf_double(1,contextptr); 
 	      if (tmp3.type<=_CPLX && tmp2.type<=_CPLX && tmp2!=tmp3){
 		if (!vzero.empty() && !tst)
 		  *logptr(contextptr) << gettext("Warning, choosing root of ") << f << gettext(" at parameters values ") << vzero << "\n";
 		if (is_greater(abs(tmp3-tmp00,contextptr),abs(tmp2-tmp00,contextptr),contextptr))
-		  return w.back();
+		  return thaw_w(w.back());
 		else
-		  return w.front();
+		  return thaw_w(w.front());
 	      }
 	    }
 	    // tmp2 and tmp3 are identical or tmp0 is not real, retry
-	    vzero=vranm(int(vzero.size()),0,contextptr);
+	    if (ntry==0 || ntry==1){
+	      static const int pos_primes[]={2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71};
+	      int shift=(ntry==0)?0:3;
+	      for (unsigned vi=0;vi<vzero.size();++vi)
+		vzero[vi]=pos_primes[(vi+shift)%20];
+	    }
+	    else
+	      vzero=vranm(int(vzero.size()),0,contextptr);
 	    check_assume(vzero,vassume,contextptr);
 	  }
 #ifndef NO_STDEXCEPT
@@ -2629,7 +2815,7 @@ namespace giac {
 	  CERR << "sym2poly exception caught " << e.what() << "\n";
 	}
 #endif
-	return w.front();
+	return thaw_w(w.front());
 	/* gen tmp0=algebraic_EXTension(r2sym(*pp._EXTptr,lt,ltend),r2sym(f,lt,ltend)).evalf_double();
 	if (tmp0.type==_DOUBLE_){
 	  gen tmp1=evalf_double(w.front()),tmp2=evalf_double(w.back());
@@ -3314,7 +3500,21 @@ namespace giac {
 	L.clear(); // otherwise ggbsort(x):=sort(x); r:=[sqrt(a)/a,1]; ggbsort(r); VARS(); keeps implicit assumption a>=0 globally
       for (unsigned k=0;k<L.size();++k)
 	giac_assume(L[k],contextptr);
+#ifdef GIAC_GGB
+      if (ee.type!=_VECT){
+	int l_size=(!l.empty() && l.front().type==_VECT)?int(l.front()._VECTptr->size()):int(l.size());
+	gen ntmp,dtmp;
+	if (!sym2r(ee,l,l_size,ntmp,dtmp,contextptr)){
+	  purgeassumelist(L,contextptr);
+	  return e;
+	}
+	tmp=is_positive(-dtmp,contextptr)?fraction(-ntmp,-dtmp):fraction(ntmp,dtmp);
+      }
+      else
+	tmp=e2r(ee,l,contextptr);
+#else
       tmp=e2r(ee,l,contextptr);
+#endif
       if (is_undef(tmp)){
 	purgeassumelist(L,contextptr);
 #ifdef GIAC_GGB
@@ -3333,7 +3533,8 @@ namespace giac {
     }
     catch (std::runtime_error & err){
       last_evaled_argptr(contextptr)=NULL;
-      CERR << err.what() << "\n";
+      if (std::string(err.what()).find("Non-unitary minpoly")==std::string::npos)
+	CERR << err.what() << "\n";
       purgeassumelist(L,contextptr);
       return e;
     }

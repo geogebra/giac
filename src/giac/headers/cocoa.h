@@ -37,7 +37,12 @@ namespace giac {
   extern bool gbasis_modular_final_check; // proba_epsilon>0: no final check over Q, check with an additional prime only
   extern bool gbasis_simult_auto; // multimodular gbasis: lower the number of simultaneous primes if memory is short
   extern double gbasis_simult_mem;
-  extern bool gbasis_numa; // threads of a prime on the same NUMA node (Linux)
+  extern bool gbasis_numa;
+  extern bool gbasis_coeffs_sugar; // cofactors: pairs selected by sugar
+  extern int gbasis_coeffs_sugar_slack;
+  extern bool gbasis_coeffs_f4; // cofactors: F4 steps with cofactor tracking
+  extern bool gbasis_coeffs_f4_sugar; // F4 steps with cofactors: pairs selected by sugar
+  extern bool gbasis_band,gbasis_band_ll; // S-pairs rows reduced by bands of 4 rows (31 bits primes, 55 bits primes) // threads of a prime on the same NUMA node (Linux)
   extern bool gbasis_llprimes; // multimodular gbasis with 60 bits primes (64 bits architectures)
   extern int gbasis_llprimes_bits;
   extern bool gbasis_fast_update; // pair update: B criterion without lcm, masks for M/F

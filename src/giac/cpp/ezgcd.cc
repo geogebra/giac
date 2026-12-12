@@ -812,8 +812,10 @@ namespace giac {
   bool try_hensel_lift_factor(const polynome & pcur,const polynome & F0,const factorization & v0,int mult,factorization & f){
     int dim=pcur.dim;
     int s=int(v0.size());
+    if (s<2 || pcur.coord.empty())
+      return false;
     polynome lcp(Tfirstcoeff(pcur));
-    if (lcp.coord.back().index.back()!=0)
+    if (lcp.coord.empty() || lcp.coord.back().index.size()==0 || lcp.coord.back().index.back()!=0)
       return false;
     gen lcpb=lcp.coord.back().value;
     vector<polynome> lcoeffs(s,lcp);
@@ -861,6 +863,8 @@ namespace giac {
 	if (!factor(pcur_lcoeff.trunc1(),pcur_lcoeffcont,flcoeff,false,false,false,1,extra_div) || extra_div!=1)
 	  return false;
 	factorization::iterator jt=flcoeff.begin(),jtend=flcoeff.end();
+	if (pcurx1x2cont.dim!=dim)
+	  untruncate_xk_xn(pcurx1x2cont,dim);
 	polynome constante(pcur_lcoeffcont.untrunc1()*pcurx1x2cont),tmp;
 	for (;jt!=jtend;++jt){
 	  jt->fact=jt->fact.untrunc1();
@@ -910,7 +914,7 @@ namespace giac {
 	lcoeff_known=true;
       } // if is_one(pcurx1x2cont)
     }
-    if (F0it!=F0itend)
+    if (s<2 || F0it!=F0itend)
       return false;
     // ok each factor of F0=pcur|0 is square free, they are prime together
     // if lcp has too much terms it will take too long, because

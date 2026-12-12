@@ -913,10 +913,20 @@ namespace giac {
   tensor<T> Tnextcoeff(typename std::vector< monomial<T> >::const_iterator & it,const typename std::vector< monomial<T> >::const_iterator & itend){
     if (it==itend)
       return tensor<T>(0);
-    int n=it->index.front();
     int d=int(it->index.size());
+#ifdef DEBUG_SUPPORT
+    assert(d>0);
+#else
+    if (d<=0){
+      tensor<T> res(0);
+      for (;it!=itend && it->index.begin()==it->index.end();++it)
+	res.coord.push_back(*it);
+      return res;
+    }
+#endif
+    int n=it->index.front();
     tensor<T> res(d-1);
-    for (;(it!=itend) && (it->index.front()==n);++it)
+    for (;(it!=itend) && (it->index.begin()!=it->index.end()) && (it->index.front()==n);++it)
       res.coord.push_back(it->trunc1());
     return res;
   }
@@ -926,6 +936,14 @@ namespace giac {
     assert(itbeg!=itend);
     typename std::vector< monomial<T> >::const_iterator it=itend;
     --it;
+    if (it->index.begin()==it->index.end()){
+      tensor<T> res(0);
+      while (it!=itbeg && (it-1)->index.begin()==(it-1)->index.end())
+	--it;
+      for (;it!=itend;++it)
+	res.coord.push_back(*it);
+      return res;
+    }
     int n=it->index.front();
     int d=int(it->index.size());
     tensor<T> res(d-1);
@@ -933,7 +951,7 @@ namespace giac {
       if (it==itbeg)
 	break;
       --it;
-      if (it->index.front()!=n){
+      if (it->index.begin()==it->index.end() || it->index.front()!=n){
 	++it;
 	break;
       }
@@ -1292,9 +1310,11 @@ namespace giac {
   bool tensor<T>::TPseudoDivRem (const tensor<T> & other, tensor<T> & quo, tensor<T> & rem, tensor<T> & a) const {
     int m=this->lexsorted_degree();
     int n=other.lexsorted_degree();
+    a.dim=dim;
     a.coord.clear();
     a.coord.push_back(monomial<T>(T(1),a.dim));
     rem=*this;
+    quo.dim=dim;
     quo.coord.clear();
     if (m<n)
       return true;

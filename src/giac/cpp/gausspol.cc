@@ -276,6 +276,30 @@ namespace giac {
     if (b==b_end){
       return th;
     }
+    if (th.dim!=other.dim){
+      if (th.dim==0){
+	gen c=th.coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return other;
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==other.dim)
+	  return *c._POLYptr+other;
+	return addpoly(other,c);
+      }
+      if (other.dim==0){
+	gen c=other.coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return th;
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==th.dim)
+	  return th+*c._POLYptr;
+	return addpoly(th,c);
+      }
+    }
     polynome res(th.dim,th);
     Add_gen(a,a_end,b,b_end,res.coord,th.is_strictly_greater);
     return res;
@@ -352,6 +376,33 @@ namespace giac {
     vector< monomial<gen> >::const_iterator b_end=other.coord.end();
     if (b == b_end) {
       return th;
+    }
+    if (a == a_end) {
+      return -other;
+    }
+    if (th.dim!=other.dim){
+      if (th.dim==0){
+	gen c=th.coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return -other;
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==other.dim)
+	  return *c._POLYptr-other;
+	return addpoly(-other,c);
+      }
+      if (other.dim==0){
+	gen c=other.coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return th;
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==th.dim)
+	  return th-*c._POLYptr;
+	return addpoly(th,-c);
+      }
     }
     polynome res(th.dim,th);
     Sub<gen>(a,a_end,b,b_end,res.coord,th.is_strictly_greater);
@@ -1041,11 +1092,60 @@ namespace giac {
     vector< monomial<gen> >::const_iterator itb_end = other.coord.end();
     //  COUT << coord.size() << " " << (int) ita_end - (int) ita << " " << sizeof(monomial<gen>) << '\n' ;
     // first some trivial cases
-    if (ita==ita_end || is_one(other)){
+    if (ita==ita_end){
+      res=polynome(giacmax(th.dim,other.dim));
+      return;
+    }
+    if (itb==itb_end){
+      res=polynome(giacmax(th.dim,other.dim));
+      return ;
+    }
+    if (th.dim!=other.dim){
+      if (th.dim==0){
+	gen c=th.coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty()){
+	    res=polynome(other.dim);
+	    return;
+	  }
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==other.dim){
+	  mulpoly(*c._POLYptr,other,res,reduce);
+	  return;
+	}
+	res=other*c;
+	return;
+      }
+      if (other.dim==0){
+	gen c=other.coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty()){
+	    res=polynome(th.dim);
+	    return;
+	  }
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==th.dim){
+	  mulpoly(th,*c._POLYptr,res,reduce);
+	  return;
+	}
+	res=th*c;
+	return;
+      }
+    }
+    if (th.dim!=other.dim){
+      res=monomial<gen>(gensizeerr(gettext("Incompatible polynomial dimensions in mulpoly")),th.dim);
+#ifndef NO_STDEXCEPT
+      setsizeerr(gettext("Incompatible polynomial dimensions in mulpoly"));
+#endif
+      return;
+    }
+    if (is_one(other)){
       res=th;
       return;
     }
-    if (itb==itb_end || is_one(th)){
+    if (is_one(th)){
       res=other;
       return ;
     }
@@ -4843,10 +4943,12 @@ namespace giac {
   }
 
   static void dividedegrees(polynome & p,int var,int d) {
-    if (d==1) return;
+    if (d<=1 || var<0) return;
     std::vector< monomial<gen> >::iterator it=p.coord.begin(),it_end=p.coord.end();
     for (;it!=it_end;++it){
       index_t i=it->index.iref();
+      if (size_t(var)>=i.size())
+	continue;
       i[var] /= d;
       it->index=i;
     }
@@ -4854,10 +4956,14 @@ namespace giac {
 
   // return gcd of exponents in p and q for variable number var
   static int xn2x(const polynome & p,const polynome & q,int var){
+    if (var<0)
+      return 1;
     vector< monomial<gen> >::const_iterator It=p.coord.begin(),Itend=p.coord.end();
     int l=0;
     for (;It!=Itend;++It){
       const index_t &i=It->index.iref();
+      if (size_t(var)>=i.size())
+	return 1;
       l=gcd(l,i[var]);
       if (l==1)
 	return 1;
@@ -4865,6 +4971,8 @@ namespace giac {
     It=q.coord.begin();Itend=q.coord.end();
     for (;It!=Itend;++It){
       const index_t &i=It->index.iref();
+      if (size_t(var)>=i.size())
+	return 1;
       l=gcd(l,i[var]);
       if (l==1)
 	return 1;
@@ -4875,11 +4983,12 @@ namespace giac {
   static bool xn2x(polynome &p,polynome & q,vector<int> & gcd_index){
     gcd_index=vector<int>(p.dim,1);
     bool ans=false;
-    for (int i=0;i<p.dim;++i){
+    int mdim=std::min(p.dim,q.dim);
+    for (int i=0;i<mdim;++i){
       int res=xn2x(p,q,i);
       ans = ans | (res>1);
       gcd_index[i] = res;
-      if (res){
+      if (res>1){
 	dividedegrees(p,i,res);
 	dividedegrees(q,i,res);
       }
@@ -4888,7 +4997,8 @@ namespace giac {
   }
 
   static bool xn2x(const polynome &p,const polynome & q){
-    for (int i=0;i<p.dim;++i){
+    int mdim=std::min(p.dim,q.dim);
+    for (int i=0;i<mdim;++i){
       int res=xn2x(p,q,i);
       if (res>1)
 	return true;
@@ -4897,17 +5007,20 @@ namespace giac {
   }
 
   static void multiplydegrees(polynome & p,int var,int d) {
-    if (d==1) return;
+    if (d<=1 || var<0) return;
     std::vector< monomial<gen> >::iterator it=p.coord.begin(),it_end=p.coord.end();
     for (;it!=it_end;++it){
       index_t i=it->index.iref();
+      if (size_t(var)>=i.size())
+	continue;
       i[var] *= d;
       it->index=i;
     }
   }
 
   static void x2xn(polynome &p,vector<int> & gcd_index){
-    for (int i=0;i<p.dim;++i){
+    int mdim=std::min(p.dim,int(gcd_index.size()));
+    for (int i=0;i<mdim;++i){
       multiplydegrees(p,i,gcd_index[i]);
     }
   }
@@ -5207,9 +5320,35 @@ namespace giac {
     }
     /* if (p==q)
        return p; */
-    if (p.dim==0){
+    if (p.dim==0 && q.dim==0){
       index_t i;
       d=polynome( monomial<gen>(gcd(p.constant_term(),q.constant_term(),context0),i));
+      return ;
+    }
+    if (p.dim==0){
+      gen pc=p.constant_term();
+      if (is_zero(pc)){
+	d=q;
+	return;
+      }
+      if (pc.type==_POLY && pc._POLYptr->dim==q.dim){
+	gcd(*pc._POLYptr,q,d);
+	return;
+      }
+      gcd(polynome(monomial<gen>(pc,index_t(q.dim,0))),q,d);
+      return ;
+    }
+    if (q.dim==0){
+      gen qc=q.constant_term();
+      if (is_zero(qc)){
+	d=p;
+	return;
+      }
+      if (qc.type==_POLY && qc._POLYptr->dim==p.dim){
+	gcd(p,*qc._POLYptr,d);
+	return;
+      }
+      gcd(p,polynome(monomial<gen>(qc,index_t(p.dim,0))),d);
       return ;
     }
     d.dim=p.dim;
@@ -5219,6 +5358,13 @@ namespace giac {
       pback=p.gcddeg();
     if (!is_zero(qback))
       qback=q.gcddeg();
+    if (pback.size()!=size_t(p.dim) || qback.size()!=size_t(q.dim) || pback.size()!=qback.size()){
+#ifndef NO_STDEXCEPT
+      setsizeerr(gettext("Incompatible polynomial dimensions in gcd"));
+#endif
+      d=polynome(monomial<gen>(plus_one,index_t(p.dim,0)));
+      return;
+    }
     if (!is_zero(pback) || !is_zero(qback)){
       index_t dback=index_gcd(pback,qback);
       polynome pshift=p.shift(-pback), qshift=q.shift(-qback);
@@ -6081,14 +6227,17 @@ namespace giac {
 	  it->value=ext_reduce(it->value._FRACptr->num)/it->value._FRACptr->den;
       }
       lcmdeno(*newp._POLYptr,bn);
-      newp=bn*newp;
+      newp=(*newp._POLYptr)*bn;
       for (it=newp._POLYptr->coord.begin(),itend=newp._POLYptr->coord.end();it!=itend;++it){
 	if (it->value.type==_EXT){
 	  if (the_ext.type==_EXT){
-	    common_EXT(*(it->value._EXTptr+1),*(the_ext._EXTptr+1),0,context0);
+	    if (is_undef(common_EXT(*(it->value._EXTptr+1),*(the_ext._EXTptr+1),0,context0)))
+	      return false;
 	    the_ext=ext_reduce(the_ext);
 	    if (the_ext.type==_FRAC)
 	      the_ext=the_ext._FRACptr->num;
+	    if (the_ext.type!=_EXT)
+	      return false;
 	  }
 	  else
 	    the_ext=it->value;
@@ -6096,22 +6245,29 @@ namespace giac {
       }
       if (e.type==_EXT){
 	gen ee=*(e._EXTptr+1);
-	common_EXT(ee,*(the_ext._EXTptr+1),0,context0);
+	if (is_undef(common_EXT(ee,*(the_ext._EXTptr+1),0,context0)))
+	  return false;
 	the_ext=ext_reduce(the_ext);
 	if (the_ext.type==_FRAC)
 	  the_ext=the_ext._FRACptr->num;
+	if (the_ext.type!=_EXT)
+	  return false;
       }
       for (it=newp._POLYptr->coord.begin();it!=itend;++it){
 	if (it->value.type==_EXT)
 	  it->value=ext_reduce(it->value);	  
 #if 1 // added for f:=(-40*a_t^4*6*sqrt(6)+100*a_t^4*6+230*a_t^4*sqrt(6)-576*a_t^4-20*i*a_t^3*sqrt(-(2*sqrt(6))^2+25)*6-(-100*i)*a_t^3*sqrt(-(2*sqrt(6))^2+25)*sqrt(6)-120*i*a_t^3*sqrt(-(2*sqrt(6))^2+25)-20*i*a_t*sqrt(-(2*sqrt(6))^2+25)*6-(-100*i)*a_t*sqrt(-(2*sqrt(6))^2+25)*sqrt(6)-120*i*a_t*sqrt(-(2*sqrt(6))^2+25)+40*6*sqrt(6)-100*6-230*sqrt(6)+576)/(198*sqrt(6)-485);g:=factor(f);normal(f-g);
 	if (it->value.type==_EXT){
-	  if (the_ext.type==_EXT)
-	    common_EXT(*(it->value._EXTptr+1),*(the_ext._EXTptr+1),0,context0);
+	  if (the_ext.type==_EXT){
+	    if (is_undef(common_EXT(*(it->value._EXTptr+1),*(the_ext._EXTptr+1),0,context0)))
+	      return false;
+	  }
 	  it->value=ext_reduce(it->value);
 	  the_ext=ext_reduce(the_ext);
 	  if (the_ext.type==_FRAC)
 	    the_ext=the_ext._FRACptr->num;
+	  if (the_ext.type!=_EXT)
+	    return false;
 	}
 #endif
       }
@@ -6279,14 +6435,47 @@ namespace giac {
 	bool embedded_poly=has_embedded_poly(p_mini);
 	for (;f_it!=f_itend;++f_it){
 	  if (k){ // shift f_it->fact
-	    //vecteur v=polynome2poly1(f_it->fact);
-	    vecteur v; polynome2poly1(f_it->fact,1,v);
 	    vecteur decalv(2,zero);
 	    decalv[0]=k; 
 	    gen decal=algebraic_EXTension(decalv,v_mini);
-	    v=taylor(v,decal);
-	    // pcur=poly12polynome(v); 
-	    poly12polynome(v,1,pcur,f_it->fact.dim);
+	    if (f_it->fact.dim>1){
+	      int p_dim=f_it->fact.dim;
+	      int max_dx=f_it->fact.lexsorted_degree();
+	      if (max_dx<0) max_dx=0;
+	      vecteur decal_pows(1,gen(1));
+	      decal_pows.reserve(max_dx+1);
+	      for (int di=1;di<=max_dx;++di){
+		gen nx=decal_pows.back()*decal;
+		if (nx.type==_EXT) nx=ext_reduce(nx);
+		decal_pows.push_back(nx);
+	      }
+	      vector<vecteur> binom_rows(max_dx+1);
+	      for (int di=0;di<=max_dx;++di){
+		binom_rows[di]=vecteur(di+1,gen(1));
+		for (int ji=1;ji<di;++ji)
+		  binom_rows[di][ji]=binom_rows[di-1][ji-1]+binom_rows[di-1][ji];
+	      }
+	      pcur=polynome(p_dim);
+	      const vector< monomial<gen> > & fc=f_it->fact.coord;
+	      for (size_t mi=0;mi<fc.size();++mi){
+		int dx=fc[mi].index.front();
+		for (int ji=0;ji<=dx;++ji){
+		  gen c=fc[mi].value*binom_rows[dx][ji]*decal_pows[dx-ji];
+		  if (!is_zero(c)){
+		    index_t fi=fc[mi].index.iref();
+		    fi[0]=ji;
+		    pcur=pcur+polynome(monomial<gen>(c,index_m(fi)));
+		  }
+		}
+	      }
+	    }
+	    else {
+	      //vecteur v=polynome2poly1(f_it->fact);
+	      vecteur v; polynome2poly1(f_it->fact,1,v);
+	      v=taylor(v,decal);
+	      // pcur=poly12polynome(v); 
+	      poly12polynome(v,1,pcur,f_it->fact.dim);
+	    }
 	    if (embedded_poly)
 	      pcur=gcd(pcur,pcopy); 
 	    else {

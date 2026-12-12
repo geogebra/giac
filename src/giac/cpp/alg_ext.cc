@@ -413,6 +413,8 @@ namespace giac {
     }
     if (v.type==_FRAC)
       return horner(*a._VECTptr,*v._FRACptr,true);
+    if (v.type==_INT_ || v.type==_ZINT || v.type==_CPLX || v.type==_DOUBLE_ || v.type==_REAL || v.type==_POLY || v.type==_IDNT || v.type==_SYMB)
+      return horner(*a._VECTptr,v);
     if (v.type!=_EXT)
       return gentypeerr(gettext("ext_reduce"));
     gen va=*v._EXTptr,vb=*(v._EXTptr+1);
@@ -441,6 +443,10 @@ namespace giac {
   }
 
   static bool polynome2vecteur(const polynome & p,int na,int nb,vecteur & v){
+    if (na<=0 || nb<=0){
+      v.clear();
+      return false;
+    }
     v=vecteur(na*nb,zero);
     int i,j;
     if (p.dim!=2){
@@ -453,10 +459,14 @@ namespace giac {
     }
     vector< monomial<gen> >::const_iterator it=p.coord.begin(),itend=p.coord.end();
     for (;it!=itend;++it){
+      if (it->index.size()!=2)
+	return false;
       i=it->index.front();
       j=it->index.back();
-      // cerr << nb*(na-i-1)+nb-j-1 << " " << na*nb << '\n';
-      v[nb*(na-i-1)+nb-j-1]=it->value;
+      int idx=nb*(na-i-1)+nb-j-1;
+      if (idx<0 || idx>=int(v.size()))
+	return false;
+      v[idx]=it->value;
     }
     return true;
   }
@@ -551,6 +561,8 @@ namespace giac {
     const vecteur & va=*ga._VECTptr;
     const vecteur & vb=*gb._VECTptr;
     int na=int(va.size()-1),nb=int(vb.size()-1);
+    if (na<=0 || nb<=0)
+      return gensizeerr(gettext("alg_ext.cc/common_minimal_POLY"));
     if (nb==1){
       k=0;
       vecteur un(2,zero);
@@ -703,6 +715,8 @@ namespace giac {
     matrice m;
     m.reserve(na*nb);
     for (k=k_init;;++k){
+      if (k-k_init>1000)
+        return undef;
       polynome p(2);
       p.coord.push_back(monomial<gen>(1,2));
       polynome q(2),tmpq(2),tmpr(2);
@@ -845,7 +859,14 @@ namespace giac {
       if (Fb.lexsorted_degree()==Fdeg && gcd(Fb,Fb.derivative()).lexsorted_degree()==0 ){
 	return true;
       }
-      b=vranm(nvars,0,0); // find another random point
+      if (essai==0 || essai==1){
+	static const int pos_primes[]={2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71};
+	int shift=(essai==0)?0:3;
+	for (int vi=0;vi<nvars;++vi)
+	  b[vi]=pos_primes[(vi+shift)%20];
+      }
+      else
+	b=vranm(nvars,0,0); // find another random point
     }
   }
 
@@ -1029,7 +1050,8 @@ namespace giac {
     polynome p_content(p.dim);
     factorization f;
     gen an,extra_div;
-    ext_factor(p,algebraic_EXTension(a__VECT,a__VECT),an,p_content,f,false,extra_div);
+    if (!ext_factor(p,algebraic_EXTension(a__VECT,a__VECT),an,p_content,f,false,extra_div) || f.empty())
+      return undef;
     // now choose in the factorization which factor is relevant for b
     // this is done by approximation if possible
     // or by choosing the factor of lowest degree
@@ -1188,6 +1210,8 @@ namespace giac {
 	    }
 	  }
 	} // end for on f_it
+	if (!trouve)
+	  break;
 	if (min_abs>1e-4*racine_max_d){
 	  *logptr(contextptr) << "Precision problem choosing root in common_EXT, current precision " << ndig << '\n';
 	  trouve=false;

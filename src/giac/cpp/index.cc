@@ -60,12 +60,15 @@ namespace giac {
   void index_gcd(const index_t & a,const index_t & b,index_t & res){
     index_t::const_iterator ita=a.begin(),itaend=a.end(),itb=b.begin();
     unsigned s=unsigned(itaend-ita);
+    if (s!=b.size()){
+      res.clear();
+#ifndef NO_STDEXCEPT
+      setsizeerr(gettext("Error index.cc index_gcd"));
+#endif
+      return;
+    }
     res.resize(s);
     index_t::iterator itres=res.begin();  
-#ifdef DEBUG_SUPPORT
-    if (s!=b.size())
-      setsizeerr(gettext("Error index.cc index_gcd"));
-#endif // DEBUG_SUPPORT
     for (;ita!=itaend;++itb,++itres,++ita)
       *itres=giacmin(*ita,*itb);
   }
@@ -79,12 +82,14 @@ namespace giac {
   index_t index_lcm(const index_t & a,const index_t & b){
     index_t::const_iterator ita=a.begin(),itaend=a.end(),itb=b.begin();
     unsigned s=unsigned(itaend-ita);
+    if (s!=b.size()){
+#ifndef NO_STDEXCEPT
+      setsizeerr(gettext("index.cc index_lcm"));
+#endif
+      return index_t(s);
+    }
     index_t res(s);
     index_t::iterator itres=res.begin();  
-#ifdef DEBUG_SUPPORT
-    if (s!=b.size())
-      setsizeerr(gettext("index.cc index_lcm"));
-#endif // DEBUG_SUPPORT
     for (;ita!=itaend;++itb,++itres,++ita)
       *itres=giacmax(*ita,*itb);
     return res;

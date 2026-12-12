@@ -421,6 +421,10 @@ namespace giac {
       }
     }
     index_m(index_t::const_iterator it,index_t::const_iterator itend){
+      if (it>=itend){
+	taille=1;
+	return;
+      }
       if (itend-it<=POLY_VARS){
 	taille=2*int(itend-it)+1;
 	deg_t * target = direct;

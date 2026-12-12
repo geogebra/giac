@@ -4570,6 +4570,30 @@ namespace giac {
     if (b==b_end){
       return th;
     }
+    if (th._POLYptr->dim!=other._POLYptr->dim){
+      if (th._POLYptr->dim==0){
+	gen c=th._POLYptr->coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return other;
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==other._POLYptr->dim)
+	  return addpoly(c,other);
+	return addpoly(*other._POLYptr,c);
+      }
+      if (other._POLYptr->dim==0){
+	gen c=other._POLYptr->coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return th;
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==th._POLYptr->dim)
+	  return addpoly(th,c);
+	return addpoly(*th._POLYptr,c);
+      }
+    }
     ref_polynome * resptr=new ref_polynome(th._POLYptr->dim);
     Add_gen(a,a_end,b,b_end,resptr->t.coord,th._POLYptr->is_strictly_greater);
     return resptr;
@@ -5476,6 +5500,33 @@ namespace giac {
     if (b==b_end){
       return th;
     }
+    if (a==a_end){
+      return -other;
+    }
+    if (th._POLYptr->dim!=other._POLYptr->dim){
+      if (th._POLYptr->dim==0){
+	gen c=th._POLYptr->coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return -other;
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==other._POLYptr->dim)
+	  return subpoly(c,other);
+	return addpoly(-*other._POLYptr,c);
+      }
+      if (other._POLYptr->dim==0){
+	gen c=other._POLYptr->coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return th;
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==th._POLYptr->dim)
+	  return subpoly(th,c);
+	return subpoly(*th._POLYptr,c);
+      }
+    }
     ref_polynome * resptr=new ref_polynome(th._POLYptr->dim);
     Sub_gen(a,a_end,b,b_end,resptr->t.coord,th._POLYptr->is_strictly_greater);
     return resptr;
@@ -6051,9 +6102,33 @@ namespace giac {
     vector< monomial<gen> >::const_iterator itb_end = other._POLYptr->coord.end();
     // first some trivial cases
     if (ita==ita_end)
-      return(th);
+      return polynome(giacmax(th._POLYptr->dim,other._POLYptr->dim));
     if (itb==itb_end)
-      return(other);
+      return polynome(giacmax(th._POLYptr->dim,other._POLYptr->dim));
+    if (th._POLYptr->dim!=other._POLYptr->dim){
+      if (th._POLYptr->dim==0){
+	gen c=th._POLYptr->coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return polynome(other._POLYptr->dim);
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==other._POLYptr->dim)
+	  return mulpoly(c,other);
+	return (*other._POLYptr)*c;
+      }
+      if (other._POLYptr->dim==0){
+	gen c=other._POLYptr->coord.front().value;
+	while (c.type==_POLY && c._POLYptr->dim==0){
+	  if (c._POLYptr->coord.empty())
+	    return polynome(th._POLYptr->dim);
+	  c=c._POLYptr->coord.front().value;
+	}
+	if (c.type==_POLY && c._POLYptr->dim==th._POLYptr->dim)
+	  return mulpoly(th,c);
+	return (*th._POLYptr)*c;
+      }
+    }
     if (is_one(*th._POLYptr))
       return other;
     if (is_one(*other._POLYptr))
@@ -11256,6 +11331,23 @@ namespace giac {
   }
 
   static gen polygcd(const polynome & a,const polynome & b){
+    if (a.dim!=b.dim){
+      if (a.dim==0)
+	return a.coord.empty()?gen(b):gcd(a.coord.front().value,gen(b),context0);
+      if (b.dim==0)
+	return b.coord.empty()?gen(a):gcd(gen(a),b.coord.front().value,context0);
+      if (a.dim<b.dim){
+	gen ca=Tcontent<gen>(a);
+	if (ca.type!=_FRAC && !is_undef(ca) && (ca.type!=_POLY || ca._POLYptr->dim==b.dim))
+	  return gcd(ca,gen(b),context0);
+      }
+      else {
+	gen cb=Tcontent<gen>(b);
+	if (cb.type!=_FRAC && !is_undef(cb) && (cb.type!=_POLY || cb._POLYptr->dim==a.dim))
+	  return gcd(gen(a),cb,context0);
+      }
+      return gensizeerr(gettext("polygcd: Polynomials do not have the same dimension"));
+    }
     ref_polynome * resptr=new ref_polynome(a.dim);
     gcd(a,b,resptr->t);
     return resptr;

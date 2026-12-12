@@ -3114,7 +3114,7 @@ namespace giac {
 	    // let f=x, gen_x=(B*x-b)/(-A*x+a)
 	    e=subst(e,makevecteur(gen_x,f),makevecteur((B*gen_x-b)/(-A*gen_x+a),gen_x),false,contextptr)*(-A*b+B*a)/pow(gen_x*A-a,2);
 	    e=linear_integrate_nostep(e,gen_x,tmprem,intmode,contextptr);
-	    remains_to_integrate=remains_to_integrate+complex_subst(tmprem,gen_x,f,contextptr);
+	    remains_to_integrate=remains_to_integrate+complex_subst(tmprem,gen_x,f,contextptr)*df;
 	    return complex_subst(e,gen_x,f,contextptr);
 	    
 	  }
@@ -3216,9 +3216,12 @@ namespace giac {
           if (ok==vu.size()){
             *logptr(contextptr) << "Trying integration by part\n";
             // integrate(fu*u')=[fu*u]-integrate(fu'*u)
-            gen res=integrate_id_rem(derive(fu,gen_x,contextptr)*u,gen_x,remains_to_integrate,contextptr,intmode);
-            if (is_zero(remains_to_integrate))
+            gen tmprem_ibp;
+            gen res=integrate_id_rem(derive(fu,gen_x,contextptr)*u,gen_x,tmprem_ibp,contextptr,intmode);
+            if (is_zero(tmprem_ibp)){
+              remains_to_integrate=0;
               return fu*u-res;
+            }
           }
         }
       }
