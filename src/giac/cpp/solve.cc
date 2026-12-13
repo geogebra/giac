@@ -9773,7 +9773,7 @@ namespace giac {
     bool watching=cancel && pthread_create(&watcher,0,grobx_watch,&watch)==0;
 #endif
     if (debug_infolevel)
-      CERR << CLOCK()*1e-6 << " grobx " << grobx_version_ptr() << " begin, " << eqp.size() << " polynomials, " << dim << " variables, characteristic " << charac << ", order " << gorder << (blocks.empty()?"":" block ") << (blocks.empty()?0:blocks.front()) << '\n';
+      CERR << clock_realtime() << " grobx " << grobx_version_ptr() << " begin, " << eqp.size() << " polynomials, " << dim << " variables, characteristic " << charac << ", order " << gorder << (blocks.empty()?"":" block ") << (blocks.empty()?0:blocks.front()) << '\n';
     giac_grobx_polys_result r;
     double t1r=grobx_realtime(),t1c=CLOCK()*1e-6;
     int st=grobx_groebner_polys_ptr(&g,charac,&prm,&r);
@@ -9788,7 +9788,7 @@ namespace giac {
     if (cancel)
       grobx_cancel_free_ptr(cancel);
     if (debug_infolevel){
-      CERR << CLOCK()*1e-6 << " grobx end, status " << st << '\n';
+      CERR << clock_realtime() << " grobx end, status " << st << '\n';
       if (r.report)
         CERR << r.report << '\n';
     }
@@ -9919,9 +9919,9 @@ namespace giac {
 
   // save and restore the options of the multimodular algorithm over Q
   struct gbasis_lift_options {
-    bool crt_freeze,recon_chain,symbolic_hash,random_combos,keep_shape,modular_final_check,echelon_generators,fast_update,recon_skip,llprimes,simult_auto,numa,band,band_ll,coeffs_sugar,coeffs_f4,coeffs_f4_sugar; int coeffs_sugar_slack,recon_threads; double simult_mem;
-    gbasis_lift_options():crt_freeze(gbasis_crt_freeze),recon_chain(gbasis_recon_chain),symbolic_hash(gbasis_symbolic_hash),random_combos(gbasis_random_combos),keep_shape(gbasis_keep_shape),modular_final_check(gbasis_modular_final_check),echelon_generators(gbasis_echelon_generators),fast_update(gbasis_fast_update),recon_skip(gbasis_recon_skip),llprimes(gbasis_llprimes),simult_auto(gbasis_simult_auto),simult_mem(gbasis_simult_mem),numa(gbasis_numa),band(gbasis_band),band_ll(gbasis_band_ll),coeffs_sugar(gbasis_coeffs_sugar),coeffs_sugar_slack(gbasis_coeffs_sugar_slack),coeffs_f4(gbasis_coeffs_f4),coeffs_f4_sugar(gbasis_coeffs_f4_sugar),recon_threads(gbasis_recon_threads){}
-    ~gbasis_lift_options(){ gbasis_crt_freeze=crt_freeze; gbasis_recon_chain=recon_chain; gbasis_symbolic_hash=symbolic_hash; gbasis_random_combos=random_combos; gbasis_keep_shape=keep_shape; gbasis_modular_final_check=modular_final_check; gbasis_echelon_generators=echelon_generators; gbasis_fast_update=fast_update; gbasis_recon_skip=recon_skip; gbasis_llprimes=llprimes; gbasis_simult_auto=simult_auto; gbasis_simult_mem=simult_mem; gbasis_numa=numa; gbasis_band=band; gbasis_band_ll=band_ll; gbasis_coeffs_sugar=coeffs_sugar; gbasis_coeffs_sugar_slack=coeffs_sugar_slack; gbasis_coeffs_f4=coeffs_f4; gbasis_coeffs_f4_sugar=coeffs_f4_sugar; gbasis_recon_threads=recon_threads; }
+    bool crt_freeze,recon_chain,symbolic_hash,random_combos,combos_rows,keep_shape,modular_final_check,echelon_generators,fast_update,recon_skip,llprimes,simult_auto,numa,band,band_ll,coeffs_sugar,coeffs_f4,coeffs_f4_sugar; int coeffs_sugar_slack,recon_threads; double simult_mem;
+    gbasis_lift_options():crt_freeze(gbasis_crt_freeze),recon_chain(gbasis_recon_chain),symbolic_hash(gbasis_symbolic_hash),random_combos(gbasis_random_combos),combos_rows(gbasis_combos_rows),keep_shape(gbasis_keep_shape),modular_final_check(gbasis_modular_final_check),echelon_generators(gbasis_echelon_generators),fast_update(gbasis_fast_update),recon_skip(gbasis_recon_skip),llprimes(gbasis_llprimes),simult_auto(gbasis_simult_auto),simult_mem(gbasis_simult_mem),numa(gbasis_numa),band(gbasis_band),band_ll(gbasis_band_ll),coeffs_sugar(gbasis_coeffs_sugar),coeffs_sugar_slack(gbasis_coeffs_sugar_slack),coeffs_f4(gbasis_coeffs_f4),coeffs_f4_sugar(gbasis_coeffs_f4_sugar),recon_threads(gbasis_recon_threads){}
+    ~gbasis_lift_options(){ gbasis_crt_freeze=crt_freeze; gbasis_recon_chain=recon_chain; gbasis_symbolic_hash=symbolic_hash; gbasis_random_combos=random_combos; gbasis_combos_rows=combos_rows; gbasis_keep_shape=keep_shape; gbasis_modular_final_check=modular_final_check; gbasis_echelon_generators=echelon_generators; gbasis_fast_update=fast_update; gbasis_recon_skip=recon_skip; gbasis_llprimes=llprimes; gbasis_simult_auto=simult_auto; gbasis_simult_mem=simult_mem; gbasis_numa=numa; gbasis_band=band; gbasis_band_ll=band_ll; gbasis_coeffs_sugar=coeffs_sugar; gbasis_coeffs_sugar_slack=coeffs_sugar_slack; gbasis_coeffs_f4=coeffs_f4; gbasis_coeffs_f4_sugar=coeffs_f4_sugar; gbasis_recon_threads=recon_threads; }
   };
 
   // gbasis([Pi],[vars]) -> [Pi']
@@ -9952,7 +9952,7 @@ namespace giac {
         if (is_equal(v[i]) && v[i]._SYMBptr->feuille.type==_VECT && v[i]._SYMBptr->feuille._VECTptr->size()==2){
           gen a=v[i]._SYMBptr->feuille._VECTptr->front(),b=v[i]._SYMBptr->feuille._VECTptr->back();
           string key=a.type==_STRNG?*a._STRNGptr:(a.type==_IDNT?a.print(contextptr):"");
-          if (key=="crt_freeze" || key=="recon_chain" || key=="symbolic_hash" || key=="random_combos" || key=="keep_shape" || key=="modular_final_check" || key=="echelon_generators" || key=="fast_update" || key=="recon_skip" || key=="llprimes" || key=="simult_auto" || key=="simult_mem" || key=="numa" || key=="band" || key=="band_ll" || key=="coeffs_sugar" || key=="coeffs_sugar_slack" || key=="coeffs_f4" || key=="coeffs_f4_sugar" || key=="recon_threads"){
+          if (key=="crt_freeze" || key=="recon_chain" || key=="symbolic_hash" || key=="random_combos" || key=="combos_rows" || key=="keep_shape" || key=="modular_final_check" || key=="echelon_generators" || key=="fast_update" || key=="recon_skip" || key=="llprimes" || key=="simult_auto" || key=="simult_mem" || key=="numa" || key=="band" || key=="band_ll" || key=="coeffs_sugar" || key=="coeffs_sugar_slack" || key=="coeffs_f4" || key=="coeffs_f4_sugar" || key=="recon_threads"){
             bool val=!is_zero(b);
             if (key=="crt_freeze")
               gbasis_crt_freeze=val;
@@ -9962,6 +9962,8 @@ namespace giac {
               gbasis_symbolic_hash=val;
             else if (key=="random_combos")
               gbasis_random_combos=val;
+            else if (key=="combos_rows")
+              gbasis_combos_rows=val;
             else if (key=="modular_final_check")
               gbasis_modular_final_check=val;
             else if (key=="echelon_generators")
@@ -10023,7 +10025,7 @@ namespace giac {
       s++;
     }
     if (debug_infolevel)
-      CERR << CLOCK()*1e-6 << " gbasis begin :" << memory_usage()*1e-6 << '\n';
+      CERR << clock_realtime() << " gbasis begin :" << memory_usage()*1e-6 << '\n';
     v[0]=remove_equal(v[0]);
     gen order=_REVLEX_ORDER; // 0 assumes plex and 0-dimension ideal so that FGLM applies
     // v[2] will serve for ordering
@@ -10188,14 +10190,14 @@ namespace giac {
     // if (l.front()._VECTptr->size()==15 && order.val==11) l.front()._VECTptr->insert(l.front()._VECTptr->begin()+11,0);
     // convert eq to polynomial
     if (debug_infolevel)
-      CERR << CLOCK()*1e-6 << " memory before convert :" << memory_usage()*1e-6 << "M\n";
+      CERR << clock_realtime() << " memory before convert :" << memory_usage()*1e-6 << "M\n";
     vectpoly eqp;
     {
       // all negative integers will be duplicated in e2r, adding about 50% mem
       gen eqtmp=e2r(v0,l,contextptr);
       const vecteur & eq_in=*eqtmp._VECTptr;
       if (debug_infolevel)
-	CERR << CLOCK()*1e-6 << " after convert :" << memory_usage()*1e-6 << "M\n";
+	CERR << clock_realtime() << " after convert :" << memory_usage()*1e-6 << "M\n";
       if (!vecteur2vector_polynome(eq_in,l,eqp))
 	return vecteur(1,plus_one);
     }
@@ -10253,7 +10255,7 @@ namespace giac {
     else
       eqpr=gbasis(eqp,order,with_cocoa,with_cocoa?with_f5:modular,&env,rur,contextptr,gbasis_param,coeffsptr);
     if (debug_infolevel)
-      CERR << CLOCK()*1e-6 << " gbasis symbolic conversion begin\n";
+      CERR << clock_realtime() << " gbasis symbolic conversion begin\n";
     vecteur res,coeffs;
     vectpoly::const_iterator it=eqpr.begin(),itend=eqpr.end();
     res.reserve(itend-it);
@@ -10271,7 +10273,7 @@ namespace giac {
       }
     }
     if (debug_infolevel)
-      CERR << CLOCK()*1e-6 << " gbasis symbolic conversion end\n";
+      CERR << clock_realtime() << " gbasis symbolic conversion end\n";
     if (order.val<0 && rur){
       // subst l[0] by another variable name to avoid confusion in res[2..]?
       if (res[0].type==_IDNT && l.front().type==_VECT && !l.front()._VECTptr->empty()){
