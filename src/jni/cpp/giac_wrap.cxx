@@ -3660,6 +3660,21 @@ SWIGEXPORT jlong JNICALL Java_javagiac_giacJNI__1version(JNIEnv *jenv, jclass jc
 }
 
 
+SWIGEXPORT void JNICALL Java_javagiac_giacJNI_ctrl_1c_1set(JNIEnv *jenv, jclass jcls, jboolean jarg1) {
+  (void)jenv;
+  (void)jcls;
+  giac::ctrl_c = jarg1 ? true : false;
+  giac::interrupted = giac::ctrl_c;
+}
+
+
+SWIGEXPORT jboolean JNICALL Java_javagiac_giacJNI_ctrl_1c_1get(JNIEnv *jenv, jclass jcls) {
+  (void)jenv;
+  (void)jcls;
+  return (jboolean) giac::ctrl_c;
+}
+
+
 
 
 #ifdef __cplusplus

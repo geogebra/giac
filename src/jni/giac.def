@@ -174,3 +174,5 @@ Java_javagiac_giacJNI_parsed_1gen_1_1SWIG_11
 Java_javagiac_giacJNI_UTPC
 Java_javagiac_giacJNI_UTPF
 Java_javagiac_giacJNI_UTPT
+Java_javagiac_giacJNI_ctrl_1c_1set
+Java_javagiac_giacJNI_ctrl_1c_1get
