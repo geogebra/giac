@@ -6691,6 +6691,12 @@ namespace giac {
 
 #ifndef GIAC_HAS_STO_38
   
+  // percentage 200*ln(pi_p)/ln(h2) from the bit counts: without MPFR, _evalf fails above 14 digits,
+  // and the integers may be larger than a double
+  static double modular_progress(const gen & pi_p,const gen & h2){
+    return 200.0*sizeinbase2(pi_p)/sizeinbase2(h2);
+  }
+
   static int mrref_int(const matrice & a, matrice & res, vecteur & pivots, gen & det,int l, int lmax, int c,int cmax,
 			int fullreduction,int dont_swap_below,bool convert_internal,int algorithm,int rref_or_det_or_lu,
 			int modular,vector<int> & permutation,
@@ -6827,7 +6833,7 @@ namespace giac {
 	}
 #endif
 	p=nextp(p+1,factdet);
-	gen current_estimate=evalf_double(_evalf(gen(makevecteur(200*ln(pi_p,contextptr)/ln(h2,contextptr),20),_SEQ__VECT),contextptr),1,contextptr);
+	gen current_estimate=modular_progress(pi_p,h2);
 	if (as>10 && dbglevel<2 && CLOCK()-initial_clock>min_proba_time*CLOCKS_PER_SEC)
 	  dbglevel=2;
 	if (as>10 && dbglevel>1){
@@ -6978,7 +6984,7 @@ namespace giac {
 	}
 #endif
 	if (as>10 && debug_infolevel>1)
-	  CERR << CLOCK()*1e-6 << " modrref, % done " << evalf_double(_evalf(gen(makevecteur(200*ln(pi_p,contextptr)/ln(h2,contextptr),20),_SEQ__VECT),contextptr),1,contextptr)<< ", prime " << p << '\n';
+	  CERR << CLOCK()*1e-6 << " modrref, % done " << modular_progress(pi_p,h2)<< ", prime " << p << '\n';
 	if (rref_or_det_or_lu==3){
 	  if (is_zero(det_mod_p,contextptr))
 	    continue;

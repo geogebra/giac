@@ -5428,6 +5428,9 @@ namespace giac {
 
   // redtype=0 (rref fullreduction), 1 (rref upper), 2 (det), 3 (lu)
   bool algnum_rref(const matrice & a, matrice & res, vecteur & pivots, gen & det,int redtype,GIAC_CONTEXT){
+#ifndef HAVE_LIBMPFR
+    return false; // algnum_convert evaluates with ALG_EXT_DIGITS digits, _evalf fails above 14 without MPFR
+#endif
     gen E,G;
     vecteur syst,vars,v,varapprox;
     ext_param_t extpar={LAZY_ALG_EXT,ALG_EXT_DIGITS,4096};
