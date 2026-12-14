@@ -403,6 +403,10 @@ namespace giac {
 	  return th-*c._POLYptr;
 	return addpoly(th,-c);
       }
+#ifndef NO_STDEXCEPT
+      setsizeerr(gettext("Incompatible polynomial dimensions in subpoly"));
+#endif
+      return monomial<gen>(gensizeerr(gettext("Incompatible polynomial dimensions in subpoly")),th.dim);
     }
     polynome res(th.dim,th);
     Sub<gen>(a,a_end,b,b_end,res.coord,th.is_strictly_greater);
@@ -482,7 +486,7 @@ namespace giac {
 	u=u*U(*dit)+U(*itit);
       gu.u=u;
       int tmp=it->value.val;
-      if (it->value.type==_INT_ && 2*tmp<=reduce && -2*tmp<reduce)
+      if (it->value.type==_INT_ && longlong(2)*tmp<=reduce && -longlong(2)*tmp<reduce)
 	gu.g=tmp;
       else {
 	gen tmp(smod(it->value,reduce));
@@ -2078,7 +2082,7 @@ namespace giac {
 	    vector< T_unsigned<int128_t,unsigned> > aD,bD,qD,rD;
 	    if (debug_infolevel>1)
 	      CERR << "hashdivrem1 int128 int begin " << CLOCK()  << " ddeg=" << ddeg << '\n';
-	    if (convert_int(a,d,aD,maxp1) && convert_int(b,d,bD,maxp2) && (hashdivremres=hashdivrem<int128_t,unsigned>(aD,bD,qD,rD,vars,0,1.7e38/double(maxp2)/p2.size(),false,exactquo))>=1){
+	    if (convert_int(a,d,aD,maxp1) && convert_int(b,d,bD,maxp2) && !bD.empty() && maxp2>0 && (hashdivremres=hashdivrem<int128_t,unsigned>(aD,bD,qD,rD,vars,0,1.7e38/double(maxp2)/bD.size(),false,exactquo))>=1){
 	      if (debug_infolevel>1)
 		CERR << "hashdivrem1 int128 int success " << CLOCK() << " maxp1=" << double(maxp1) << " maxp2=" << double(maxp2) << " ddeg=" << ddeg << '\n';
 	      convert_from<int128_t,unsigned>(qD,d,quo,true);
@@ -2177,7 +2181,7 @@ namespace giac {
 	    vector< T_unsigned<int128_t,ulonglong> > aD,bD,qD,rD;
 	    if (debug_infolevel>1)
 	      CERR << "hashdivrem1 int128 ulonglong begin " << CLOCK() <<  " ddeg=" << ddeg << '\n';
-	    if (convert_int(a,d,aD,maxp1) && convert_int(b,d,bD,maxp2) && (hashdivremres=hashdivrem<int128_t,ulonglong>(aD,bD,qD,rD,vars,0,1.7e38/double(maxp2)/p2.size(),false,exactquo))>=1){
+	    if (convert_int(a,d,aD,maxp1) && convert_int(b,d,bD,maxp2) && !bD.empty() && maxp2>0 && (hashdivremres=hashdivrem<int128_t,ulonglong>(aD,bD,qD,rD,vars,0,1.7e38/double(maxp2)/bD.size(),false,exactquo))>=1){
 	      if (debug_infolevel>1)
 		CERR << "hashdivrem1 int128 ulonglong success " << CLOCK() << " maxp1=" << double(maxp1) << " maxp2=" << double(maxp2) << " ddeg=" << ddeg << '\n';
 	      convert_from<int128_t,ulonglong>(qD,d,quo,true);
@@ -2308,6 +2312,7 @@ namespace giac {
       v.clear();
       if (!pp.coord.empty())
 	v.push_back(pp.coord.front().value);
+      return;
     }
     if (var!=1){
       polynome p(pp);
@@ -2319,7 +2324,18 @@ namespace giac {
     int current_deg=pp.lexsorted_degree();
     v.reserve(current_deg+1);
     vector< monomial<gen> >::const_iterator it=pp.coord.begin(),itend=pp.coord.end();
-    for (;it!=itend;--current_deg){
+    for (;it!=itend && current_deg>=0;--current_deg){
+      if (it->index.size()==0)
+	break;
+      if (it->index.front()>current_deg){
+	gen extra=(pp.dim==1)?it->value:gen(Tnextcoeff<gen>(it,itend));
+	if (pp.dim==1)
+	  ++it;
+	if (!v.empty())
+	  v.back()=v.back()+extra;
+	++current_deg;
+	continue;
+      }
       if (it->index.front()==current_deg){
 	if (pp.dim==1){
 	  v.push_back(it->value);
@@ -2357,7 +2373,16 @@ namespace giac {
     vecteur v;
     v.reserve(current_deg+1);
     vector< monomial<gen> >::const_iterator it=p.coord.begin(),itend=p.coord.end();
-    for (;it!=itend;--current_deg){
+    for (;it!=itend && current_deg>=0;--current_deg){
+      if (it->index.size()==0)
+	break;
+      if (it->index.front()>current_deg){
+	if (!v.empty())
+	  v.back()=v.back()+it->value;
+	++it;
+	++current_deg;
+	continue;
+      }
       if (it->index.front()==current_deg){
 	v.push_back(it->value);
 	++it;
@@ -2377,7 +2402,16 @@ namespace giac {
     int current_deg=p.lexsorted_degree();
     v.reserve(current_deg+1);
     vector< monomial<gen> >::const_iterator it=p.coord.begin(),itend=p.coord.end();
-    for (;it!=itend;--current_deg){
+    for (;it!=itend && current_deg>=0;--current_deg){
+      if (it->index.size()==0)
+	break;
+      if (it->index.front()>current_deg){
+	if (!v.empty())
+	  v.back()=v.back()+it->value;
+	++it;
+	++current_deg;
+	continue;
+      }
       if (it->index.front()==current_deg){
 	v.push_back(it->value);
 	++it;
@@ -4549,6 +4583,7 @@ namespace giac {
 	    Db=gcdmod(Fb,Gb,essaimod);
 #ifndef NO_STDEXCEPT
 	  } catch (std::runtime_error & ){
+	    last_evaled_argptr(context0)=NULL;
 	    Db=gcd(Fb,Gb);
 	  }
 #endif
@@ -4653,6 +4688,7 @@ namespace giac {
 #ifndef NO_STDEXCEPT
       }
       catch (std::runtime_error & ){
+	last_evaled_argptr(context0)=NULL;
 	avoid_it=true;
       }
 #endif
@@ -5310,13 +5346,25 @@ namespace giac {
     }
     if (p.coord.front().value.type==_MOD && q.coord.front().value.type!=_MOD){
       polynome qq=p.coord.front().value*q;
-      gcd(p,qq,d);
-      return;
+      if (qq.coord.empty()){
+	d=p;
+	return;
+      }
+      if (qq.coord.front().value.type==_MOD){
+	gcd(p,qq,d);
+	return;
+      }
     }
     if (p.coord.front().value.type!=_MOD && q.coord.front().value.type==_MOD){
       polynome pp=q.coord.front().value*p;
-      gcd(pp,q,d);
-      return;
+      if (pp.coord.empty()){
+	d=q;
+	return;
+      }
+      if (pp.coord.front().value.type==_MOD){
+	gcd(pp,q,d);
+	return;
+      }
     }
     /* if (p==q)
        return p; */
@@ -6044,6 +6092,7 @@ namespace giac {
 	}
 #ifndef NO_STDEXCEPT
       } catch (std::runtime_error & e){
+	last_evaled_argptr(context0)=NULL;
 	res=false;
       }
 #endif
@@ -7746,8 +7795,14 @@ namespace giac {
   void egcdtoabcuv(const tensor<gen> & a,const tensor<gen> &b, const tensor<gen> &c, tensor<gen> &u,tensor<gen> &v, tensor<gen> & d, tensor<gen> & C){
     if (Tis_constant(c)){
       C=d;
-      u *= c.coord.front().value;
-      v *= c.coord.front().value;
+      if (c.coord.empty()){
+	u.coord.clear();
+	v.coord.clear();
+      }
+      else {
+	u *= c.coord.front().value;
+	v *= c.coord.front().value;
+      }
       return;
     }
     tensor<gen> d0(Tfirstcoeff(d));

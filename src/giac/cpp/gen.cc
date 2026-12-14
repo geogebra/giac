@@ -3213,6 +3213,12 @@ namespace giac {
       return false;
     }
   }
+
+  bool poly_cancel_leading_residual(const gen & rem_lc, const gen & b){
+    if (has_num_coeff(rem_lc) || has_num_coeff(b))
+      return true;
+    return is_zero(normal(rem_lc,context0));
+  }
   
   bool gen::is_cinteger() const {
     switch (type ) {
@@ -5087,6 +5093,75 @@ namespace giac {
     den=den*da*db;
     return Tfraction<gen> (num,den);
   }
+
+  static void flatten_fraction_pair(gen & num,gen & den){
+    for (int iter=0;iter<16 && (num.type==_FRAC || den.type==_FRAC);++iter){
+      if (num.type==_FRAC){
+	gen d=num._FRACptr->den;
+	num=num._FRACptr->num;
+	den=is_one(den)?d:den*d;
+      }
+      if (den.type==_FRAC){
+	gen d=den._FRACptr->den;
+	den=den._FRACptr->num;
+	num=is_one(num)?d:num*d;
+      }
+    }
+  }
+
+  Tfraction<gen> operator * (const Tfraction<gen> & a,const gen & b){
+    if (b.type==_FRAC){
+      gen n1(a.num),d1(a.den),n2(b._FRACptr->num),d2(b._FRACptr->den);
+      flatten_fraction_pair(n1,d1);
+      flatten_fraction_pair(n2,d2);
+      if (d1.type!=_FRAC && d2.type!=_FRAC){
+	simplify(n1,d2);
+	simplify(n2,d1);
+	flatten_fraction_pair(n1,d2);
+	flatten_fraction_pair(n2,d1);
+      }
+      gen num(n1*n2),den(d1*d2);
+      flatten_fraction_pair(num,den);
+      return Tfraction<gen>(num,den);
+    }
+    if (is_one(a.den)){
+      gen num(a.num),den(a.den);
+      flatten_fraction_pair(num,den);
+      num=num*b;
+      flatten_fraction_pair(num,den);
+      return Tfraction<gen>(num,den);
+    }
+    gen nume(b),deno(a.den);
+    flatten_fraction_pair(nume,deno);
+    simplify(nume,deno);
+    flatten_fraction_pair(nume,deno);
+    gen num(a.num),den(deno);
+    flatten_fraction_pair(num,den);
+    num=num*nume;
+    flatten_fraction_pair(num,den);
+    return Tfraction<gen>(num,den);
+  }
+
+  Tfraction<gen> operator * (const gen & a,const Tfraction<gen> & b){
+    if (a.type==_FRAC)
+      return (*a._FRACptr)*b;
+    if (is_one(b.den)){
+      gen num(b.num),den(b.den);
+      flatten_fraction_pair(num,den);
+      num=a*num;
+      flatten_fraction_pair(num,den);
+      return Tfraction<gen>(num,den);
+    }
+    gen nume(a),deno(b.den);
+    flatten_fraction_pair(nume,deno);
+    simplify(nume,deno);
+    flatten_fraction_pair(nume,deno);
+    gen num(b.num),den(deno);
+    flatten_fraction_pair(num,den);
+    num=nume*num;
+    flatten_fraction_pair(num,den);
+    return Tfraction<gen>(num,den);
+  }
   
 
   static gen symbolic_plot_makevecteur(const unary_function_ptr & u,const gen & e,bool project,GIAC_CONTEXT){
@@ -5130,12 +5205,12 @@ namespace giac {
     bool adeuxpoints=a.is_symb_of_sommet(at_deuxpoints);
     if ( (a.is_symb_of_sommet(at_interval) || adeuxpoints)&& a._SYMBptr->feuille.type==_VECT && a._SYMBptr->feuille._VECTptr->size()==2)
       return symbolic(a._SYMBptr->sommet,makesequence(a._SYMBptr->feuille._VECTptr->front()+b,a._SYMBptr->feuille._VECTptr->back()+b)); // removed +(adeuxpoints?minus_one:zero) otherwise slicing like v[1:4] does not work
-    if (a.is_symb_of_sommet(at_unit)){
+    if (a.is_symb_of_sommet(at_unit) && a._SYMBptr->feuille.type==_VECT && a._SYMBptr->feuille._VECTptr->size()>=2){
       if (is_exactly_zero(b))
 	return a;
       if (equalposcomp(lidnt(b),cst_pi)!=0)
 	return sym_add(a,evalf(b,1,contextptr),contextptr);
-      if (b.is_symb_of_sommet(at_unit)){
+      if (b.is_symb_of_sommet(at_unit) && b._SYMBptr->feuille.type==_VECT && b._SYMBptr->feuille._VECTptr->size()>=2){
 	vecteur & va=*a._SYMBptr->feuille._VECTptr;
 	vecteur & vb=*b._SYMBptr->feuille._VECTptr;
 	if (va[1]==vb[1])
@@ -5152,7 +5227,7 @@ namespace giac {
 	return g+b;
       }
     }
-    if (b.is_symb_of_sommet(at_unit)){
+    if (b.is_symb_of_sommet(at_unit) && b._SYMBptr->feuille.type==_VECT && b._SYMBptr->feuille._VECTptr->size()>=2){
       if (is_exactly_zero(a))
 	return b;
       if (equalposcomp(lidnt(a),cst_pi)!=0)
@@ -6032,7 +6107,7 @@ namespace giac {
 	return plus_inf;
       if (a._SYMBptr->sommet==at_neg)
 	return a._SYMBptr->feuille;
-      if (a._SYMBptr->sommet==at_unit){
+      if (a._SYMBptr->sommet==at_unit && a._SYMBptr->feuille.type==_VECT && a._SYMBptr->feuille._VECTptr->size()>=2){
 	// if (equalposcomp(lidnt(a),cst_pi)!=0) return -evalf(b,1,context0);
 	return new_ref_symbolic(symbolic(at_unit,makenewvecteur(-a._SYMBptr->feuille._VECTptr->front(),a._SYMBptr->feuille._VECTptr->back())));
       }
@@ -6349,7 +6424,18 @@ namespace giac {
   }
 
   static gen double_times_frac(const gen & a,const fraction & b,GIAC_CONTEXT){
+    if (is_undef(b.num) || is_undef(b.den))
+      return undef;
+    if (a==0){
+      if (is_zero(b.den) || is_inf(b.num))
+        return undef;
+      return 0;
+    }
     gen n=a*b.num,d=b.den;
+    if ((n.type==_DOUBLE_ || n.type==_FLOAT_) && n==0)
+      return is_zero(d)?undef:0;
+    if ((n.type==_DOUBLE_ || n.type==_FLOAT_) && d.type==_MOD)
+      return gensizeerr(gettext("Mod expects integers not floats. Hint: check that you are in exact mode."));
     return rdiv(n,d,contextptr);
   }
 
@@ -7272,7 +7358,7 @@ namespace giac {
     }
     if (base.type==_SYMB){ 
       unary_function_ptr & u =base._SYMBptr->sommet;
-      if (u==at_unit){
+      if (u==at_unit && base._SYMBptr->feuille.type==_VECT && base._SYMBptr->feuille._VECTptr->size()>=2){
 	vecteur & v=*base._SYMBptr->feuille._VECTptr;
 	gen v1=v[1];
 	vecteur w;
@@ -7282,7 +7368,7 @@ namespace giac {
 	  w.push_back(v1);
 	for (unsigned i=0;i<w.size();++i){
 	  gen & v1=w[i];
-	  if (v1.is_symb_of_sommet(at_pow))
+	  if (v1.is_symb_of_sommet(at_pow) && v1._SYMBptr->feuille.type==_VECT && v1._SYMBptr->feuille._VECTptr->size()>=2)
 	    v1=pow(v1._SYMBptr->feuille[0],v1._SYMBptr->feuille[1]*exponent,contextptr);
 	  else
 	    v1=pow(v1,exponent,contextptr);
@@ -7593,18 +7679,18 @@ namespace giac {
       if (bs==1)
 	return new_ref_symbolic(symbolic(a._SYMBptr->sommet,makesequence(a._SYMBptr->feuille._VECTptr->front()*b,a._SYMBptr->feuille._VECTptr->back()*b)));
     }
-    if (is_inequality(b) && !is_equal(b)){
+    if (is_inequality(b) && !is_equal(b) && b._SYMBptr->feuille.type==_VECT && b._SYMBptr->feuille._VECTptr->size()>=2){
       int bs=fastsign(a,contextptr);
       if (bs==-1)
 	return new_ref_symbolic(symbolic(b._SYMBptr->sommet,makesequence(a*b._SYMBptr->feuille._VECTptr->back(),a*b._SYMBptr->feuille._VECTptr->front())));
       if (bs==1)
 	return new_ref_symbolic(symbolic(b._SYMBptr->sommet,makesequence(a*b._SYMBptr->feuille._VECTptr->front(),a*b._SYMBptr->feuille._VECTptr->back())));
     }
-    if (a.is_symb_of_sommet(at_unit)){
+    if (a.is_symb_of_sommet(at_unit) && a._SYMBptr->feuille.type==_VECT && a._SYMBptr->feuille._VECTptr->size()>=2){
       if (equalposcomp(lidnt(b),cst_pi)!=0)
 	return sym_mult(a,evalf(b,1,contextptr),contextptr);
       vecteur & va=*a._SYMBptr->feuille._VECTptr;
-      if (b.is_symb_of_sommet(at_unit)){
+      if (b.is_symb_of_sommet(at_unit) && b._SYMBptr->feuille.type==_VECT && b._SYMBptr->feuille._VECTptr->size()>=2){
 	vecteur & v=*b._SYMBptr->feuille._VECTptr;
 	gen res=va[1]*v[1];
 	res=ratnormal(res,contextptr);
@@ -7617,7 +7703,7 @@ namespace giac {
 	  return new_ref_symbolic(symbolic(at_unit,makenewvecteur(operator_times(va[0],b,contextptr),va[1])));
       }
     }
-    if (b.is_symb_of_sommet(at_unit)){ 
+    if (b.is_symb_of_sommet(at_unit) && b._SYMBptr->feuille.type==_VECT && b._SYMBptr->feuille._VECTptr->size()>=2){ 
       if (equalposcomp(lidnt(a),cst_pi)!=0)
 	return sym_mult(evalf(a,1,contextptr),b,contextptr);
       if (lidnt(a).empty()){
@@ -7807,6 +7893,8 @@ namespace giac {
 	return Q;
     }
     if (a.type==_FRAC){
+      if (b.type==_FRAC)
+	return (*a._FRACptr)*(*b._FRACptr);
       if (b.is_symb_of_sommet(at_inv) && is_cinteger(b._SYMBptr->feuille))
 	return (*a._FRACptr)*fraction(1,b._SYMBptr->feuille);
       if ( (b.type!=_SYMB) && (b.type!=_IDNT) ) {
@@ -8019,7 +8107,7 @@ namespace giac {
 	if (v.size()==1 && v.front().type==_VECT && v.front()._VECTptr->empty() && is_zero(evalf(a,1,contextptr)) && is_exactly_zero(recursive_normal(a,contextptr)))
 	return unsigned_inf;
       }
-      if (a.is_symb_of_sommet(at_unit)){
+      if (a.is_symb_of_sommet(at_unit) && a._SYMBptr->feuille.type==_VECT && a._SYMBptr->feuille._VECTptr->size()>=2){
 	if (equalposcomp(lidnt(a),cst_pi)!=0)
 	  return inv(evalf(a,1,contextptr),contextptr);
 	return new_ref_symbolic(symbolic(at_unit,makenewvecteur(inv(a._SYMBptr->feuille._VECTptr->front(),contextptr),inv_distrib(a._SYMBptr->feuille._VECTptr->back(),contextptr))));
@@ -8418,8 +8506,22 @@ namespace giac {
       interrupted = true; ctrl_c=false;
       return gen_oom();//gensizeerr(gettext("Stopped by user interruption.")); 
     }
-    if (b.type==_MOD || a.type==_MOD)
-      return a*inv(b,contextptr);
+    if (b.type==_MOD || a.type==_MOD){
+      gen invb=inv(b,contextptr);
+      if ((a.type==_DOUBLE_ || a.type==_FLOAT_) && invb.type==_FRAC){
+	if (a==0)
+	  return is_zero(b)?undef:0;
+	if (b.type==_MOD)
+	  return gensizeerr(gettext("Mod expects integers not floats. Hint: check that you are in exact mode."));
+	gen num=a*invb._FRACptr->num,den=invb._FRACptr->den;
+	if ((num.type==_DOUBLE_ || num.type==_FLOAT_) && num==0)
+	  return is_zero(den)?undef:0;
+	if ((num.type==_DOUBLE_ || num.type==_FLOAT_) && (den.type==_MOD || den==b))
+	  return gensizeerr(gettext("Bad Argument Type"));
+	return rdiv(num,den,contextptr);
+      }
+      return a*invb;
+    }
     switch ( (a.type<< _DECALAGE) | b.type ) {
     case _INT___INT_: case _ZINT__INT_: case _ZINT__ZINT:
       if (is_exactly_zero(b)){
@@ -8776,7 +8878,7 @@ namespace giac {
 	return fastsign(a._SYMBptr->feuille,contextptr);
       if (a._SYMBptr->sommet==at_abs || (a._SYMBptr->sommet==at_exp && is_real(a._SYMBptr->feuille,contextptr)))
 	return 1;
-      if (a._SYMBptr->sommet==at_unit)
+      if (a._SYMBptr->sommet==at_unit && a._SYMBptr->feuille.type==_VECT && !a._SYMBptr->feuille._VECTptr->empty())
         return fastsign(a._SYMBptr->feuille[0],contextptr);
     }
     if (a.type==_SYMB){
@@ -8898,7 +9000,7 @@ namespace giac {
 	return is_positive(a._SYMBptr->feuille-1,contextptr);
       if (a._SYMBptr->sommet==at_program)
 	return true;
-      if (a._SYMBptr->sommet==at_unit)
+      if (a._SYMBptr->sommet==at_unit && a._SYMBptr->feuille.type==_VECT && !a._SYMBptr->feuille._VECTptr->empty())
         return is_positive(a._SYMBptr->feuille[0],contextptr);
       return is_greater(a,0,contextptr); 
     case _FUNC:
@@ -8935,7 +9037,7 @@ namespace giac {
 	return is_strictly_positive(a._SYMBptr->feuille-1,contextptr);
       if (a._SYMBptr->sommet==at_program)
 	return true;
-      if (a._SYMBptr->sommet==at_unit)
+      if (a._SYMBptr->sommet==at_unit && a._SYMBptr->feuille.type==_VECT && !a._SYMBptr->feuille._VECTptr->empty())
 	return is_strictly_positive(a._SYMBptr->feuille[0],contextptr);
       return is_strictly_greater(a,0,contextptr);
     case _FUNC:
@@ -9110,7 +9212,7 @@ namespace giac {
 
   void islesscomplexthanf_sort(iterateur it,iterateur itend){
     islesscomplexthanf_compare m;
-    sort(it,itend,m);
+    safe_gen_sort(it,itend,m);
   }
 
   struct f_compare {
@@ -9153,7 +9255,7 @@ namespace giac {
     my_qsort(it,itend,f);
 #else
     f_compare m(f);
-    sort(it,itend,m);
+    safe_gen_sort(it,itend,m);
 #endif
   }
 
@@ -10105,13 +10207,13 @@ namespace giac {
   gen gen::operator () (const gen & i,const gen & progname,const context * contextptr) const{
     bool isprog=type==_FUNC || this->is_symb_of_sommet(at_program) || this->is_symb_of_sommet(*at_program);
     if (!isprog){
-      if (i.is_symb_of_sommet(at_equal) && (type!=_IDNT || *this==i._SYMBptr->feuille[0]))
+      if (i.is_symb_of_sommet(at_equal) && i._SYMBptr->feuille.type==_VECT && i._SYMBptr->feuille._VECTptr->size()>=2 && (type!=_IDNT || *this==i._SYMBptr->feuille[0]))
 	return _subst(makesequence(*this,i),contextptr);
       if (i.type==_VECT && !i._VECTptr->empty()){
 	vecteur & v = *i._VECTptr;
 	vecteur vin,vout;
 	for (unsigned j=0;j<v.size();++j){
-	  if (!v[j].is_symb_of_sommet(at_equal))
+	  if (!v[j].is_symb_of_sommet(at_equal) || v[j]._SYMBptr->feuille.type!=_VECT || v[j]._SYMBptr->feuille._VECTptr->size()<2)
 	    break;
 	  vin.push_back(v[j]._SYMBptr->feuille[0]);
 	  vout.push_back(v[j]._SYMBptr->feuille[1]);
@@ -10124,7 +10226,7 @@ namespace giac {
       // Functional case for sommet
       if (_SYMBptr->sommet==at_program) {
 	gen tmp=_SYMBptr->feuille;
-	if (tmp.type!=_VECT)
+	if (tmp.type!=_VECT || tmp._VECTptr->size()<3)
 	  return gensizeerr(contextptr);
 	vecteur tmpv=*tmp._VECTptr; tmpv[1]=i;
 	return _program(gen(tmpv,tmp.subtype),progname,contextptr);
@@ -10242,7 +10344,7 @@ namespace giac {
       else
 	return (*_FUNCptr)(i,contextptr);
     }
-    if (i.type==_DOUBLE_ && giac_floor(i._DOUBLE_val)==i._DOUBLE_val )
+    if (i.type==_DOUBLE_ && i._DOUBLE_val>=double(INT_MIN) && i._DOUBLE_val<=double(INT_MAX) && giac_floor(i._DOUBLE_val)==i._DOUBLE_val )
       return (*this)((int) i._DOUBLE_val,contextptr);
     if (i.type==_FLOAT_ && ffloor(i._FLOAT_val)==i._FLOAT_val )
       return (*this)(get_int(i._FLOAT_val),contextptr);
@@ -10508,7 +10610,7 @@ namespace giac {
 
   void gen_sort_f_context(iterateur it,iterateur itend,bool (*f)(const gen &a,const gen &b,GIAC_CONTEXT),GIAC_CONTEXT){
     f_compare_context m(f,contextptr);
-    sort(it,itend,m);
+    safe_gen_sort(it,itend,m);
   }
 
   int gen::symb_size () const {
@@ -11467,6 +11569,13 @@ namespace giac {
 	d=makemodquoted(plus_one,*(d._MODptr+1));
 	return dd;
       }
+      if (n==d){
+	gen dd(d);
+	n=makemodquoted(plus_one,*(d._MODptr+1));
+	d=n;
+	return dd;
+      }
+      return plus_one;
     }
     if (is_one(n))
       return n;
@@ -11560,16 +11669,21 @@ namespace giac {
     vecteur l(lvar(n));
     lvar(d,l);
     gen num=e2r(n,l,context0),den=e2r(d,l,context0),g=gcd(num,den,context0); // ok
-    den=rdiv(den,g,context0);
+    if (!is_one(g)){
+      den=rdiv(den,g,context0);
+      num=rdiv(num,g,context0);
+    }
     if (is_exactly_zero(re(den,context0))){ //ok
       den=cst_i*den;
+      num=cst_i*num;
       g=-cst_i*g;
     }
     if (is_positive(-den,context0)){  // ok
       den=-den;
+      num=-num;
       g=-g;
     }
-    n=r2sym(rdiv(num,g,context0),l,context0); // ok
+    n=r2sym(num,l,context0); // ok
     d=r2sym(den,l,context0); // ok
     return r2sym(g,l,context0); // ok
   }
@@ -13138,21 +13252,24 @@ namespace giac {
   /* I/O: Print routines */
 int sprint_int(char * s,int r){
   char * ptr=s;
+  unsigned int ur;
   if (r<0){
     *ptr='-';
     ++ptr;
-    r=-r;
+    ur=0u-(unsigned int)r;
   }
+  else
+    ur=(unsigned int)r;
   int i;
-  if (r==0){
+  if (ur==0){
     *ptr='0';
     *(ptr+1)=0;
     return 1;
   }
   *(ptr+10)=0;
-  for (i=9;r;--i){
-    *(ptr+i)='0'+r%10;
-    r/=10;
+  for (i=9;ur;--i){
+    *(ptr+i)='0'+ur%10;
+    ur/=10;
   }
   ++i;
   if (i>0){ // shift left i char
@@ -13305,7 +13422,7 @@ void sprint_double(char * s,double d){
       sprintfdouble(s,f2.c_str(),d);
       return s;
     } 
-    if (xcas_mode(contextptr)==3 && double(int(d))==d)
+    if (xcas_mode(contextptr)==3 && d>=double(INT_MIN) && d<=double(INT_MAX) && double(int(d))==d)
       return print_INT_(int(d));
     char s[256];
 #ifdef SOFTMATH
@@ -13329,9 +13446,9 @@ void sprint_double(char * s,double d){
     }
     if (calc_mode(contextptr)==1)
       form[form.size()-1]=toupper(form[form.size()-1]);
-    if (sf==2){
+    if (sf==2 && d!=0){
       // engineering format
-      int ndigits=int(giac_floor(std::log10(d)+0.5));
+      int ndigits=int(giac_floor(std::log10(d<0?-d:d)+0.5));
       ndigits = 3*(ndigits /3);
       sprintfdouble(s,form.c_str(),d/std::pow(10.0,ndigits));
       return s+("e"+print_INT_(ndigits));

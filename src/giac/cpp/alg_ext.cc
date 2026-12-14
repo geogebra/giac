@@ -501,6 +501,7 @@ namespace giac {
           *it=r2e(*it,lv,contextptr);
         }
         catch (std::runtime_error &){
+          last_evaled_argptr(contextptr)=NULL;
           return false;
         }
 #endif

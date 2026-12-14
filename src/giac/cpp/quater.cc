@@ -1648,8 +1648,20 @@ namespace giac {
   }
 
   gen galois_field::operator * (const gen & g) const {
-    if (g.type==_FRAC)
-      return (*this)*(g._FRACptr->num*invmod(g._FRACptr->den,p));
+    if (g.type==_FRAC){
+      gen num=g._FRACptr->num, den=g._FRACptr->den;
+      if (den.type==_INT_ || den.type==_ZINT || den.type==_CPLX){
+	gen invd=invmod(den,p);
+	if (is_undef(invd))
+	  return invd;
+	if (invd.type!=_FRAC){
+	  gen prod=num*invd;
+	  if (prod.type!=_FRAC && !is_undef(prod))
+	    return (*this)*prod;
+	}
+      }
+      return gen(*this)*(*g._FRACptr);
+    }
     bool char2=p.type==_INT_ && p.val==2 && a.type==_INT_;
     if (is_integer(g)){
       if (char2){
@@ -1665,6 +1677,8 @@ namespace giac {
     if (g.type==_MOD){
       if (*(g._MODptr+1)!=p)
 	return gensizeerr(gettext("Incompatible characteristics"));
+      if (g._MODptr->type==_MOD)
+	return gensizeerr(gettext("Invalid modulo"));
       return *this*(*g._MODptr);
     }
     if (g.type==_VECT){
@@ -2038,6 +2052,12 @@ namespace giac {
       return 0;
     gen lcoeff=p.coord.front().value;
     p=lcoeff.inverse(context0)*p;
+    for (it=p.coord.begin(),itend=p.coord.end();it!=itend;++it){
+      int vt=it->value.type;
+      if (vt!=_INT_ && vt!=_ZINT && vt!=_MOD &&
+          (vt!=_USER || dynamic_cast<const galois_field *>(it->value._USERptr)==0))
+        return gensizeerr(gettext("GF polyfactor"));
+    }
     if (p.dim!=1){
 #if 1
       CERR << gettext("Warning: multivariate GF factorization is experimental and may fail") << '\n';

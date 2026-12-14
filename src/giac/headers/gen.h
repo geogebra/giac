@@ -1078,6 +1078,49 @@ namespace giac {
   polynome subpoly(const polynome & p,const gen & c);
   bool islesscomplexthanf(const gen & a,const gen & b);
   void islesscomplexthanf_sort(iterateur it,iterateur itend);
+  template <class Iter, class Compare>
+  void safe_gen_sort(Iter first, Iter last, Compare comp){
+    ptrdiff_t n = last - first;
+    if (n < 2)
+      return;
+    const ptrdiff_t RUN = 16;
+    for (ptrdiff_t start = 0; start < n; start += RUN){
+      ptrdiff_t end = start + RUN < n ? start + RUN : n;
+      for (ptrdiff_t i = start + 1; i < end; ++i){
+        gen key = *(first + i);
+        ptrdiff_t j = i;
+        while (j > start && comp(key, *(first + j - 1))){
+          *(first + j) = *(first + j - 1);
+          --j;
+        }
+        *(first + j) = key;
+      }
+    }
+    if (n <= RUN)
+      return;
+    vecteur buf(static_cast<size_t>(n));
+    for (ptrdiff_t width = RUN; width < n; width *= 2){
+      for (ptrdiff_t left = 0; left < n; left += 2 * width){
+        ptrdiff_t mid = left + width < n ? left + width : n;
+        ptrdiff_t right = left + 2 * width < n ? left + 2 * width : n;
+        if (mid >= right)
+          continue;
+        ptrdiff_t i = left, j = mid, k = left;
+        while (i < mid && j < right){
+          if (comp(*(first + j), *(first + i)))
+            buf[k++] = *(first + j++);
+          else
+            buf[k++] = *(first + i++);
+        }
+        while (i < mid)
+          buf[k++] = *(first + i++);
+        while (j < right)
+          buf[k++] = *(first + j++);
+        for (ptrdiff_t t = left; t < right; ++t)
+          *(first + t) = buf[t];
+      }
+    }
+  }
   void gen_sort_f(iterateur it,iterateur itend,bool (*f)(const gen &a,const gen &b));
   void gen_sort_f_context(iterateur it,iterateur itend,bool (*f)(const gen &a,const gen &b,GIAC_CONTEXT),GIAC_CONTEXT);
   gen makemap(); // make a new map
@@ -1126,6 +1169,8 @@ namespace giac {
   inline gen operator * (int a,const gen & b){ return gen(a)*b; }
   inline gen operator * (double a,const gen & b){ return gen(a)*b; }
   gen sym_mult (const gen & a,const gen & b,GIAC_CONTEXT);
+  Tfraction<gen> operator * (const Tfraction<gen> & a,const gen & b); // specialization
+  Tfraction<gen> operator * (const gen & a,const Tfraction<gen> & b); // specialization
   gen pow(const gen & base,const gen & exponent,GIAC_CONTEXT);
   gen giac_pow(const gen & base,const gen & exponent,GIAC_CONTEXT);
   gen iquo(const gen & a,const gen & b); // same
@@ -1306,6 +1351,7 @@ namespace giac {
   double int2double(int i);
   inline  bool is_constant(const gen & g){ return g.is_constant(); } ;
   inline bool is_approx(const gen & g){ return g.is_approx(); };
+  bool poly_cancel_leading_residual(const gen & rem_lc, const gen & b);
   gen aplatir_fois_plus(const gen & g);
   gen collect(const gen & g,GIAC_CONTEXT);
 

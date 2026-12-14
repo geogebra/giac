@@ -245,7 +245,7 @@ namespace giac {
   gen _lin(const gen & args_,GIAC_CONTEXT){
     gen args(args_);
     bool convert_sqrt=true;
-    if (args.type==_VECT && args.subtype==_SEQ__VECT && args._VECTptr->back()==at_sqrt){
+    if (args.type==_VECT && args.subtype==_SEQ__VECT && !args._VECTptr->empty() && args._VECTptr->back()==at_sqrt){
       args=args._VECTptr->front();
       convert_sqrt=false;
     }

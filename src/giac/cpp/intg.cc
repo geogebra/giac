@@ -2377,11 +2377,18 @@ namespace giac {
 		break;
 	      gen c=vfu[0]/pow(vu[0],n/m,contextptr);
 	      vfx[N/M-n/m]=c;
+	      if (n==0){
+		vfu.clear();
+		break;
+	      }
+	      int prev_sz=int(vfu.size());
 	      vecteur vtmp;
 	      gen cunm=_symb2poly(makesequence(c*pow(u,n/m),gen_x),contextptr);
 	      submodpoly(vfu,gen2vecteur(cunm),vtmp);
 	      vfu=*normal(vtmp,contextptr)._VECTptr;
 	      vfu=trim(vfu,0);
+	      if (int(vfu.size())>=prev_sz)
+		break;
 	    }
 	    if (vfu.empty()){
 	      fx=_poly2symb(makesequence(vfx,gen_x),contextptr);

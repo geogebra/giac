@@ -4719,7 +4719,7 @@ namespace giac {
       return gensizeerr(contextptr);
     gen res= g._VECTptr->front();
     gen angle=g._VECTptr->back();
-    if (angle.is_symb_of_sommet(at_unit)){
+    if (angle.is_symb_of_sommet(at_unit) && angle._SYMBptr->feuille.type==_VECT && angle._SYMBptr->feuille._VECTptr->size()>=2){
       gen f=angle._SYMBptr->feuille;
       gen f0=f[0],f1=f[1];
       if (f1==(gen("_deg",contextptr)._SYMBptr->feuille)[1])

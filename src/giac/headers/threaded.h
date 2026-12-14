@@ -22,6 +22,7 @@
 #include "config.h"
 #endif
 #include "first.h"
+#include <limits.h>
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif
@@ -2616,6 +2617,23 @@ namespace giac {
   inline bool hashdivrem_finish_later(const mpz_class & a){return true;}
 #endif
 
+  template<class T>
+  inline bool hashdivrem_exceeds_qmax(const T & x, double qmax){
+    return qmax!=0 && (x>qmax || -x>qmax);
+  }
+  inline bool hashdivrem_exceeds_qmax(const int & x, double qmax){
+    return qmax!=0 && (x>qmax || x<-qmax);
+  }
+  inline bool hashdivrem_exceeds_qmax(const longlong & x, double qmax){
+    return qmax!=0 && (x>qmax || x<-qmax);
+  }
+#ifdef INT128
+  inline bool hashdivrem_exceeds_qmax(const int128_t & x, double qmax){
+    return qmax!=0 && (x>qmax || x<-qmax);
+  }
+#endif
+
+
   template<class U>
   inline bool one_index_smaller(U u,U v,const std::vector<int> & varsshift){
     if (u<v) 
@@ -2695,7 +2713,7 @@ namespace giac {
 	  type_operator_reduce(cit->g,binv,qn,reduce);
 	else
 	  qn=cit->g/binv;
-	if (qmax!=0 && qn>qmax)
+	if (hashdivrem_exceeds_qmax(qn,qmax))
 	  return -1;
 	if (is_zero(reduce) && !allowrational && !is_zero(cit->g % binv))
 	  return 0;
@@ -2751,14 +2769,16 @@ namespace giac {
 	// divide maincoeff by lcoeff(b)
 	// this is done by recursion except when univariate
 	if (vars.size()==1){
-	  if (lcoeffb.size()!=1 || maincoeff.size()!=1)
+	  if (lcoeffb.size()!=1 || maincoeff.size()!=1){
+	    delete [] rem;
 	    return 0;
+	  }
 	  T res;
 	  if (!is_zero(reduce))
 	    type_operator_reduce(maincoeff.front().g,binv,res,reduce);// res=smod(maincoeff.front().g*binv,reduce);
 	  else {
 	    res=maincoeff.front().g/binv;
-	    if (qmax && res>qmax){
+	    if (hashdivrem_exceeds_qmax(res,qmax)){
 	      delete [] rem;
 	      return -1;
 	    }
@@ -3005,7 +3025,7 @@ namespace giac {
 	  type_operator_reduce(g,binv,g,reduce);
 	else
 	  g=g/binv;
-	if (qmax && (g>qmax || -g>qmax)){
+	if (hashdivrem_exceeds_qmax(g,qmax)){
 	  delete [] heap;
 	  return -1;
 	}
@@ -3306,7 +3326,7 @@ namespace giac {
 	  type_operator_reduce(maincoeff.front().g,binv,res,reduce);// res=smod(maincoeff.front().g*binv,reduce);
 	else {
 	  res=maincoeff.front().g/binv;
-	  if (qmax && res>qmax)
+	  if (hashdivrem_exceeds_qmax(res,qmax))
 	    return -1;
 	  if (!allowrational && !is_zero(maincoeff.front().g%binv) )
 	    return 0;

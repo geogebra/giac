@@ -2788,10 +2788,13 @@ double loglinf(const vdbl & P){
 
 // shift roots such that sum of roots=0
 dbl find_shift(const vdbl & R,GIAC_CONTEXT){
-  int n=R.size()-1;
-  if (n==0)
+  int n=int(R.size())-1;
+  if (n<=0 || is_exactly_zero(R[0]))
     return 0;
-  return _floor(R[1]/dbl(n)/R[0],contextptr);
+  dbl res=_floor(R[1]/dbl(n)/R[0],contextptr);
+  if (is_undef(res) || is_inf(res))
+    return 0;
+  return res;
 }
 
 vdbl shift(const vdbl & P0,dbl & d,bool l1chk=true){
@@ -2884,6 +2887,54 @@ void horner2(const vdbl & P,dbl x,dbl & r,dbl & r1){
 }
 
 #if defined HAVE_LIBMPFR && !defined BF2GMP_H
+static bool valid_mpfr_part(const gen & g){
+  if (g.type==_REAL)
+    return !mpfr_nan_p(g._REALptr->inf) && !mpfr_inf_p(g._REALptr->inf);
+  if (g.type==_INT_)
+    return true;
+  if (g.type==_DOUBLE_)
+    return !my_isnan(g._DOUBLE_val) && !my_isinf(g._DOUBLE_val);
+  return false;
+}
+
+static bool valid_mpfr_cplx(const gen & g){
+  if (g.type==_CPLX)
+    return valid_mpfr_part(*g._CPLXptr) && valid_mpfr_part(*(g._CPLXptr+1));
+  return valid_mpfr_part(g);
+}
+
+static bool mpfr_set_cplx(mpfr_t zr,mpfr_t zi,const gen & g,int nbits){
+  if (g.type==_REAL){
+    mpfr_set(zr,g._REALptr->inf,MPFR_RNDN);
+    mpfr_set_si(zi,0,MPFR_RNDN);
+    return !mpfr_nan_p(zr) && !mpfr_inf_p(zr);
+  }
+  if (g.type==_INT_){
+    mpfr_set_si(zr,g.val,MPFR_RNDN);
+    mpfr_set_si(zi,0,MPFR_RNDN);
+    return true;
+  }
+  if (g.type==_DOUBLE_){
+    mpfr_set_d(zr,g._DOUBLE_val,MPFR_RNDN);
+    mpfr_set_si(zi,0,MPFR_RNDN);
+    return !my_isnan(g._DOUBLE_val) && !my_isinf(g._DOUBLE_val);
+  }
+  if (g.type==_CPLX){
+    const gen & gr=*g._CPLXptr;
+    const gen & gi=*(g._CPLXptr+1);
+    if (gr.type==_REAL) mpfr_set(zr,gr._REALptr->inf,MPFR_RNDN);
+    else if (gr.type==_INT_) mpfr_set_si(zr,gr.val,MPFR_RNDN);
+    else if (gr.type==_DOUBLE_) mpfr_set_d(zr,gr._DOUBLE_val,MPFR_RNDN);
+    else return false;
+    if (gi.type==_REAL) mpfr_set(zi,gi._REALptr->inf,MPFR_RNDN);
+    else if (gi.type==_INT_) mpfr_set_si(zi,gi.val,MPFR_RNDN);
+    else if (gi.type==_DOUBLE_) mpfr_set_d(zi,gi._DOUBLE_val,MPFR_RNDN);
+    else return false;
+    return !mpfr_nan_p(zr) && !mpfr_inf_p(zr) && !mpfr_nan_p(zi) && !mpfr_inf_p(zi);
+  }
+  return false;
+}
+
 // computes an estimate of the number of bits of precision lost
 void add(mpfr_t & rr,mpfr_t & ri,const gen & Pi,int nbits,long & loss,long & size){
   long rr0,rr1,delta=0;
@@ -2903,7 +2954,7 @@ void add(mpfr_t & rr,mpfr_t & ri,const gen & Pi,int nbits,long & loss,long & siz
     }
     mpfr_add(rr,rr,Pi._REALptr->inf,MPFR_RNDN);
   }
-  else if (Pi.type==_CPLX){
+  else if (Pi.type==_CPLX && Pi._CPLXptr->type==_REAL && (Pi._CPLXptr+1)->type==_REAL){
     mpfr_t & rinf=Pi._CPLXptr->_REALptr->inf;
     mpfr_get_d_2exp(&rr1,rinf,MPFR_RNDN);
     if (rr1>rr0){
@@ -2915,11 +2966,38 @@ void add(mpfr_t & rr,mpfr_t & ri,const gen & Pi,int nbits,long & loss,long & siz
     mpfr_add(rr,rr,rinf,MPFR_RNDN);
     mpfr_add(ri,ri,(Pi._CPLXptr+1)->_REALptr->inf,MPFR_RNDN);
   }
+  else if (Pi.type==_CPLX){
+    mpfr_t cr,ci;
+    mpfr_init2(cr,nbits); mpfr_init2(ci,nbits);
+    if (!mpfr_set_cplx(cr,ci,Pi,nbits)){
+      mpfr_clear(cr); mpfr_clear(ci);
+      mpfr_set_nan(rr); mpfr_set_nan(ri);
+      return ;
+    }
+    mpfr_get_d_2exp(&rr1,cr,MPFR_RNDN);
+    if (rr1>rr0){
+      if (rr1>size)
+        size=rr1;
+      delta=rr1-rr0;
+      rr0=rr1;
+    }
+    mpfr_add(rr,rr,cr,MPFR_RNDN);
+    mpfr_add(ri,ri,ci,MPFR_RNDN);
+    mpfr_clear(cr); mpfr_clear(ci);
+  }
   else if (Pi.type==_INT_){
     mpfr_add_si(rr,rr,Pi.val,MPFR_RNDN);
     return ;
   }
-  else exit(1);
+  else if (Pi.type==_DOUBLE_){
+    mpfr_add_d(rr,rr,Pi._DOUBLE_val,MPFR_RNDN);
+    return ;
+  }
+  else {
+    mpfr_set_nan(rr);
+    mpfr_set_nan(ri);
+    return ;
+  }
   mpfr_get_d_2exp(&rr1,rr,MPFR_RNDN);
   if (delta>nbits)
     delta=nbits;
@@ -2939,7 +3017,7 @@ void mult(mpfr_t & rr,mpfr_t & ri,const gen & x,mpfr_t & tmp,mpfr_t & tmp1, mpfr
       mpfr_mul(ri,ri,x._REALptr->inf,MPFR_RNDN);
     return;
   }
-  if (x.type==_CPLX){
+  if (x.type==_CPLX && x._CPLXptr->type==_REAL && (x._CPLXptr+1)->type==_REAL){
 #if 0
     mpfr_fmms(tmp1,rr,x._CPLXptr->_REALptr->inf,ri,(x._CPLXptr+1)->_REALptr->inf,MPFR_RNDN);
     mpfr_fmma(ri,rr,(x._CPLXptr+1)->_REALptr->inf,ri,x._CPLXptr->_REALptr->inf,MPFR_RNDN);
@@ -2968,13 +3046,38 @@ void mult(mpfr_t & rr,mpfr_t & ri,const gen & x,mpfr_t & tmp,mpfr_t & tmp1, mpfr
     mpfr_add(ri,tmp1,tmp2,MPFR_RNDN);
     return;
   }
+  if (x.type==_CPLX){
+    mp_prec_t pr=mpfr_get_prec(tmp);
+    mpfr_t xr,xi;
+    mpfr_init2(xr,pr); mpfr_init2(xi,pr);
+    if (!mpfr_set_cplx(xr,xi,x,int(pr))){
+      mpfr_clear(xr); mpfr_clear(xi);
+      mpfr_set_nan(rr); mpfr_set_nan(ri);
+      return;
+    }
+    mpfr_mul(tmp1,rr,xr,MPFR_RNDN);
+    mpfr_mul(tmp2,ri,xi,MPFR_RNDN);
+    mpfr_sub(tmp,tmp1,tmp2,MPFR_RNDN);
+    mpfr_mul(tmp1,rr,xi,MPFR_RNDN);
+    mpfr_mul(tmp2,ri,xr,MPFR_RNDN);
+    mpfr_swap(tmp,rr);
+    mpfr_add(ri,tmp1,tmp2,MPFR_RNDN);
+    mpfr_clear(xr); mpfr_clear(xi);
+    return;
+  }
   if (x.type==_INT_){
     mpfr_mul_si(rr,rr,x.val,MPFR_RNDN);
     //if (!mpfr_zero_p(ri))
       mpfr_mul_si(ri,ri,x.val,MPFR_RNDN);
     return;
   }
-  exit(1);
+  if (x.type==_DOUBLE_){
+    mpfr_mul_d(rr,rr,x._DOUBLE_val,MPFR_RNDN);
+    mpfr_mul_d(ri,ri,x._DOUBLE_val,MPFR_RNDN);
+    return;
+  }
+  mpfr_set_nan(rr);
+  mpfr_set_nan(ri);
 }
 
 void mult(mpfr_t & rr,mpfr_t & ri,const mpfr_t & xr,const mpfr_t & xi,mpfr_t & tmp,mpfr_t & tmp1, mpfr_t & tmp2){
@@ -3319,16 +3422,35 @@ bool sum_inv_diff(const gen & zi,const vdbl & R,int i,gen & p){
 
 #if defined HAVE_LIBMPFR && !defined BF2GMP_H
 void sub(mpfr_t & rr,mpfr_t & ri,const gen & Pi){
-  if (Pi.type==_CPLX){
+  if (Pi.type==_CPLX && Pi._CPLXptr->type==_REAL && (Pi._CPLXptr+1)->type==_REAL){
     // const gen * Pir=Pi._CPLXptr; const gen * Pii=(Pi._CPLXptr+1);
     mpfr_sub(rr,rr,Pi._CPLXptr->_REALptr->inf,MPFR_RNDN);
     mpfr_sub(ri,ri,(Pi._CPLXptr+1)->_REALptr->inf,MPFR_RNDN);
+  }
+  else if (Pi.type==_CPLX){
+    mp_prec_t pr=mpfr_get_prec(rr);
+    mpfr_t cr,ci;
+    mpfr_init2(cr,pr); mpfr_init2(ci,pr);
+    if (mpfr_set_cplx(cr,ci,Pi,int(pr))){
+      mpfr_sub(rr,rr,cr,MPFR_RNDN);
+      mpfr_sub(ri,ri,ci,MPFR_RNDN);
+    }
+    else {
+      mpfr_set_nan(rr);
+      mpfr_set_nan(ri);
+    }
+    mpfr_clear(cr); mpfr_clear(ci);
   }
   else if (Pi.type==_REAL)
     mpfr_sub(rr,rr,Pi._REALptr->inf,MPFR_RNDN);
   else if (Pi.type==_INT_)
     mpfr_sub_si(rr,rr,Pi.val,MPFR_RNDN);
-  else exit(1);
+  else if (Pi.type==_DOUBLE_)
+    mpfr_sub_d(rr,rr,Pi._DOUBLE_val,MPFR_RNDN);
+  else {
+    mpfr_set_nan(rr);
+    mpfr_set_nan(ri);
+  }
 }
 
 // product of R[i]-R[j] for j!=i
@@ -3409,19 +3531,16 @@ bool mpfr_sum_inv_diff(const gen & z,const vdbl & R,int i,gen & p,int nbits,GIAC
   for (int j=0;j<R.size();++j){
     if (j==i) continue;
     // dbl dz=(z-R[j]);
-    if (z.type==_REAL){
-      mpfr_set(zr,z._REALptr->inf,MPFR_RNDN);
-      mpfr_set_si(zi,0,MPFR_RNDN);
+    if (!mpfr_set_cplx(zr,zi,z,nbits)){
+      mpfr_clear(pr);
+      mpfr_clear(pi);
+      mpfr_clear(zr);
+      mpfr_clear(zi);
+      mpfr_clear(tmp);
+      mpfr_clear(tmp1);
+      mpfr_clear(tmp2);
+      return false;
     }
-    else if (z.type==_CPLX){
-      mpfr_set(zr,z._CPLXptr->_REALptr->inf,MPFR_RNDN);
-      mpfr_set(zi,(z._CPLXptr+1)->_REALptr->inf,MPFR_RNDN);
-    }
-    else if (z.type==_INT_){
-      mpfr_set_si(zr,z.val,MPFR_RNDN);
-      mpfr_set_si(zi,0,MPFR_RNDN);
-    }
-    else exit(1);
     sub(zr,zi,R[j]); 
     if (mpfr_zero_p(zr) && mpfr_zero_p(zi)){
       mpfr_clear(pr);
@@ -3472,19 +3591,24 @@ bool mpfr_node_sum(const vdbl & A,const vdbl & B,const gen & z,gen & A0,gen & A1
   mpfr_init2(tmp4,nbits);
   for (int j=0;j<B.size();++j){
     // dbl dz=(z-R[j]);
-    if (z.type==_REAL){
-      mpfr_set(zr,z._REALptr->inf,MPFR_RNDN);
-      mpfr_set_si(zi,0,MPFR_RNDN);
+    if (!mpfr_set_cplx(zr,zi,z,nbits)){
+      mpfr_clear(a0r);
+      mpfr_clear(a0i);
+      mpfr_clear(a1r);
+      mpfr_clear(a1i);
+      mpfr_clear(a1rcorr);
+      mpfr_clear(a1icorr);
+      mpfr_clear(a2r);
+      mpfr_clear(a2i);
+      mpfr_clear(zr);
+      mpfr_clear(zi);
+      mpfr_clear(tmp);
+      mpfr_clear(tmp1);
+      mpfr_clear(tmp2);
+      mpfr_clear(tmp3);
+      mpfr_clear(tmp4);
+      return false;
     }
-    else if (z.type==_CPLX){
-      mpfr_set(zr,z._CPLXptr->_REALptr->inf,MPFR_RNDN);
-      mpfr_set(zi,(z._CPLXptr+1)->_REALptr->inf,MPFR_RNDN);
-    }
-    else if (z.type==_INT_){
-      mpfr_set_si(zr,z.val,MPFR_RNDN);
-      mpfr_set_si(zi,0,MPFR_RNDN);
-    }
-    else exit(1);
     sub(zr,zi,B[j]); 
     if (mpfr_zero_p(zr) && mpfr_zero_p(zi)){
       mpfr_clear(a0r);
@@ -3962,35 +4086,51 @@ bool maybe_zero(const dbl & g){
 }
 void add(mpfi_t & rr,mpfi_t & ri,const gen & Pi){
   if (Pi.type==_CPLX){
-    mpfi_add(rr,rr,dynamic_cast<real_interval *>(Pi._CPLXptr->_REALptr)->infsup);
-    mpfi_add(ri,ri,dynamic_cast<real_interval *>((Pi._CPLXptr+1)->_REALptr)->infsup);
+    real_interval * pr=Pi._CPLXptr->type==_REAL?dynamic_cast<real_interval *>(Pi._CPLXptr->_REALptr):0;
+    real_interval * pi=(Pi._CPLXptr+1)->type==_REAL?dynamic_cast<real_interval *>((Pi._CPLXptr+1)->_REALptr):0;
+    if (pr && pi){
+      mpfi_add(rr,rr,pr->infsup);
+      mpfi_add(ri,ri,pi->infsup);
+    }
+    return;
   }
-  else if (Pi.type==_REAL)
-    mpfi_add(rr,rr,dynamic_cast<real_interval *>(Pi._REALptr)->infsup);
+  else if (Pi.type==_REAL){
+    if (real_interval * pr=dynamic_cast<real_interval *>(Pi._REALptr))
+      mpfi_add(rr,rr,pr->infsup);
+    return;
+  }
   else if (Pi.type==_INT_)
     mpfi_add_si(rr,rr,Pi.val);
-  else exit(1);
+  else
+    return;
 }
 
 void mult(mpfi_t & rr,mpfi_t & ri,const gen & x,mpfi_t & tmp,mpfi_t & tmp1, mpfi_t & tmp2){
   if (x.type==_CPLX){
-    mpfi_mul(tmp1,rr,dynamic_cast<real_interval *>(x._CPLXptr->_REALptr)->infsup);
-    mpfi_mul(tmp2,ri,dynamic_cast<real_interval *>((x._CPLXptr+1)->_REALptr)->infsup);
+    real_interval * pr=x._CPLXptr->type==_REAL?dynamic_cast<real_interval *>(x._CPLXptr->_REALptr):0;
+    real_interval * pi=(x._CPLXptr+1)->type==_REAL?dynamic_cast<real_interval *>((x._CPLXptr+1)->_REALptr):0;
+    if (!pr || !pi)
+      return;
+    mpfi_mul(tmp1,rr,pr->infsup);
+    mpfi_mul(tmp2,ri,pi->infsup);
     mpfi_sub(tmp,tmp1,tmp2);
-    mpfi_mul(tmp1,rr,dynamic_cast<real_interval *>((x._CPLXptr+1)->_REALptr)->infsup);
-    mpfi_mul(tmp2,ri,dynamic_cast<real_interval *>(x._CPLXptr->_REALptr)->infsup);
+    mpfi_mul(tmp1,rr,pi->infsup);
+    mpfi_mul(tmp2,ri,pr->infsup);
     mpfi_swap(tmp,rr);
     mpfi_add(ri,tmp1,tmp2);
   }
   else if (x.type==_REAL){
-    mpfi_mul(rr,rr,dynamic_cast<real_interval *>(x._REALptr)->infsup);
-    mpfi_mul(ri,ri,dynamic_cast<real_interval *>(x._REALptr)->infsup);
+    if (real_interval * pr=dynamic_cast<real_interval *>(x._REALptr)){
+      mpfi_mul(rr,rr,pr->infsup);
+      mpfi_mul(ri,ri,pr->infsup);
+    }
   }
   else if (x.type==_INT_){
     mpfi_mul_si(rr,rr,x.val);
     mpfi_mul_si(ri,ri,x.val);
   }
-  else exit(1);
+  else
+    return;
 }
 
 // find r=P(x) and r1=diff(P)(x)
@@ -4137,12 +4277,24 @@ int aberth_mpfr(const vdbl & P0,bool realpoly,int & nbits,int N,double eps,vdbl 
           }
 #else // MPFI
           for (;;){
+            if (!valid_mpfr_cplx(z)){
+              ok=false;
+              break;
+            }
             long size; int loss=horner2_mpfr(P1,z,d,d1,bits,size,true);
+            if (!valid_mpfr_cplx(d) || !valid_mpfr_cplx(d1) || is_exactly_zero(d1)){
+              ok=false;
+              break;
+            }
             if (loss<bits-16){
               rayon[i]=abs(accurate_evalf(d/d1,nbits),contextptr);
               break;
             }
             bits*=2;
+            if (bits>giac::ABERTH_NBITSMAX){
+              ok=false;
+              break;
+            }
             z=accurate_evalf(R[i],bits);
             P1=P;
             accurate_evalf(P1,bits);
@@ -4185,6 +4337,18 @@ int aberth_mpfr(const vdbl & P0,bool realpoly,int & nbits,int N,double eps,vdbl 
   accurate_evalf(R,nbits);
   vdbl P2(P0); int nbitsP2=2*nbits+64; 
   accurate_evalf(P2,nbitsP2);
+  for (size_t vi=0;vi<P.size();++vi){
+    if (!valid_mpfr_cplx(P[vi]))
+      return -1;
+  }
+  for (size_t vi=0;vi<R.size();++vi){
+    if (!valid_mpfr_cplx(R[vi]))
+      return -1;
+  }
+  for (size_t vi=0;vi<P2.size();++vi){
+    if (!valid_mpfr_cplx(P2[vi]))
+      return -1;
+  }
   bool firstiterhorner=!secular;
   if (secular){
     bool refresh_nodes=A.empty();
@@ -4685,14 +4849,21 @@ int aberth_z(const vdbl & P0,int nbits,int N,double eps,vdbl & R,int cluster_sta
 }
 
 bool aberth(const vdbl & P0,vdbl & R,vdbl & rayon,int N,double eps,int isolate,bool do_exact,GIAC_CONTEXT){
-  if (P0.size()==2){
+  vdbl P(P0);
+  while (!P.empty() && is_exactly_zero(P.front()))
+    P.erase(P.begin());
+  if (P.size()<2){
     R.clear();
-    R.push_back(-P0[1]/P0[0]);
+    rayon.clear();
+    return false;
+  }
+  if (P.size()==2){
+    R.clear();
+    R.push_back(-P[1]/P[0]);
     rayon.clear();
     rayon.push_back(-1);
     return true;
   }
-  vdbl P(P0);
   int deg=P.size()-1;
   if (deg && is_exactly_zero(P[deg])){
     P.pop_back();

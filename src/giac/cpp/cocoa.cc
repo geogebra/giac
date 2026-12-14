@@ -3749,6 +3749,10 @@ namespace giac {
 	if (interrupted || ctrl_c)
 	  return false;
       }
+      if (smallpos==B.size()){
+	B.clear();
+	break;
+      }
       index_lcm(res[B[smallpos].first].coord.front().u,res[B[smallpos].second].coord.front().u,small0,order);
       if (sugar)
 	smallsugar=res[B[smallpos].first].sugar+(small0-res[B[smallpos].first].coord.front().u).total_degree(order);
@@ -3762,7 +3766,7 @@ namespace giac {
 	  continue;
 	index_lcm(res[B[i].first].coord.front().u,res[B[i].second].coord.front().u,cur,order);
 	if (sugar)
-	  cursugar=res[B[smallpos].first].sugar+(cur-res[B[smallpos].first].coord.front().u).total_degree(order);
+	  cursugar=res[B[i].first].sugar+(cur-res[B[i].first].coord.front().u).total_degree(order);
 	bool doswap;
 	if (order.o==_PLEX_ORDER)
 	  doswap=tdeg_t_strictly_greater(small0,cur,order);
@@ -5853,6 +5857,10 @@ This will be performed only in case of success (i.e. the leading will be reduced
 	if (interrupted || ctrl_c)
 	  return false;
       }
+      if (smallpos==B.size()){
+	B.clear();
+	break;
+      }
       index_lcm(res[B[smallpos].first].coord.front().u,res[B[smallpos].second].coord.front().u,small0,order);
       if (sugar)
 	smallsugar=res[B[smallpos].first].sugar+(small0-res[B[smallpos].first].coord.front().u).total_degree(order);
@@ -5867,7 +5875,7 @@ This will be performed only in case of success (i.e. the leading will be reduced
 	bool doswap=false;
 	index_lcm(res[B[i].first].coord.front().u,res[B[i].second].coord.front().u,cur,order);
 	if (sugar)
-	  cursugar=res[B[smallpos].first].sugar+(cur-res[B[smallpos].first].coord.front().u).total_degree(order);
+	  cursugar=res[B[i].first].sugar+(cur-res[B[i].first].coord.front().u).total_degree(order);
 	if (order.o==_PLEX_ORDER)
 	  doswap=tdeg_t_strictly_greater(small0,cur,order);
 	else {
@@ -7103,7 +7111,7 @@ This will be performed only in case of success (i.e. the leading will be reduced
       unsigned i=unsigned(fit-fit0);
       const vector<modint> & mcoeff=coeffs[coeffindex[i].u];
       bool shortshifts=coeffindex[i].b;
-      vector<modint>::const_iterator jt=mcoeff.begin(),jtend=mcoeff.end(),jt_=jt-8;
+      vector<modint>::const_iterator jt=mcoeff.begin(),jtend=mcoeff.end(),jt_=jtend-8;
       if (jt==jtend)
 	continue;
       const vector<shifttype> & mindex=M[i];
@@ -10313,7 +10321,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
     }
     bool freemem=true; // mem>4e7; // should depend on real memory available
     if (debug_infolevel>1)
-      CERR << clock_realtime() << " Mindex sorted, rows " << nrows << " columns " << N << " terms " << mem << " ratio " << (mem/nrows)/N <<'\n';
+      CERR << clock_realtime() << " Mindex sorted, rows " << nrows << " columns " << N << " terms " << mem << " ratio " << ((nrows && N)?(mem/nrows)/N:0) <<'\n';
     // CERR << "after sort " << M << '\n';
     // step3 reduce
     vector<modint_t> v(N); 
@@ -10805,7 +10813,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
     }
     bool freemem=mem>4e7; // should depend on real memory available
     if (debug_infolevel>1)
-      CERR << clock_realtime() << " Mindex sorted, rows " << nrows << " columns " << N << " terms " << mem << " ratio " << (mem/nrows)/N <<'\n';
+      CERR << clock_realtime() << " Mindex sorted, rows " << nrows << " columns " << N << " terms " << mem << " ratio " << ((nrows && N)?(mem/nrows)/N:0) <<'\n';
     // CERR << "after sort " << M << '\n';
     // step3 reduce
     vector<modint_t> v(N);
@@ -11124,6 +11132,10 @@ template<class tdeg_t,class modint_t,class modint_t2>
 	if (interrupted || ctrl_c)
 	  return false;
       }
+      if (smallpos==B.size()){
+	B.clear();
+	break;
+      }
       index_lcm(res[B[smallpos].first].coord.front().u,res[B[smallpos].second].coord.front().u,small0,order);
       smallsugar=res[B[smallpos].first].sugar+(small0-res[B[smallpos].first].coord.front().u).total_degree(order);
       smalltotdeg=small0.total_degree(order);
@@ -11138,7 +11150,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
 	  continue;
 	bool doswap=false;
 	index_lcm(res[B[i].first].coord.front().u,res[B[i].second].coord.front().u,cur,order);
-	cursugar=res[B[smallpos].first].sugar+(cur-res[B[smallpos].first].coord.front().u).total_degree(order);
+	cursugar=res[B[i].first].sugar+(cur-res[B[i].first].coord.front().u).total_degree(order);
 	curtotdeg=cur.total_degree(order);
 	if ( !totdeg || order.o==_PLEX_ORDER)
 	  doswap=tdeg_t_strictly_greater(small0,cur,order);
@@ -15454,6 +15466,8 @@ template<class tdeg_t,class modint_t>
   template<class tdeg_t,class MT,class MT2>
   void zcombo_echelon(zcombo_task<tdeg_t,MT,MT2> & T){
     const int ncols=T.ncols,nl=T.nc;
+    if (ncols<=0)
+      return;
     const MT env=T.env;
     const MT2 env2=MT2(env)*env;
     const unsigned N=T.N;
@@ -15636,7 +15650,7 @@ template<class tdeg_t,class modint_t>
     for (int j=0;j<nth;++j){
       zcombo_task<tdeg_t,MT,MT2> & T=tasks[j];
       T.t=t; T.rowsmode=rowsmode; T.ibase=0;
-      T.res=&res; T.B=&B; T.permuB=&permuB; T.ord=&ord; T.indexes=&indexes; T.Mindex=&Mindex; T.firstpos=&firstpos; T.coeffindex=&coeffindex; T.Mcoeff=&Mcoeff; T.N=N; T.Bs=Bs; T.env=env; T.out=&results; T.ncols=ncols; T.colpos=&colpos.front();
+      T.res=&res; T.B=&B; T.permuB=&permuB; T.ord=&ord; T.indexes=&indexes; T.Mindex=&Mindex; T.firstpos=&firstpos; T.coeffindex=&coeffindex; T.Mcoeff=&Mcoeff; T.N=N; T.Bs=Bs; T.env=env; T.out=&results; T.ncols=ncols; T.colpos=colpos.empty()?0:&colpos.front();
     }
     ulonglong roundseed=0x9e3779b97f4a7c15ULL^(ulonglong(N)<<20)^Bs;
     int k=0,ncombos=0;
@@ -15746,7 +15760,7 @@ template<class tdeg_t,class modint_t>
         zcombo_res<MT> & Rc=results[cur*istride+kblock];
         int item=kblock; // index of the item in its block
         ++kblock; ++ncombos;
-        MT2 * wl=&w4[0].front();
+        MT2 * wl=ncols?&w4[0].front():0;
         for (int c=0;c<ncols;++c)
           wl[c]=Rc.wr[c];
         wrpool.push_back(vector<MT>());
@@ -15763,7 +15777,7 @@ template<class tdeg_t,class modint_t>
           int c=newpiv[q].first;
           MT2 x=wl[c]%env;
           wl[c]=0;
-          if (!x) continue;
+          if (!x || E[newpiv[q].second].empty()) continue;
           const MT * Er=&E[newpiv[q].second].front();
           MT2 * wt=wl+c;
           for (int jj=1,je=ncols-c;jj<je;++jj){
@@ -16937,7 +16951,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
     vector<vector<unsigned short> > & MindexR=useshape?info_ptr->shapeMindex:Mindex;
     const vector<coeffindex_t> & coeffindexR=useshape?info_ptr->shapecoeffindex:coeffindex;
     const vector<unsigned> & firstposR=useshape?info_ptr->shapefirstpos:firstpos;
-    double ratio=(mem/nrows)/N;
+    double ratio=((nrows && N)?(mem/nrows)/N:0);
     if (debug_infolevel>1)
       CERR << clock_realtime() << " Mindex sorted, rows " << nrows << " columns " << N << " terms " << mem << " ratio " << ratio <<'\n';
     if (N<nrows){
@@ -22908,22 +22922,46 @@ void G_idn(vector<unsigned> & G,size_t s){
     int first,step; // primes handled by a thread: first, first+step, ...
   };
 
+  // a (coefficients by decreasing degree, in [0,p[) <- a(c*x)
+  static void rur_cert_scale(vector<int> & a,int c,int p,double invp){
+    int pw=1;
+    for (int i=int(a.size())-1;i>=0;--i){
+      int r=a[i]%p; r+=(r>>31)&p;
+      a[i]=rur_mulmodd(r,pw,p,invp);
+      pw=rur_mulmodd(pw,c,p,invp);
+    }
+  }
+
   void rur_cert_one_prime(const rur_cert_ctx_t & C,rur_cert_prime_t & W){
     int p=W.p,n=C.n,l=C.l,dim=C.dim;
     W.ok=0;
     W.quo.assign(C.act.size(),vector<int>());
     W.fail.assign(C.act.size(),0);
-    vector<int> minpp,tmp,Wp,minpf,inv,acc;
-    if (!rur_mod_p(*C.minp,p,minpp) || minpp.empty() || minpp.front()==0) return;
+    vector<int> minpp,minp0,tmp,Wp,minpf,inv,acc;
+    if (!rur_mod_p(*C.minp,p,minp0) || minp0.empty() || minp0.front()==0) return;
     int wroot=nthroot(p,l);
     if (!wroot) return;
     double invp=1.0/p;
     // transforms of minp, inverse point by point (batch inversion)
-    to_fft(minpp,p,wroot,Wp,n,minpf,1,false,false);
-    for (int i=0;i<n;++i){
-      int b=minpf[i]%p; b+=(b>>31)&p;
-      if (b==0) return; // minp vanishes at a point
-      minpf[i]=b;
+    // evaluation at c*w^i: if minp vanishes at a point (e.g. roots +/-1 are
+    // n-th roots of unity), try another coset c
+    int c=1,cinv=1;
+    for (int essai=0;;++essai){
+      if (essai==8) return;
+      c=essai+1;
+      minpp=minp0;
+      rur_cert_scale(minpp,c,p,invp);
+      to_fft(minpp,p,wroot,Wp,n,minpf,1,false,false);
+      int i=0;
+      for (;i<n;++i){
+        int b=minpf[i]%p; b+=(b>>31)&p;
+        if (b==0) break; // minp vanishes at a point
+        minpf[i]=b;
+      }
+      if (i==n) break;
+    }
+    if (c!=1){
+      cinv=invmod(c,p); cinv+=(cinv>>31)&p;
     }
     inv.resize(n);
     inv[0]=minpf[0];
@@ -22942,6 +22980,7 @@ void G_idn(vector<unsigned> & G,size_t s){
       if (!C.maxexp[k]) continue;
       const modpoly & src=k<dim?(*C.v)[k]:*C.dminp;
       if (!rur_mod_p(src,p,tmp)) return;
+      if (c!=1) rur_cert_scale(tmp,c,p,invp);
       vector< vector<int> > & pk=powf[k];
       pk.resize(C.maxexp[k]);
       to_fft(tmp,p,wroot,Wp,n,pk[0],1,false,false);
@@ -22985,6 +23024,7 @@ void G_idn(vector<unsigned> & G,size_t s){
       vector<int> & q=W.quo[ka];
       from_fft(acc,p,Wp,q,true,false);
       fast_trim_inplace(q,p);
+      if (c!=1) rur_cert_scale(q,cinv,p,invp); // q(c*x) -> q(x)
       if (int(q.size())>E.degQ+1){
         W.fail[ka]=1;
         continue;
@@ -23093,7 +23133,7 @@ void G_idn(vector<unsigned> & G,size_t s){
     if (l>22) l=0; // too large: exact check
     int kp=l?((1<<29)>>l):0;
     double t0=CLOCK();
-    int nfft=0;
+    int nfft=0,nbad=0;
     while (l){
       rur_cert_ctx_t C;
       C.minp=&minp; C.dminp=&dminp; C.v=&v; C.eqs=&eqs; C.dim=dim; C.l=l; C.n=n;
@@ -23143,6 +23183,14 @@ void G_idn(vector<unsigned> & G,size_t s){
       {
         C.first=0; C.step=1;
         rur_cert_thread((void *) &C);
+      }
+      int nok=0;
+      for (size_t pj=0;pj<work.size();++pj)
+        nok += work[pj].ok;
+      if (nok) nbad=0;
+      else if (++nbad>=16){
+        if (dbg) CERR << "rur_certify modular: no usable prime, exact check" << '\n';
+        break;
       }
       // chinese remaindering, in the order of the primes
       for (size_t pj=0;pj<work.size();++pj){

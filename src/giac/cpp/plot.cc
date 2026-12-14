@@ -10552,6 +10552,12 @@ static vecteur densityscale(double xmin,double xmax,double ymin,double ymax,doub
 	gen der(derive(argv0,xy,contextptr));
 	gen tr,ti;
 	reim(t,tr,ti,contextptr);
+	// exact point with nested radicals: simplify the coordinates, solve below may
+	// not handle the algebraic extension otherwise (and returns approx tangents)
+	if (lidnt(makevecteur(tr,ti)).empty() && !has_num_coeff(makevecteur(tr,ti)) && !lop(makevecteur(tr,ti),at_pow).empty()){
+	  tr=simplify(tr,contextptr);
+	  ti=simplify(ti,contextptr);
+	}
 	gen tri(makevecteur(tr,ti));
 	if (is_zero(simplify(subst(argv0,xy,tri,false,contextptr),contextptr),contextptr)){
 	  der=subst(der,xy,tri,false,contextptr);

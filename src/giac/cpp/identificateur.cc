@@ -771,6 +771,7 @@ namespace giac {
   }
 
   void identificateur::MakeCopyOfNameIfNotLocal() {
+    if (!ref_count_ptr) return;
     int_string_shortint_bool * ptr = (int_string_shortint_bool *) ref_count_ptr;
     if (ptr->s_dynalloc) return;
     id_name = ptr->s= strdup(ptr->s);
@@ -1184,6 +1185,8 @@ namespace giac {
   }
   
   void identificateur::push(int protection,const gen & e){
+    if (!ref_count_ptr)
+      return;
     if (!localvalue)
       localvalue=new vecteur;
     localvalue->push_back(protection);
@@ -1255,6 +1258,8 @@ namespace giac {
   }
 
   void identificateur::unassign(){
+    if (!ref_count_ptr)
+      return;
     if (value){
       delete(value);
       value = NULL;

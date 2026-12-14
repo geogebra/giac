@@ -5172,13 +5172,17 @@ namespace giac {
         if (dbg)
           CERR << CLOCK()*1e-6 << " gbasis start\n";
         vecteur curvars(vars.begin(),vars.begin()+i+1);
-        G=_gbasis(makesequence(syst,curvars,change_subtype(_RUR_REVLEX,_INT_GROEBNER)),contextptr);
+        // try first the separating form of the tower, sep+vars[i] (the next steps
+        // work better with a form that depends on all the variables), then any form
+        G=_gbasis(makesequence(syst,curvars,symb_equal(change_subtype(_RUR_REVLEX,_INT_GROEBNER),sep+vars[i])),contextptr);
+        if (G.type!=_VECT || G._VECTptr->size()!=curvars.size()+4 || G._VECTptr->front().type!=_INT_ || G._VECTptr->front().val!=_RUR_REVLEX)
+          G=_gbasis(makesequence(syst,curvars,change_subtype(_RUR_REVLEX,_INT_GROEBNER)),contextptr);
         if (G.type!=_VECT || G._VECTptr->size()!=curvars.size()+4 || G._VECTptr->front().type!=_INT_ || G._VECTptr->front().val!=_RUR_REVLEX){
           debug_infolevel=dbg;
           return 0;
         }
         if (dbg)
-          CERR << CLOCK()*1e-6 << " gbasis end, sep=" << sep << " vars=" << prevvars << "\n";
+          CERR << CLOCK()*1e-6 << " gbasis end, sep=" << G[1] << " (previous " << sep << ") vars=" << curvars << "\n";
         // end code with ext factorization
 #else
           // check if the last extension is required

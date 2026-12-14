@@ -6412,6 +6412,8 @@ NULL,NULL,SW_SHOWNORMAL);
   }
 
   debug_struct & debug_struct::operator =(const debug_struct & dbg){
+    if (this == &dbg)
+      return *this;
     indent_spaces=dbg.indent_spaces;
     args_stack=dbg.args_stack;
     debug_breakpoint=dbg.debug_breakpoint;
@@ -7060,7 +7062,7 @@ unsigned int ConvertUTF8toUTF162 (
     if (!line) return 0;
     unsigned int i=0,j=0,c;
     for (;i<n;i++){
-      c=line[i];
+      c=(unsigned char)line[i];
       if (!c)
 	return j;
       if ( (c & 0xc0) == 0x80)
@@ -7070,12 +7072,16 @@ unsigned int ConvertUTF8toUTF162 (
 	continue;
       }
       if ( (c & 0xe0) == 0xc0) { // 2 char code 110/xxxxx/ 10/xxxxxx/
+	if (i+1>=n || !line[i+1])
+	  return j+1;
 	i++;
 	c = (c & 0x1f) << 6 | (line[i] & 0x3f);
 	j++;
 	continue;
       } 
       if ( (c & 0xf0) == 0xe0) { // 3 char 1110/xxxx/ 10/xxxxxx/ 10/xxxxxx/
+	if (i+2>=n || !line[i+1] || !line[i+2])
+	  return j+1;
 	i++;
 	c = (c & 0x0f) << 6 | (line[i] & 0x3f);
 	i++;
@@ -7089,6 +7095,8 @@ unsigned int ConvertUTF8toUTF162 (
 	continue;
       } 
       if ( (c & 0xf8) == 0xf0) { // 4 char 11110/xxx/ 10/xxxxxx/ 10/xxxxxx/ 10/xxxxxx/
+	if (i+3>=n || !line[i+1] || !line[i+2] || !line[i+3])
+	  return j+1;
 	i++;
 	c = (c & 0x07) << 6 | (line[i] & 0x3f);
 	i++;

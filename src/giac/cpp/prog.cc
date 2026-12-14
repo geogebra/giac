@@ -1476,7 +1476,7 @@ namespace giac {
       local_vars(w[1],v,contextptr);
       return;
     }
-    if (g._SYMBptr->sommet==at_program && g._SYMBptr->feuille.type==_VECT){
+    if (g._SYMBptr->sommet==at_program && g._SYMBptr->feuille.type==_VECT && !g._SYMBptr->feuille._VECTptr->empty()){
       vecteur & w = *g._SYMBptr->feuille._VECTptr;
       if (w[0].type==_VECT )
 	v=mergevecteur(v,*w[0]._VECTptr);
@@ -8570,7 +8570,7 @@ namespace giac {
   }
 #else
   void mysort(iterateur it,iterateur itend,const gen & f,GIAC_CONTEXT){
-    sort(it,itend,gen_sort(f,contextptr));
+    safe_gen_sort(it,itend,gen_sort(f,contextptr));
   }
 #endif
 
@@ -8957,6 +8957,8 @@ namespace giac {
     }
     vecteur v=*args._VECTptr;
     int s=int(v.size());
+    if (s<1)
+      return gensizeerr(contextptr);
     if ( (s==2 || s==3) && interval2realset(v[0]))
       v[0]=v[0][0];
     if ( (s==2 || (s==3 && v[1].type==_VECT)) && v[0].type==_VECT && v[s-1].subtype==_INT_MAPLECONVERSION && v[s-1].val==_REALSET__VECT){
@@ -14165,6 +14167,8 @@ const mksa_unit __lambda0_unit={1.239841984e-6,1,0,0,0,0,0,0}; // inverse meter-
     if (g.type!=_SYMB)
       return makevecteur(g);
     if (g.is_symb_of_sommet(at_unit)){
+      if (g._SYMBptr->feuille.type!=_VECT || g._SYMBptr->feuille._VECTptr->size()<2)
+	return vecteur(1,gensizeerr(contextptr));
       vecteur & v=*g._SYMBptr->feuille._VECTptr;
       vecteur res0=mksa_convert(v[1],contextptr);
       vecteur res1=mksa_convert(v[0],contextptr);

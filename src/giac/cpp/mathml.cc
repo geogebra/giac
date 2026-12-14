@@ -1602,7 +1602,7 @@ namespace giac {
     const unary_function_ptr & mysommet=mys.sommet;
     const gen & myfeuille=mys.feuille;
     bool of=mysommet==at_of;
-    if (of || mysommet==at_at) {
+    if ((of || mysommet==at_at) && myfeuille.type==_VECT && myfeuille._VECTptr->size()>=2) {
       gen g=myfeuille[1];
       if (of)
 	return gen2mathml(myfeuille[0],svg,contextptr)+"<mo>(</mo>"+gen2mathml(g,svg,contextptr)+"<mo>)</mo>";
@@ -1675,7 +1675,7 @@ namespace giac {
 	return string("<mfrac><mrow><mn>1</mn></mrow><mrow>") + gen2mathml(myfeuille,contextptr) 
 	  + string("</mrow></mfrac>");
       }
-      if (mysommet==at_pow) {
+      if (mysommet==at_pow && myfeuille.type==_VECT && myfeuille._VECTptr->size()>=2) {
 	 return "<msup><mrow>"+gen2mathml((*(myfeuille._VECTptr))[0],contextptr)+"</mrow><mrow>"+gen2mathml((*(myfeuille._VECTptr))[1],contextptr)+"</mrow></msup>";
       }
       return string(provisoire_mbox_begin) +mysommet.ptr()->print(contextptr)+ string(provisoire_mbox_end)
@@ -1749,7 +1749,7 @@ namespace giac {
       return s+"<mfrac><mrow>"+prod_vect2mathml_no_bra(num,contextptr)+"</mrow><mrow>"
 	+prod_vect2mathml_no_bra(den,contextptr)+"</mrow></mfrac>";
     } // end if sommet_is_prod
-    if (mysommet==at_pow){
+    if (mysommet==at_pow && myfeuille._VECTptr->size()>=2){
       if ( (myfeuille._VECTptr->back()==plus_one_half)  ){
     return "<msqrt><mrow>"+gen2mathml(myfeuille._VECTptr->front(),contextptr)+"</mrow></msqrt>";
       }
@@ -1791,12 +1791,14 @@ string s_bra = "<msup><mrow><mo>(</mo><mrow>" + s0 + "</mrow><mo>)</mo></mrow><m
 	return s_no_bra;
     }
 
-    if (opstring=="/") { //at_division non reconnu
+    if (opstring=="/" && l>=2) { //at_division non reconnu
       return "<mfrac><mrow>"+gen2mathml((*(myfeuille._VECTptr))[0],contextptr)
 	+"</mrow><mrow>"+gen2mathml((*(myfeuille._VECTptr))[1],contextptr)+"</mrow></mfrac>";
     } 
 
     s = string(provisoire_mbox_begin)+opstring + string(provisoire_mbox_end) +"<mrow><mo>(</mo>";
+    if (l<=0)
+      return s+"<mo>)</mo></mrow>";
     for (int i=0;;++i){
       s = s+gen2mathml((*(myfeuille._VECTptr))[i],contextptr);
       if (i==l-1)

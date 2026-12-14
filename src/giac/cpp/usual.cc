@@ -1115,8 +1115,8 @@ namespace giac {
   void zint2simpldoublpos(const gen & e,gen & simpl,gen & doubl,bool & pos,int d,GIAC_CONTEXT){
     simpl=1;
     doubl=1;
+    pos=true;
     if (!is_integer(e)){
-      pos=true;
       simpl=e;
       return;
     }
@@ -5703,6 +5703,8 @@ namespace giac {
       purge_assume(v[0],contextptr);
       gen w=_solve(makesequence(a_,v[0]),contextptr);
       vecteur s=gen2vecteur(w);
+      if (s.empty())
+        return gensizeerr(contextptr);
       if (s.size()>1)
         a_=symbolic(at_ou,change_subtype(w,_SEQ__VECT));
       else
@@ -5718,6 +5720,8 @@ namespace giac {
       purge_assume(v[0],contextptr);
       gen w=_solve(makesequence(a_,v[0]),contextptr);
       vecteur s=gen2vecteur(w);
+      if (s.empty())
+        return gensizeerr(err.what());
       if (s.size()>1)
         a_=symbolic(at_ou,change_subtype(w,_SEQ__VECT));
       else
@@ -7470,10 +7474,13 @@ namespace giac {
       }
     }
     if (indice.type==_DOUBLE_){
-      gen tmp=int(indice._DOUBLE_val);
-      if (is_zero(tmp-indice)){
-	indice=tmp;
-	return true;
+      double d=indice._DOUBLE_val;
+      if (std::isfinite(d) && d>=-2147483648.0 && d<=2147483647.0){
+	gen tmp=int(d);
+	if (is_zero(tmp-indice)){
+	  indice=tmp;
+	  return true;
+	}
       }
     }
     return false;
@@ -9058,7 +9065,7 @@ namespace giac {
       g=evalf_double(g,1,contextptr);
     if (g.type==_DOUBLE_){
       if (g._DOUBLE_val<0){
-	if (g._DOUBLE_val==int(g._DOUBLE_val))
+	if (g._DOUBLE_val>=-2147483648.0 && g._DOUBLE_val==int(g._DOUBLE_val))
 	  return undef;
 	gen gg(g._DOUBLE_val,0.1);
 	*(gg._CPLXptr+1)=0.0; // convert to complex
@@ -9358,7 +9365,7 @@ namespace giac {
   double upper_incomplete_gammad(double s,double z,bool regularize){
     // returns -1 if continued fraction expansion is not convergent
     // if s is a small integer = poisson_cdf(z,s-1)*Gamma(s)
-    if (s==int(s) && s>0)
+    if (s>0 && s<=2147483647.0 && s==int(s))
       return regularize?poisson_cdf(z,int(s-1)):poisson_cdf(z,int(s-1))*std::exp(lngamma(s));
 #if 0 // not tested
     // if z large Gamma(s,z) = z^(s-1)*exp(z)*[1 + (s-1)/z + (s-1)*(s-2)/z^2 +...
@@ -9804,7 +9811,7 @@ namespace giac {
     if (x.type==_DOUBLE_){
       double d=x._DOUBLE_val;
       if (d<=0){
-	if (d==int(d))
+	if (d>=-2147483648.0 && d==int(d))
 	  return unsigned_inf;
 	gen res=evalf_Psi(1-d,n,contextptr);
 	gen tmp=cot_psi_cache(n,contextptr);

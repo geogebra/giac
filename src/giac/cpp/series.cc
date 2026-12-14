@@ -103,7 +103,7 @@ namespace giac {
       return 0;
     shift_coeff=0;
     if (is_undef(lim_point) || is_inf(lim_point)){
-      invalidserieserr(gettext("non tractable function ")+(f.ptr()->print(contextptr)+(" at "+lim_point.print(contextptr))));
+      invalidserieserr(gettext("non tractable function ")+(f.ptr()->print(contextptr)+(" at "+lim_point.print(contextptr))),contextptr);
       return undef;
     }
     identificateur x(" ");
@@ -1327,7 +1327,7 @@ namespace giac {
       return ppow(s,exponent,ordre,direction,s,contextptr);
     }
     // unknown rational operator
-    invalidserieserr(gettext("unknown rational operator"));
+    invalidserieserr(gettext("unknown rational operator"),contextptr);
     return false; // 
   }
 
@@ -1611,7 +1611,7 @@ namespace giac {
 	  vecteur & tempfv=*temp__SYMB.feuille._VECTptr;
 	  gen k=tempfv[1],lo=tempfv[2],up=tempfv[3];
 	  if (contains(k,x)){
-	    invalidserieserr(gettext("Summation variable must be != from series expansion variable"));
+	    invalidserieserr(gettext("Summation variable must be != from series expansion variable"),contextptr);
 	    return false;
 	  }
 	  if (k.type!=_IDNT || derive(lo,x,contextptr)!=0 || derive(up,x,contextptr)!=0)
@@ -1633,13 +1633,13 @@ namespace giac {
 	}
 	if (temp__SYMB.sommet==at_euler_mac_laurin){
 	  if (nargs!=5){
-	    invalidserieserr(gettext("Integral must be definite"));
+	    invalidserieserr(gettext("Integral must be definite"),contextptr);
 	    return false;
 	  }
 	  vecteur & tempfv=*temp__SYMB.feuille._VECTptr;
 	  gen k=tempfv[2];
 	  if (contains(k,x)){
-	    invalidserieserr(gettext("Summation variable must be != from series expansion variable"));
+	    invalidserieserr(gettext("Summation variable must be != from series expansion variable"),contextptr);
 	    return false;
 	  }
 	  if (k.type!=_IDNT)
@@ -1683,7 +1683,7 @@ namespace giac {
 	}
 	if (temp__SYMB.sommet==at_igamma_exp){
 	  if (nargs!=2){
-	    invalidserieserr(gettext("igamma: bad arg number"));
+	    invalidserieserr(gettext("igamma: bad arg number"),contextptr);
 	    return false;
 	  }
 	  vecteur & tempfv=*temp__SYMB.feuille._VECTptr;
@@ -1719,7 +1719,7 @@ namespace giac {
 	}
 	if (temp__SYMB.sommet==at_lower_incomplete_gamma){
 	  if (nargs!=2){
-	    invalidserieserr(gettext("igamma: bad arg number"));
+	    invalidserieserr(gettext("igamma: bad arg number"),contextptr);
 	    return false;
 	  }
 	  // series expansion of derivative
@@ -1773,13 +1773,13 @@ namespace giac {
 	}
 	if (temp__SYMB.sommet==at_integrate){
 	  if (nargs!=4){
-	    invalidserieserr(gettext("Integral must be definite"));
+	    invalidserieserr(gettext("Integral must be definite"),contextptr);
 	    return false;
 	  }
 	  vecteur & tempfv=*temp__SYMB.feuille._VECTptr;
 	  gen t=tempfv[1];
 	  if (contains(t,x)){
-	    invalidserieserr(gettext("Integration variable must be != from series expansion variable"));
+	    invalidserieserr(gettext("Integration variable must be != from series expansion variable"),contextptr);
 	    return false;
 	  }
 #if 1
@@ -1841,7 +1841,7 @@ namespace giac {
 	  if (!series__SPOL1(remains,x,lim_point,ordre,direction,p,contextptr))
 	    return false;
 	  if (p.empty()){
-	    invalidserieserr(gettext("Can not expand remainder of integrand"));
+	    invalidserieserr(gettext("Can not expand remainder of integrand"),contextptr);
 	    return false;
 	  }
 	  p=sparse_poly1(p.begin(),p.begin()+1);
@@ -1885,7 +1885,7 @@ namespace giac {
 	      s=vs.front();
 	  }
 	  if (!ok){
-	    invalidserieserr(gettext(" multiargs not implemented"));
+	    invalidserieserr(gettext(" multiargs not implemented"),contextptr);
 	    return false;
 	  }
 	  lvx_s.push_back(s);
@@ -3042,7 +3042,7 @@ namespace giac {
       // (semi-)tractable functions?
       gen shift_coeff;
       if (!temp._SYMBptr->sommet.ptr()->series_expansion){
-	invalidserieserr(string(gettext("no taylor method for "))+temp._SYMBptr->sommet.ptr()->print(contextptr));
+	invalidserieserr(string(gettext("no taylor method for "))+temp._SYMBptr->sommet.ptr()->print(contextptr),contextptr);
 	return false;
       }
       gen test=temp._SYMBptr->sommet.ptr()->series_expansion(l,0,temp._SYMBptr->sommet,0,shift_coeff,contextptr); // fixme: 0 should be image_of_direction 
@@ -3295,7 +3295,7 @@ namespace giac {
       return lim_point;
     if (lim_point.type==_DOUBLE_){
       double d=lim_point._DOUBLE_val;
-      if (d==int(d))
+      if (d>=-2147483648.0 && d<=2147483647.0 && d==int(d))
 	return limit(e,x,int(d),direction,contextptr);
     }
     if (has_num_coeff(lim_point)) // otherwise A:=conic(x^2/4+y^2/3=1); B:=element(A,1)+nop(-1.666-1.243*i) runs forever

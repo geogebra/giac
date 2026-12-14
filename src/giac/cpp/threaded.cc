@@ -2335,10 +2335,10 @@ mpz_class smod(const mpz_class & a,int reduce){
     vector<int> & lcoeffp = *ptr->lcoeffp;
     vector<int> & lcoeffq = *ptr->lcoeffq;
     vector<int> & alphav = * ptr->alphav;
-    vector< vector<int> > & pv = *ptr->pv;
-    vector< vector<int> > & qv = *ptr->qv;
-    vector< vector<int> > & dv = *ptr->dv;
-    vector< vector<int> > & dpv = *ptr->dpv;
+    vector< vector<int> > * pvptr = ptr->pv;
+    vector< vector<int> > * qvptr = ptr->qv;
+    vector< vector<int> > * dvptr = ptr->dv;
+    vector< vector<int> > * dpvptr = ptr->dpv;
     vector<int> dim2palpha_nthreads;
     vector<int> dim2qalpha_nthreads;
     vector<int> * dim2palphaptr=ptr->dim2palphaptr;
@@ -2347,9 +2347,9 @@ mpz_class smod(const mpz_class & a,int reduce){
     vector<int> * dim2qalphaptr=ptr->dim2qalphaptr;
     if (!dim2qalphaptr)
       dim2qalphaptr=&dim2qalpha_nthreads;
-    vector< vector<int> > & dim2gcdv = *ptr->dim2gcdv;
-    vector< vector<int> > & dim2pcofactorv = *ptr->dim2pcofactorv;
-    vector< vector<int> > & dim2qcofactorv = *ptr->dim2qcofactorv;
+    vector< vector<int> > * dim2gcdvptr = ptr->dim2gcdv;
+    vector< vector<int> > * dim2pcofactorvptr = ptr->dim2pcofactorv;
+    vector< vector<int> > * dim2qcofactorvptr = ptr->dim2qcofactorv;
     const vector< T_unsigned<int,hashgcd_U> > & p = * ptr->p;
     const vector< T_unsigned<int,hashgcd_U> > & q = * ptr->q;
     vector< vector< T_unsigned<int,hashgcd_U> > > & gcdv = * ptr->gcdv;
@@ -2372,11 +2372,13 @@ mpz_class smod(const mpz_class & a,int reduce){
     int nthreads = ptr->nthreads;
     // Eval p and q at xn=alpha
     if (dim2){
-      horner_back(pv,alpha1,*dim2palphaptr,modulo,-1,true);
+      if (!pvptr || !qvptr)
+	return 0;
+      horner_back(*pvptr,alpha1,*dim2palphaptr,modulo,-1,true);
       if ( int(dim2palphaptr->size())-1 != pdeg.front())
 	return 0;
       // convert(dim2palpha,varxn,palpha);
-      horner_back(qv,alpha1,*dim2qalphaptr,modulo,-1,true);
+      horner_back(*qvptr,alpha1,*dim2qalphaptr,modulo,-1,true);
       if ( int(dim2qalphaptr->size())-1 != qdeg.front())
 	return 0;
       // convert(dim2qalpha,varxn,qalpha);
@@ -2396,12 +2398,14 @@ mpz_class smod(const mpz_class & a,int reduce){
 	return 0;
     }
     if (dim2){
-      gcdsmallmodpoly(*dim2palphaptr,*dim2qalphaptr,modulo,dim2gcdv[vpos],compute_cof?&dim2pcofactorv[vpos]:0,(compute_cof && compute_qcofactor)?&dim2qcofactorv[vpos]:0);
-      mulmod(dim2gcdv[vpos],smod(hornermod(Delta,alpha1,modulo)*longlong(invmod(dim2gcdv[vpos].front(),modulo)),modulo),modulo);
-      if (compute_cof){
-	mulmod(dim2pcofactorv[vpos],smod(hornermod(lcoeffp,alpha1,modulo)*longlong(invmod(dim2pcofactorv[vpos].front(),modulo)),modulo),modulo);
-	if (compute_qcofactor){
-	  mulmod(dim2qcofactorv[vpos],smod(hornermod(lcoeffq,alpha1,modulo)*longlong(invmod(dim2qcofactorv[vpos].front(),modulo)),modulo),modulo);
+      if (!dim2gcdvptr)
+	return 0;
+      gcdsmallmodpoly(*dim2palphaptr,*dim2qalphaptr,modulo,(*dim2gcdvptr)[vpos],(compute_cof && dim2pcofactorvptr)?&(*dim2pcofactorvptr)[vpos]:0,(compute_cof && compute_qcofactor && dim2qcofactorvptr)?&(*dim2qcofactorvptr)[vpos]:0);
+      mulmod((*dim2gcdvptr)[vpos],smod(hornermod(Delta,alpha1,modulo)*longlong(invmod((*dim2gcdvptr)[vpos].front(),modulo)),modulo),modulo);
+      if (compute_cof && dim2pcofactorvptr){
+	mulmod((*dim2pcofactorvptr)[vpos],smod(hornermod(lcoeffp,alpha1,modulo)*longlong(invmod((*dim2pcofactorvptr)[vpos].front(),modulo)),modulo),modulo);
+	if (compute_qcofactor && dim2qcofactorvptr){
+	  mulmod((*dim2qcofactorvptr)[vpos],smod(hornermod(lcoeffq,alpha1,modulo)*longlong(invmod((*dim2qcofactorvptr)[vpos].front(),modulo)),modulo),modulo);
 	}
       }
     }
@@ -2411,13 +2415,9 @@ mpz_class smod(const mpz_class & a,int reduce){
       vector< T_unsigned<int,hashgcd_U> > & gq=qcofactorv[vpos];
       bool tmptestdiv;
       if (
-#ifdef POCKETCAS
-	  true
-#else
-	  &pv && &qv
-#endif
+	  pvptr && qvptr && dvptr && dpvptr && dim2gcdvptr && dim2pcofactorvptr && dim2qcofactorvptr
 	  ){
-	if (!mod_gcd(palpha,qalpha,modulo,g,gp,gq,vars_truncated,compute_cof,compute_qcofactor,tmptestdiv,pv,qv,dv,dpv,dim2gcdv,dim2pcofactorv,dim2qcofactorv,nthreads)){
+	if (!mod_gcd(palpha,qalpha,modulo,g,gp,gq,vars_truncated,compute_cof,compute_qcofactor,tmptestdiv,*pvptr,*qvptr,*dvptr,*dpvptr,*dim2gcdvptr,*dim2pcofactorvptr,*dim2qcofactorvptr,nthreads)){
 	  g.clear();
 	  return 0;
 	}

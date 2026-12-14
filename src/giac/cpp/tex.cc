@@ -486,7 +486,9 @@ namespace giac {
   static unsigned int utf8(wchar_t * wline,const char * line,unsigned int n){
     unsigned int i=0,j=0,c;
     for (;i<n;i++){
-      c=line[i];
+      c=(unsigned char)line[i];
+      if (!c)
+	break;
       if ( (c & 0xc0) == 0x80)
 	continue;
       if (c < 128){
@@ -495,6 +497,10 @@ namespace giac {
 	continue;
       }
       if ( (c & 0xe0) == 0xc0) {
+	if (i+1>=n || !line[i+1]){
+	  wline[j++]=0xfffd;
+	  break;
+	}
 	i++;
 	c = (c & 0x1f) << 6 | (line[i] & 0x3f);
 	wline[j]=c;
@@ -502,6 +508,10 @@ namespace giac {
 	continue;
       } 
       if ( (c & 0xf0) == 0xe0) {
+	if (i+2>=n || !line[i+1] || !line[i+2]){
+	  wline[j++]=0xfffd;
+	  break;
+	}
 	i++;
 	c = (c & 0x0f) << 6 | (line[i] & 0x3f);
 	i++;
@@ -510,9 +520,13 @@ namespace giac {
 	j++;
 	continue;
       } 
-      if ( (c & 0xf1) == 0xf0) {
+      if ( (c & 0xf8) == 0xf0) {
+	if (i+3>=n || !line[i+1] || !line[i+2] || !line[i+3]){
+	  wline[j++]=0xfffd;
+	  break;
+	}
 	i++;
-	c = (c & 0x0f) << 6 | (line[i] & 0x3f);
+	c = (c & 0x07) << 6 | (line[i] & 0x3f);
 	i++;
 	c = c << 6 | (line[i] & 0x3f);
 	i++;

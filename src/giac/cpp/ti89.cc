@@ -1677,6 +1677,8 @@ namespace giac {
       return complex_sort(a._VECTptr->front(),b._VECTptr->front(),contextptr);
     if (a==b)
       return false;
+    if (ctrl_c || interrupted)
+      return a.islesscomplexthan(b);
     if (a.type==_CPLX && b.type==_CPLX){
       if (*a._CPLXptr!=*b._CPLXptr)
 	return is_strictly_greater(*b._CPLXptr,*a._CPLXptr,contextptr);
@@ -2767,6 +2769,8 @@ namespace giac {
   define_unary_function_ptr5( at_Store ,alias_at_Store,&__Store,_QUOTE_ARGUMENTS,true);
 
   gen exact_double(double d,double eps){
+    if (!std::isfinite(d))
+      return undef;
     if (eps<1e-14)
       eps=1e-14;
     if (d<0)

@@ -2238,6 +2238,12 @@ namespace giac {
   }
 
   static vecteur proot(const vecteur & v,double & eps,int & rprec,bool ck_exact,GIAC_CONTEXT){
+    if (!v.empty() && is_exactly_zero(v.front())){
+      size_t lead=1;
+      while (lead<v.size() && is_exactly_zero(v[lead]))
+	++lead;
+      return proot(vecteur(v.begin()+lead,v.end()),eps,rprec,ck_exact,contextptr);
+    }
     int vsize=int(v.size());
     int deg=vsize-1;
     if (vsize<2)
@@ -2405,6 +2411,8 @@ namespace giac {
 #ifdef HAVE_LIBMPFR
     int nbits = 2*(rprec+vsize);
     vecteur v_accurate(accurate_evalf(v,nbits));
+    if (v_accurate.empty() || is_undef(v_accurate) || is_zero(v_accurate.front()))
+      return vecteur(0);
     v_accurate=divvecteur(v_accurate,v_accurate.front());
     // compute roots with companion matrix
     bool precis=true;
@@ -2880,10 +2888,10 @@ namespace giac {
     }
     for (unsigned i=0;i<w.size();++i){
       gen tmp=evalf(w[i],1,contextptr);
-      if (tmp.type>_REAL && tmp.type!=_FLOAT_ && tmp.type!=_CPLX)
+      if (is_undef(tmp) || is_inf(tmp) || (tmp.type==_DOUBLE_ && my_isnan(tmp._DOUBLE_val)) || (tmp.type>_REAL && tmp.type!=_FLOAT_ && tmp.type!=_CPLX))
 	return gensizeerr(contextptr);
     }
-    int rprec(int(digits*3.3));
+    int rprec(giacmax(14,int(digits*3.3)));
     return _sorta(proot(w,eps,rprec,contextptr),contextptr);
   }
   gen symb_proot(const gen & e) {
@@ -5478,7 +5486,7 @@ namespace giac {
     longlong * it1=&*(v1.begin()+cstart),*it1end=&*(v1.end()),*it2=&*(v2.begin()+cstart),*it3=&*(v3.begin()+cstart),*it4=&*(v4.begin()+cstart),*it1_;
     if (cend && cend>=cstart && cend<it1end-&v1.front())
       it1end=&*(v1.begin()+cend);
-    it1_=it1-4;
+    it1_=it1end-4;
     const longlong * jt=&*(w.begin()+cstart);
     for (;it1<=it1_;it1+=4,it2+=4,it3+=4,it4+=4,jt+=4){
       longlong tmp=*jt;
@@ -7281,6 +7289,8 @@ namespace giac {
   int mrref(const matrice & a, matrice & res, vecteur & pivots, gen & det,int l, int lmax, int c,int cmax,
 	    int fullreduction_,int dont_swap_below,bool convert_internal,int algorithm_,int rref_or_det_or_lu,
 	    GIAC_CONTEXT){
+    if (l<0 || c<0 || l>=lmax || c>=cmax)
+      return 0;
     if (rref_or_det_or_lu==-1){ /* det only */
       rref_or_det_or_lu=1;
       vector<int> p1;
@@ -7312,6 +7322,8 @@ namespace giac {
 	    int fullreduction_,int dont_swap_below,bool convert_internal,int algorithm_,int rref_or_det_or_lu,
 	    GIAC_CONTEXT){
     if (!ckmatrix(a))
+      return 0;
+    if (l<0 || c<0 || l>=lmax || c>=cmax || lmax>int(a.size()) || cmax>int(a.front()._VECTptr->size()))
       return 0;
     // check for a matrix with coefficients in an alg. extension of Q 
     int redtype=0;
@@ -10142,12 +10154,16 @@ namespace giac {
   }
 
   bool mrref(const matrice & a, matrice & res, vecteur & pivots, gen & det,GIAC_CONTEXT){
+    if (!ckmatrix(a))
+      return false;
     return mrref(a,res,pivots,det,0,int(a.size()),0,int(a.front()._VECTptr->size()),
 		 /* fullreduction */ 1,0,true,1,0,
 	  contextptr)!=0;
   }
 
   bool modrref(const matrice & a, matrice & res, vecteur & pivots, gen & det,const gen& modulo){
+    if (!ckmatrix(a))
+      return false;
     return modrref(a,res,pivots,det,0,int(a.size()),0,int(a.front()._VECTptr->size()),
 		   true /* full reduction */,0 /* dont_swap_below*/,modulo,true /*ckprime*/,0 /* rref */);
   }
@@ -11061,10 +11077,10 @@ namespace giac {
 	return false;
       vecteur v=*a_orig._VECTptr;
       int s=int(v.size());
-      if (s<=3 && v[0].is_symb_of_sommet(at_pnt)){
+      if (s>0 && s<=3 && v[0].is_symb_of_sommet(at_pnt)){
 	for (int i=0;i<s;++i){
 	  v[i]=remove_at_pnt(v[i]);
-	  if (v[i].subtype==_VECTOR__VECT && v[i]._VECTptr->size()==2)
+	  if (v[i].type==_VECT && v[i].subtype==_VECTOR__VECT && v[i]._VECTptr->size()==2)
 	    v[i]=v[i]._VECTptr->back()-v[i]._VECTptr->front();
 	  if (v[i].type!=_VECT){
 	    gen a,b;
@@ -11118,6 +11134,8 @@ namespace giac {
       return gensizeerr(contextptr);
     if (minor_det)
       return gensizeerr(gettext("minor_det option applies only to det"));
+    if (a.empty() || a.front().type!=_VECT)
+      return gensizeerr(contextptr);
     gen det;
     vecteur pivots;
     matrice res;
@@ -11945,6 +11963,8 @@ namespace giac {
   // assumes a is a square matrix, search smaller connected components
   bool is_blockmatrix(const matrice & a,vector<int> & p){
     int s=a.size();
+    if (s<2 || !is_squarematrix(a))
+      return false;
     vector<short int> connected(s);
     connected[0]=1;
     for (;;){
@@ -12033,6 +12053,8 @@ namespace giac {
   }
   
   bool minv(const matrice & a,matrice & res,bool convert_internal,int algorithm,GIAC_CONTEXT){
+    if (!is_squarematrix(a))
+      return false;
     vector<int> p1;
     if (is_blockmatrix(a,p1)){
       int s=a.size();
@@ -14013,6 +14035,18 @@ namespace giac {
 
   bool mod_pcar(vector< vector<int> > & N,int modulo,bool & krylov,vector<int> & res,GIAC_CONTEXT,bool compute_pmin,vector< vector<int> > & ttemp){
     int n=int(N.size());
+    if (n==0){
+      res.assign(1,1);
+      return true;
+    }
+    if (n==1){
+      if (N[0].empty())
+	return false;
+      res.resize(2);
+      res[0]=1;
+      res[1]=smod(-N[0][0],modulo);
+      return true;
+    }
     if (krylov){ // try Krylov pmin
 #if 1
       if (ttemp.size()!=n)
@@ -14066,7 +14100,7 @@ namespace giac {
       //           [N21 N22]] where N11 is rank*rank
       // where ttemp=K, P*K=L*U, L=[[L11,0],[L21,Id]] L11 rankxrank
       // find charpoly of N22-L21*L11^-1*N12
-      int rank=det?n:(ttemp[n-2][n-2]?n-1:0);
+      int rank=det?n:((n>=2 && ttemp[n-2][n-2])?n-1:0);
       if (
 	  // false 
 	  det || rank==n-1
@@ -14886,6 +14920,8 @@ namespace giac {
   // if jordan is false, errors for non diagonalizable matrices
   // if jordan is true, d is a matrix, not a vector
   bool egv(const matrice & m0,matrice & p,vecteur & d, GIAC_CONTEXT,bool jordan,bool rational_jordan_form,bool eigenvalues_only){
+    if (!is_squarematrix(m0))
+      return false;
     matrice m=m0;
     if (m.size()==1){
       p=vecteur(1,vecteur(1,1));
@@ -15209,17 +15245,19 @@ namespace giac {
 	polynome P(1);
 	poly12polynome(p_car,1,P,1);
 	res=ptr->polyfactor(P,f);
-	int extdeg=1;
-	for (int i=0;i<int(f.size());++i){
-	  extdeg=lcm(extdeg,f[i].fact.lexsorted_degree()).val;
-	}
-	if (extdeg>1){
-	  extdeg *= gfsize(fieldpmin);
-	  *logptr(contextptr) << "Creating splitting field extension GF(" << modulo << "," << extdeg << ")" << '\n';
-	  gen tmp=_galois_field(makesequence(modulo,extdeg),contextptr);
-	  tmp=tmp[plus_two];
-	  tmp=eval(tmp[2],1,contextptr); // field generator
-	  p_car=tmp*p_car;
+	if (!is_undef(res)){
+	  int extdeg=1;
+	  for (int i=0;i<int(f.size());++i){
+	    extdeg=lcm(extdeg,f[i].fact.lexsorted_degree()).val;
+	  }
+	  if (extdeg>1){
+	    extdeg *= gfsize(fieldpmin);
+	    *logptr(contextptr) << "Creating splitting field extension GF(" << modulo << "," << extdeg << ")" << '\n';
+	    gen tmp=_galois_field(makesequence(modulo,extdeg),contextptr);
+	    tmp=tmp[plus_two];
+	    tmp=eval(tmp[2],1,contextptr); // field generator
+	    p_car=tmp*p_car;
+	  }
 	}
       }
     }
@@ -15421,7 +15459,7 @@ namespace giac {
 	  p.push_back(eigenvector);
 	  if (jordan){
 	    vecteur vegv(taille,zero);
-	    if (total_char_found>taille)
+	    if (total_char_found>=taille)
 	      return false; // setsizeerr(gettext("Bug in egv/jordan"));
 	    vegv[total_char_found]=x;
 	    d.push_back(vegv);
@@ -15492,7 +15530,8 @@ namespace giac {
 	  matrice m_egv=mrref(mtran(*cur_m._VECTptr),contextptr);
 	  if (sym){
 	    // orthonormalize basis
-	    m_egv=gramschmidt(matrice(m_egv.begin(),m_egv.begin()+f_it->mult),false,contextptr);
+	    int m_n=giacmin(int(m_egv.size()),f_it->mult);
+	    m_egv=gramschmidt(matrice(m_egv.begin(),m_egv.begin()+m_n),false,contextptr);
 	  }
 	  // non zero rows of cur_m are eigenvectors
 	  const_iterateur m_it=m_egv.begin(),m_itend=m_egv.end();
@@ -16240,7 +16279,7 @@ namespace giac {
     matrice a(a0);
     bool modular=false;
     if (!ckmatrix(a)){ // activate non-square matrix (instead of is_squarematrix)
-      if (a.front().type==_VECT && !a.front()._VECTptr->empty() && (a.back()==at_irem || a.back()==at_ichinrem)){
+      if (!a.empty() && a.front().type==_VECT && !a.front()._VECTptr->empty() && (a.back()==at_irem || a.back()==at_ichinrem)){
 	modular=true;
 	a=*a.front()._VECTptr;
       }
@@ -18186,6 +18225,9 @@ namespace giac {
 	    gen a = A[i][j0];
 	    gen b = A[i0][j0];
 	    egcd(b,a,v,u,d,env);
+	    if (d==b || (!env && d==-b) || (env && is_strictly_greater(1,abs(smith_deg(b,env,contextptr)-smith_deg(d,env,contextptr),contextptr),contextptr))){
+	      d=b; v=1; u=0;
+	    }
 	    if (env && env->moduloon){
 	      modlinear_combination(v,U[i0],u,U[i],plus_one,B1,env,0,0);
 	      modlinear_combination(-a,U[i0],b,U[i],d,U[i],env,0,0);
@@ -18238,6 +18280,9 @@ namespace giac {
 	    gen a = A[i][i0];
 	    gen b = A[j0][i0];
 	    egcd(b,a,v,u,d,env);
+	    if (d==b || (!env && d==-b) || (env && is_strictly_greater(1,abs(smith_deg(b,env,contextptr)-smith_deg(d,env,contextptr),contextptr),contextptr))){
+	      d=b; v=1; u=0;
+	    }
 	    if (env && env->moduloon){
 	      modlinear_combination(v,V[j0],u,V[i],plus_one,B2,env,0,0);
 	      modlinear_combination(-a,V[j0],b,V[i],d,V[i],env,0,0);
@@ -18746,7 +18791,9 @@ namespace giac {
     if (cend<=cstart)
       cend=int(H.front().size());
     int c=cend-cstart;
-    v.resize(c);
+    v.resize(c>0?c:0);
+    if (c<=0)
+      return;
     for (int j=0;j<c;++j)
       v[j]=0;
     int j=jstart; // at least k
@@ -18826,10 +18873,12 @@ namespace giac {
   // not used except possibly for 1 reflector if P is initially identity
   void hessenberg_p_pass1(matrix_double & P,const vector<giac_double> & w,const vector<giac_double> & qprime,int j,int jend,int n,int deltarow=0,int deltacol=0){
     int qstart=0;
-    for (;qstart<n;++qstart){
+    for (;qstart<n && qstart<int(qprime.size());++qstart){
       if (qprime[qstart])
 	break;
     }
+    if (qstart>=n || qstart>=int(qprime.size()))
+      return;
     //qstart=0;
     for (;j<=jend-3;j+=3){
       const giac_double wj0=2*w[j], wj1=2*w[j+1], wj2=2*w[j+2];
@@ -20382,7 +20431,7 @@ namespace giac {
     // find eigenvalues l1 and l2 of last 2x2 matrix, they will be taken as shfits
     s=H[n2-2][n2-2]+H[n2-1][n2-1];
     p=H[n2-2][n2-2]*H[n2-1][n2-1]-H[n2-1][n2-2]*H[n2-2][n2-1];
-    if (s==int(s) && p==int(p))
+    if (s>=-2147483648.0 && s<=2147483647.0 && p>=-2147483648.0 && p<=2147483647.0 && s==int(s) && p==int(p))
       s=s*(1+(100*eps*giac_rand(context0)/rand_max2));
     // CERR << p << " " << s << " " << eps << '\n' << absdouble(H[n2-2][n2-2]) << " " << absdouble(H[n2-1][n2-1]) << '\n';
     if (p==s*s/4 || (absdouble(H[n2-2][n2-2])<eps &&absdouble(H[n2-1][n2-1])<eps) ){
