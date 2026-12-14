@@ -21,6 +21,7 @@
 
 #include "giacPCH.h"
 #include <chrono>
+#include <memory>
 #if (defined __x86_64__ || defined __amd64__) && !defined EMCC && !defined EMCC2 && !defined __EMSCRIPTEN__
 #include <immintrin.h>
 #endif
@@ -12911,6 +12912,24 @@ template<class tdeg_t,class modint_t,class modint_t2>
     }
   };
 
+  // plan of the deferred cofactors (zcof_expand_forward), learned at the learning
+  // prime of a multimodular computation: structural supports U[n][k] of the cofactors
+  // of the needed nodes (all the monomials of the products, zero or not: the support
+  // at any prime is included) and for each atom the positions in U[n][k] of the
+  // shifted terms of the source; the replays only multiply and add
+  template<class tdeg_t>
+  struct zcof_plan_t {
+    unsigned nleaves,nn,s;
+    vector<unsigned> atomstart,atomsrc; // derivation, checked at each prime
+    vector<tdeg_t> atomshift;
+    vector<unsigned> targets,lastuse;
+    vector<char> needed,istarget;
+    vector< vector< vector<tdeg_t> > > U;
+    vector< vector< vector<unsigned> > > dest;
+    size_t entries;
+    zcof_plan_t():nleaves(0),nn(0),s(0),entries(0){}
+  };
+
   template<class tdeg_t>
   struct zinfo_t {
     vector< vector<tdeg_t> > quo;
@@ -12926,6 +12945,7 @@ template<class tdeg_t,class modint_t,class modint_t2>
     ulonglong shapehash;
     double shapemem;
     bool shapeok;
+    std::shared_ptr< zcof_plan_t<tdeg_t> > cofplan; // deferred cofactors (first element only)
     zinfo_t():nonzero(0),Ksizes(0),shapehash(0),shapemem(0),shapeok(false){}
   };
 
@@ -18046,6 +18066,8 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
   };
 
   int zf4cof_select=1;
+  // cofactors: blocks of rows whose random combinations reduce to 0 are skipped (zf4cof)
+  bool gbasis_cof_combos=true;
   int zf4cof_backsubst=1;
   int zf4cof_halves=1;
   // learn (multimodular, first prime): records in *learn the rows that give the new
@@ -18245,6 +18267,32 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
     zcof_dense<modint_t> D; D.init(N);
     vector< vector< pair<unsigned,modint_t> > > K,Ktrack;
     vector<unsigned> Korig; // row of S
+    vector<int> pivotof(N,-1);
+    vector< vector< pair<unsigned,modint_t> > > E;
+    vector< vector<modint_t> > T;
+    vector<unsigned> Epiv,Erow;
+    unsigned nK=0;
+    vector<modint_t> t;
+    double t_red=0;
+    // random combinations (gbasis_cof_combos): the rows of S are taken by blocks of 32,
+    // a random combination of the rows of a block is reduced by the reducers and by the
+    // echelon E of the previous rows, if it reduces to 0 (t times) the rows of the block
+    // are skipped (they would reduce to 0), otherwise they are reduced one by one.
+    // Same result (E, T, new elements) except with probability <= nblocks/p^t
+    int cofcheck=0;
+    const unsigned cofbs=32;
+    if (gbasis_cof_combos && !replay && gbasis_combos_eps>0 && nS>=2*cofbs){
+      double nblocks=(nS+cofbs-1)/cofbs;
+      if (double(p)>1e15)
+        cofcheck=1;
+      else {
+        cofcheck=1;
+        for (double pr=nblocks/double(p);pr>gbasis_combos_eps && cofcheck<16;pr/=double(p))
+          ++cofcheck;
+        if (cofcheck>4) cofcheck=0;
+      }
+    }
+    if (!cofcheck){
     for (unsigned i=0;i<nS;++i){
       if (S[i].coord.empty()) continue;
       if (zf4cof_halves || replay){
@@ -18283,14 +18331,10 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
       Ktrack.push_back(tr);
       Korig.push_back(i);
     }
-    double t_red=CLOCK();
+    t_red=CLOCK();
     // echelon form of K with the transformation matrix T (rows of T: combinations of rows of K)
-    unsigned nK=unsigned(K.size());
-    vector<int> pivotof(N,-1);
-    vector< vector< pair<unsigned,modint_t> > > E;
-    vector< vector<modint_t> > T;
-    vector<unsigned> Epiv,Erow;
-    vector<modint_t> t(nK);
+    nK=unsigned(K.size());
+    t.resize(nK);
     for (unsigned r=0;r<nK;++r){
       std::fill(t.begin(),t.end(),modint_t(0));
       t[r]=1;
@@ -18327,6 +18371,143 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
       Epiv.push_back(row.front().first);
       E.push_back(row);
       T.push_back(t);
+    }
+    }
+    else {
+      ulonglong state=0x9e3779b97f4a7c15ULL;
+      size_t nskipped=0,nblocks0=0;
+      t.assign(nS,modint_t(0));
+      for (unsigned b0=0;b0<nS;b0+=cofbs){
+        unsigned b1=giacmin(b0+cofbs,nS);
+        vector<unsigned> idx;
+        for (unsigned i=b0;i<b1;++i){
+          if (S[i].coord.empty()) continue;
+          if (zf4cof_halves){
+            int cc=Sit[i][0]->second;
+            if (cc<0) return -1;
+            int ra=Rred[cc];
+            if (ra>=0 && atomg[ra]==halfg[i] && atomshift[ra]==halfshift[i])
+              continue;
+          }
+          idx.push_back(i);
+        }
+        if (idx.empty()) continue;
+        if (idx.size()>=2){
+          bool zero=true;
+          for (int check=0;zero && check<cofcheck;++check){
+            unsigned first=N;
+            for (size_t l=0;l<idx.size();++l){
+              unsigned i=idx[l];
+              state ^= state<<13; state ^= state>>7; state ^= state<<17;
+              modint_t lam=modint_t(1+state%ulonglong(p-1));
+              for (size_t k=0;k<S[i].coord.size();++k){
+                int cc=Sit[i][k]->second;
+                if (cc<0) return -1;
+                D.axpy(cc,lam,zcof_pos(S[i].coord[k].g,p),p);
+                if (unsigned(cc)<first) first=cc;
+              }
+            }
+            for (unsigned col=D.next(first);col<N;col=D.next(col+1)){
+              modint_t x=D.take(col);
+              if (x==0 || !zero) continue; // !zero: clear D
+              if (Rred[col]>=0){
+                modint_t mq=modint_t(p-zcof_mul(x,redinv[col],p));
+                const vector< pair<unsigned,modint_t> > & rr=redrow[col];
+                for (size_t k=1;k<rr.size();++k)
+                  D.axpy(rr[k].first,mq,rr[k].second,p);
+                continue;
+              }
+              if (pivotof[col]>=0){
+                modint_t mq=modint_t(p-x);
+                const vector< pair<unsigned,modint_t> > & er=E[pivotof[col]];
+                for (size_t k=1;k<er.size();++k)
+                  D.axpy(er[k].first,mq,er[k].second,p);
+                continue;
+              }
+              zero=false;
+            }
+          }
+          ++nblocks0;
+          if (zero){
+            nskipped+=idx.size();
+            continue;
+          }
+        }
+        for (size_t l=0;l<idx.size();++l){
+          unsigned i=idx[l];
+          // sparse reduction of row i by the reducers
+          unsigned first=N;
+          for (size_t k=0;k<S[i].coord.size();++k){
+            int cc=Sit[i][k]->second;
+            if (cc<0) return -1;
+            D.set(cc,zcof_pos(S[i].coord[k].g,p));
+            if (unsigned(cc)<first) first=cc;
+          }
+          vector< pair<unsigned,modint_t> > tr(track[i]);
+          vector< pair<unsigned,modint_t> > row;
+          for (unsigned col=D.next(first);col<N;col=D.next(col+1)){
+            modint_t x=D.take(col);
+            if (x==0) continue;
+            if (Rred[col]<0){
+              row.push_back(pair<unsigned,modint_t>(col,x));
+              continue;
+            }
+            modint_t q=zcof_mul(x,redinv[col],p);
+            modint_t mq=modint_t(p-q);
+            const vector< pair<unsigned,modint_t> > & rr=redrow[col];
+            for (size_t k=1;k<rr.size();++k)
+              D.axpy(rr[k].first,mq,rr[k].second,p);
+            tr.push_back(pair<unsigned,modint_t>(unsigned(Rred[col]),mq));
+          }
+          if (row.empty()) continue;
+          unsigned r=unsigned(K.size());
+          K.push_back(row);
+          Ktrack.push_back(tr);
+          Korig.push_back(i);
+          // echelon form with the transformation matrix (rows 0..r of K)
+          for (unsigned k=0;k<=r;++k) t[k]=0;
+          t[r]=1;
+          unsigned kfirst=K[r].front().first;
+          for (size_t k=0;k<K[r].size();++k)
+            D.set(K[r][k].first,K[r][k].second);
+          vector< pair<unsigned,modint_t> > erow;
+          for (unsigned col=D.next(kfirst);col<N;col=D.next(col+1)){
+            modint_t x=D.take(col);
+            if (x==0) continue;
+            if (pivotof[col]<0){
+              erow.push_back(pair<unsigned,modint_t>(col,x));
+              continue;
+            }
+            int e=pivotof[col];
+            modint_t mq=modint_t(p-x);
+            const vector< pair<unsigned,modint_t> > & er=E[e];
+            for (size_t k=1;k<er.size();++k)
+              D.axpy(er[k].first,mq,er[k].second,p);
+            const vector<modint_t> & te=T[e];
+            for (unsigned k=0;k<te.size();++k){
+              if (te[k]) zcof_axpy(t[k],mq,te[k],p);
+            }
+          }
+          if (erow.empty()) continue; // linear combination reducing to 0
+          modint_t inv=zcof_pos(invmod(erow.front().second,p),p);
+          for (size_t k=0;k<erow.size();++k)
+            erow[k].second=zcof_mul(erow[k].second,inv,p);
+          for (unsigned k=0;k<=r;++k){
+            if (t[k]) t[k]=zcof_mul(t[k],inv,p);
+          }
+          pivotof[erow.front().first]=int(E.size());
+          Erow.push_back(r);
+          Epiv.push_back(erow.front().first);
+          E.push_back(erow);
+          T.push_back(vector<modint_t>(t.begin(),t.begin()+r+1));
+        }
+      }
+      nK=unsigned(K.size());
+      for (unsigned e=0;e<T.size();++e)
+        T[e].resize(nK,modint_t(0));
+      t_red=CLOCK();
+      if (debug_infolevel>1)
+        CERR << clock_realtime() << " zf4cof random combinations: " << nskipped << " rows skipped in " << nblocks0 << " blocks (" << cofcheck << " checks)" << '\n';
     }
     // back substitution: rows with the largest pivots first
     unsigned nE=unsigned(E.size());
@@ -18596,6 +18777,208 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
       else out[j]=C[t];
     }
   }
+
+#ifdef GBASIS_LLPRIMES
+  bool gbasis_cof_plan=true; // learned plan for the deferred cofactors (multimodular)
+  double gbasis_cof_plan_max=4e8; // max number of entries of the plan
+  template<class tdeg_t>
+  struct zcof_plan_stream {
+    unsigned l; // atom
+    size_t j; // position in the source support
+    tdeg_t v; // current monomial
+  };
+  template<class tdeg_t>
+  struct zcof_plan_less {
+    const vector< zcof_plan_stream<tdeg_t> > * S;
+    order_t o;
+    bool operator()(int a,int b) const { return tdeg_t_strictly_greater((*S)[b].v,(*S)[a].v,o); }
+  };
+  // learning: structural supports and positions
+  template<class tdeg_t,class modint_t>
+  bool zcof_plan_build(const vector< vector< zcof_atom<tdeg_t,modint_t> > > & deriv,unsigned nleaves,const vector< vectpolymod<tdeg_t,modint_t> > & leafcoeffs,const vector<unsigned> & targets,order_t order,int dim,unsigned s,zcof_plan_t<tdeg_t> & P){
+    unsigned nn=nleaves+unsigned(deriv.size());
+    P.nleaves=nleaves; P.nn=nn; P.s=s; P.targets=targets; P.entries=0;
+    P.needed.assign(nn,0);
+    for (size_t j=0;j<targets.size();++j) P.needed[targets[j]]=1;
+    for (int n=int(nn)-1;n>=int(nleaves);--n){
+      if (!P.needed[n]) continue;
+      const vector< zcof_atom<tdeg_t,modint_t> > & d=deriv[n-nleaves];
+      for (size_t l=0;l<d.size();++l) P.needed[d[l].src]=1;
+    }
+    P.lastuse.assign(nn,0);
+    for (unsigned n=nleaves;n<nn;++n){
+      if (!P.needed[n]) continue;
+      const vector< zcof_atom<tdeg_t,modint_t> > & d=deriv[n-nleaves];
+      for (size_t l=0;l<d.size();++l) P.lastuse[d[l].src]=n;
+    }
+    P.istarget.assign(nn,0);
+    for (size_t j=0;j<targets.size();++j) P.istarget[targets[j]]=1;
+    P.atomstart.assign(deriv.size()+1,0);
+    P.atomsrc.clear(); P.atomshift.clear();
+    for (size_t n=0;n<deriv.size();++n){
+      P.atomstart[n+1]=P.atomstart[n]+unsigned(deriv[n].size());
+      for (size_t l=0;l<deriv[n].size();++l){
+        P.atomsrc.push_back(deriv[n][l].src);
+        P.atomshift.push_back(deriv[n][l].shift);
+      }
+    }
+    P.U.assign(nn,vector< vector<tdeg_t> >());
+    P.dest.assign(nn,vector< vector<unsigned> >());
+    for (unsigned n=0;n<nleaves && n<nn;++n){
+      if (!P.needed[n]) continue;
+      P.U[n].resize(s);
+      for (unsigned k=0;k<s;++k){
+        const polymod<tdeg_t,modint_t> & C=leafcoeffs[n][k];
+        for (size_t j=0;j<C.coord.size();++j)
+          P.U[n][k].push_back(C.coord[j].u);
+      }
+    }
+    vector< zcof_plan_stream<tdeg_t> > S;
+    vector<int> H;
+    vector<size_t> off;
+    for (unsigned n=nleaves;n<nn;++n){
+      if (!P.needed[n]) continue;
+      const vector< zcof_atom<tdeg_t,modint_t> > & d=deriv[n-nleaves];
+      P.U[n].resize(s);
+      P.dest[n].resize(s);
+      for (unsigned k=0;k<s;++k){
+        S.clear(); H.clear(); off.assign(d.size(),0);
+        size_t tot=0;
+        for (size_t l=0;l<d.size();++l){
+          const vector<tdeg_t> & w=P.U[d[l].src][k];
+          off[l]=tot;
+          if (w.empty()) continue;
+          tot+=w.size();
+          zcof_plan_stream<tdeg_t> st; st.l=unsigned(l); st.j=0;
+          add(w[0],d[l].shift,st.v,dim);
+          S.push_back(st);
+        }
+        P.entries+=tot;
+        if (P.entries>gbasis_cof_plan_max)
+          return false;
+        vector<unsigned> & D=P.dest[n][k];
+        D.resize(tot);
+        vector<tdeg_t> & u=P.U[n][k];
+        if (S.empty()) continue;
+        zcof_plan_less<tdeg_t> cmp; cmp.S=&S; cmp.o=order;
+        for (size_t i=0;i<S.size();++i) H.push_back(int(i));
+        make_heap(H.begin(),H.end(),cmp);
+        while (!H.empty()){
+          zcof_plan_stream<tdeg_t> & top=S[H.front()];
+          tdeg_t v=top.v;
+          unsigned pos=unsigned(u.size());
+          u.push_back(v);
+          while (!H.empty() && S[H.front()].v==v){
+            int i=H.front();
+            pop_heap(H.begin(),H.end(),cmp);
+            H.pop_back();
+            zcof_plan_stream<tdeg_t> & st=S[i];
+            D[off[st.l]+st.j]=pos;
+            ++st.j;
+            const vector<tdeg_t> & w=P.U[d[st.l].src][k];
+            if (st.j<w.size()){
+              add(w[st.j],d[st.l].shift,st.v,dim);
+              H.push_back(i);
+              push_heap(H.begin(),H.end(),cmp);
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+  // 4 primes at once (AVX2): no deferred cofactors (zcof_supported), never used
+  template<class tdeg_t>
+  bool zcof_plan_eval(const zcof_plan_t<tdeg_t> & P,const vector< vector< zcof_atom<tdeg_t,mod4int> > > & deriv,unsigned nleaves,const vector< vectpolymod<tdeg_t,mod4int> > & leafcoeffs,const vector<unsigned> & targets,mod4int p,order_t order,int dim,unsigned s,vector< vectpolymod<tdeg_t,mod4int> > & out){
+    return false;
+  }
+  // replay: cofactors of the targets with the plan, false if the derivation or the
+  // supports of the leaves do not match the plan (then use zcof_expand_forward)
+  template<class tdeg_t,class modint_t>
+  bool zcof_plan_eval(const zcof_plan_t<tdeg_t> & P,const vector< vector< zcof_atom<tdeg_t,modint_t> > > & deriv,unsigned nleaves,const vector< vectpolymod<tdeg_t,modint_t> > & leafcoeffs,const vector<unsigned> & targets,modint_t p,order_t order,int dim,unsigned s,vector< vectpolymod<tdeg_t,modint_t> > & out){
+    unsigned nn=nleaves+unsigned(deriv.size());
+    if (nn!=P.nn || nleaves!=P.nleaves || s!=P.s || targets!=P.targets)
+      return false;
+    for (size_t n=0;n<deriv.size();++n){
+      if (P.atomstart[n+1]-P.atomstart[n]!=deriv[n].size())
+        return false;
+      const unsigned * src=&P.atomsrc[0]+P.atomstart[n];
+      const tdeg_t * sh=&P.atomshift[0]+P.atomstart[n];
+      for (size_t l=0;l<deriv[n].size();++l){
+        if (src[l]!=deriv[n][l].src || !(sh[l]==deriv[n][l].shift))
+          return false;
+      }
+    }
+    vector< vector< vector<modint_t> > > V(nn);
+    for (unsigned n=0;n<nleaves && n<nn;++n){
+      if (!P.needed[n]) continue;
+      V[n].resize(s);
+      for (unsigned k=0;k<s;++k){
+        const polymod<tdeg_t,modint_t> & C=leafcoeffs[n][k];
+        const vector<tdeg_t> & u=P.U[n][k];
+        vector<modint_t> & v=V[n][k];
+        v.assign(u.size(),modint_t(0));
+        size_t i=0;
+        for (size_t j=0;j<C.coord.size();++j){
+          while (i<u.size() && !(u[i]==C.coord[j].u)) ++i;
+          if (i==u.size())
+            return false; // support of the leaf not included
+          v[i]=zcof_pos(C.coord[j].g,p);
+        }
+      }
+    }
+    vector<int128_t> acc;
+    for (unsigned n=nleaves;n<nn;++n){
+      if (!P.needed[n]) continue;
+      const vector< zcof_atom<tdeg_t,modint_t> > & d=deriv[n-nleaves];
+      V[n].resize(s);
+      for (unsigned k=0;k<s;++k){
+        const vector<unsigned> & D=P.dest[n][k];
+        size_t un=P.U[n][k].size();
+        acc.assign(un,0);
+        const unsigned * dp=D.empty()?0:&D[0];
+        for (size_t l=0;l<d.size();++l){
+          const vector<modint_t> & q=V[d[l].src][k];
+          if (q.empty()) continue;
+          int128_t c=zcof_pos(d[l].c,p);
+          const modint_t * qp=&q[0],* qend=qp+q.size();
+          for (;qp!=qend;++qp,++dp){
+            if (*qp)
+              acc[*dp] += c*(*qp);
+          }
+        }
+        vector<modint_t> & v=V[n][k];
+        v.resize(un);
+        for (size_t i=0;i<un;++i)
+          v[i]=acc[i]?modint_t(ll_mod128(acc[i],longlong(p))):modint_t(0);
+      }
+      for (size_t l=0;l<d.size();++l){
+        unsigned src=d[l].src;
+        if (src>=nleaves && P.lastuse[src]==n && !P.istarget[src]){
+          vector< vector<modint_t> > clearer; V[src].swap(clearer);
+        }
+      }
+    }
+    out.resize(targets.size());
+    for (size_t j=0;j<targets.size();++j){
+      unsigned t=targets[j];
+      if (t<nleaves){ out[j]=leafcoeffs[t]; continue; }
+      vectpolymod<tdeg_t,modint_t> & o=out[j];
+      o.resize(s);
+      for (unsigned k=0;k<s;++k){
+        o[k].order=order; o[k].dim=dim; o[k].coord.clear();
+        const vector<tdeg_t> & u=P.U[t][k];
+        const vector<modint_t> & v=V[t][k];
+        for (size_t i=0;i<u.size();++i){
+          if (v[i])
+            o[k].coord.push_back(T_unsigned<modint_t,tdeg_t>(v[i],u[i]));
+        }
+      }
+    }
+    return true;
+  }
+#endif
+
 
   // derivation of an element reduced by reducesmallmod (steps oGi,oc,odu, scale osc)
   // rem=osc*(rem-sum oc*x^odu*res[oGi]): new node
@@ -19756,7 +20139,26 @@ Let {f1, ..., fr} be a set of polynomials. The Gebauer-Moller Criteria are as fo
         vector<unsigned> targets(G.size());
         for (unsigned j=0;j<G.size();++j) targets[j]=cofnode[G[j]];
         vector< vectpolymod<tdeg_t,modint_t> > outv;
-        zcof_expand_forward(cofderiv,cofnleaves,leaves,targets,env,order,dim,s,outv);
+        bool planned=false;
+#ifdef GBASIS_LLPRIMES
+        // multimodular: plan learned at the learning prime, used by the replays
+        if (multimodular && gbasis_cof_plan && !f4buchberger_info.empty()){
+          std::shared_ptr< zcof_plan_t<tdeg_t> > & pl=f4buchberger_info.front().cofplan;
+          if (learning && !pl){
+            std::shared_ptr< zcof_plan_t<tdeg_t> > np(new zcof_plan_t<tdeg_t>);
+            if (zcof_plan_build(cofderiv,cofnleaves,leaves,targets,order,dim,s,*np))
+              pl=np;
+            if (debug_infolevel>1)
+              CERR << clock_realtime() << " deferred cofactors plan " << (pl?"built, ":"not built, ") << np->entries << " entries" << '\n';
+          }
+          if (pl)
+            planned=zcof_plan_eval(*pl,cofderiv,cofnleaves,leaves,targets,env,order,dim,s,outv);
+          if (debug_infolevel>1 && pl && !planned)
+            CERR << "deferred cofactors plan not applicable" << '\n';
+        }
+#endif
+        if (!planned)
+          zcof_expand_forward(cofderiv,cofnleaves,leaves,targets,env,order,dim,s,outv);
         for (unsigned j=0;j<G.size();++j)
           (*coeffsmodptr)[G[j]].swap(outv[j]);
       }
@@ -21109,9 +21511,11 @@ void G_idn(vector<unsigned> & G,size_t s){
 	  }
 	  //egcd_pade(x2n,V,S,A,B,&env);
 	  if (debug_infolevel) CERR << clock_realtime() << " Hankel after Pade degrees " << S << "," << A.size() << "," << B.size() << "\n" ;
-	  if (rur_quick_noncyclic && int(B.size())<S+1){
-	    // the sequence has a recurrence of degree <S: s is not cyclic
-	    // (the general case is handled by rur_general)
+	  if (rur_quick_noncyclic && int(B.size())<S+1 && int(A.size())<S){
+	    // the sequence has a recurrence of degree max(deg(B),deg(A)+1)<S: s is not
+	    // cyclic (the general case is handled by rur_general). B is the reversed
+	    // denominator: deg(B)<S also happens when the minimal polynomial vanishes
+	    // at 0, then deg(A)=S-1 and s may be cyclic
 	    m=B; reverse(m.begin(),m.end()); m=trim(m,0);
 	    return true;
 	  }
