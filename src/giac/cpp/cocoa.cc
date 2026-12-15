@@ -11974,6 +11974,27 @@ template<class tdeg_t,class modint_t,class modint_t2>
     return in_fracmod_mqrr(p,num,T,d,d1,u,u1,q,r,tmp,num,den);
   }
 
+  // skip test before a full chain reconstruction: the coefficient that failed
+  // last time and a few coefficients after it must be reconstructible with the
+  // denominator chain of the failure (a later coefficient often needs more primes,
+  // e.g. the minimal polynomial of a rur: without these probes the full
+  // reconstruction is done at each new prime)
+  template<class tdeg_t>
+  static bool fracmod_chain_probe(const poly8<tdeg_t> & V,int fi,const gen & p,const gen & L,mpz_t & d,mpz_t & d1,mpz_t &u,mpz_t & u1,mpz_t & q,mpz_t & r,mpz_t & tmp){
+    int s=int(V.coord.size());
+    if (!fracmod_chain_coeff(V.coord[fi].g,p,L,d,d1,u,u1,q,r,tmp))
+      return false;
+    int n=s-1-fi;
+    int idx[]={fi+n/4,fi+n/2,fi+(3*n)/4,s-1};
+    for (int k=0;k<4;++k){
+      if (idx[k]<=fi || (k && idx[k]==idx[k-1]))
+        continue;
+      if (!fracmod_chain_coeff(V.coord[idx[k]].g,p,L,d,d1,u,u1,q,r,tmp))
+        return false;
+    }
+    return true;
+  }
+
   template<class tdeg_t,class modint_t>
   int fracmod(const poly8<tdeg_t> &P,const gen & p,
 	       mpz_t & d,mpz_t & d1,mpz_t & absd1,mpz_t &u,mpz_t & u1,mpz_t & ur,mpz_t & q,mpz_t & r,mpz_t &sqrtm,mpz_t & tmp,
@@ -22397,21 +22418,19 @@ void G_idn(vector<unsigned> & G,size_t s){
 
   // test the linear form s: 1 cyclic (m,M from rur_minpoly), 2 separating (fbar,coords),
   // 0 not separating (failj), -1 error
-  // rur_general first: its Krylov sequence stops at the degree of the minimal polynomial
-  // of s, cheaper than the Hankel sequence of rur_minpoly when s is not separating
+  // rur_minpoly first (Hankel sequence + half-gcd, cheap): in the frequent cyclic
+  // case s is separating if its minimal polynomial has maximal degree.
+  // Otherwise rur_general (its Krylov sequence stops at the degree of the minimal
+  // polynomial, but each step is an elimination, much more expensive for large
+  // quotients, e.g. noon7: 37s instead of 0.7s)
   template<class tdeg_t>
   int rur_try_form(vectpolymod<tdeg_t,modint> & gbmod,polymod<tdeg_t,modint> & lm,int p,polymod<tdeg_t,modint> & s,vecteur & m,matrice & M,int & failj,modpoly & fbar,vector<modpoly> & coords){
     int S=int(lm.coord.size());
-    int r=rur_general<tdeg_t,modint,modint2>(gbmod,lm,s,p,failj,fbar,coords,0,true);
-    if (r==1) return 2;
-    if (r==0) return 0;
-    if (r<0) return -1;
-    // cyclic
     if (!rur_minpoly<tdeg_t,modint,modint2>(gbmod,lm,s,p,m,M))
       return -1;
     if (int(m.size())==S+1)
-      return 1;
-    r=rur_general<tdeg_t,modint,modint2>(gbmod,lm,s,p,failj,fbar,coords);
+      return 1; // cyclic
+    int r=rur_general<tdeg_t,modint,modint2>(gbmod,lm,s,p,failj,fbar,coords);
     if (r==1) return 2;
     return r<0?-1:0;
   }
@@ -23483,6 +23502,19 @@ void G_idn(vector<unsigned> & G,size_t s){
   }
 
   inline int getint(qmodint p, int pos){ return p.tab[pos]; }
+  // 31 bits primes one at a time (rur with threads)
+  modint prevprime_qmodint(modint & p,const gen & llcm){
+    for (;;){
+      p=prevprime(p-1).val;
+      if (!is_zero(llcm % p))
+	break;
+    }
+    return p;
+  }
+  inline int getint(modint p, int pos){ return p; }
+  template<class tdeg_t> void copy(const polymod<tdeg_t,modint> & src, polymod<tdeg_t,modint> & target){
+    target=src;
+  }
 
 #else // GBASIS_4PRIMES
 
@@ -23582,8 +23614,8 @@ void G_idn(vector<unsigned> & G,size_t s){
       (*T->failidx)[k]=-1;
       if (T->reconskip){
         int fi=(*T->recon_fail)[jpos];
-        if (fi>=0 && fi<int(Vj.coord.size()) && (*T->recon_pbits)[jpos]<T->pbitscur && T->primecount-(*T->recon_fullat)[jpos]<1+T->primecount/16){
-          if (!fracmod_chain_coeff(Vj.coord[fi].g,P,(*T->recon_failL)[jpos],zd,zd1,zu,zu1,zq,zr,ztmp))
+        if (fi>=0 && fi<int(Vj.coord.size()) && (*T->recon_pbits)[jpos]<T->pbitscur && T->primecount-(*T->recon_fullat)[jpos]<1+T->primecount/4){
+          if (!fracmod_chain_probe(Vj,fi,P,(*T->recon_failL)[jpos],zd,zd1,zu,zu1,zq,zr,ztmp))
             chkfrac=2;
         }
       }
@@ -24521,9 +24553,9 @@ void G_idn(vector<unsigned> & G,size_t s){
 #endif
             if (reconskip){
               int fi=recon_fail[jpos];
-              if (fi>=0 && fi<int(V[i][jpos].coord.size()) && recon_pbits[jpos]<pbitscur && primecount-recon_fullat[jpos]<1+primecount/16){
+              if (fi>=0 && fi<int(V[i][jpos].coord.size()) && recon_pbits[jpos]<pbitscur && primecount-recon_fullat[jpos]<1+primecount/4){
                 // test the coefficient that failed first
-                if (!fracmod_chain_coeff(V[i][jpos].coord[fi].g,P[i],recon_failL[jpos],zd,zd1,zu,zu1,zq,zr,ztmp))
+                if (!fracmod_chain_probe(V[i][jpos],fi,P[i],recon_failL[jpos],zd,zd1,zu,zu1,zq,zr,ztmp))
                   chkfrac=2;
               }
             }
@@ -25067,6 +25099,13 @@ void G_idn(vector<unsigned> & G,size_t s){
 #endif
     if (gbasis_llprimes && llenv && !rur && zdata && !cofactors)
       return mod_gbasis<tdeg_t,longlong,int128_t>(res,modularcheck,zdata,rur,contextptr,gbasis_param,coeffsmodptr);
+#endif
+#ifdef GBASIS_4PRIMES
+    // rur: the modular rur is computed in the threads for 31 bits primes only
+    // (rur_compute is not implemented for 4 primes at once, it would be
+    // computed sequentially in the main thread)
+    if (rur && threads_allowed && threads>1)
+      return mod_gbasis<tdeg_t,modint,modint2>(res,modularcheck,zdata,rur,contextptr,gbasis_param,coeffsmodptr);
 #endif
     return mod_gbasis<tdeg_t,qmodint,qmodint2>(res,modularcheck,zdata,rur,contextptr,gbasis_param,coeffsmodptr);
   }

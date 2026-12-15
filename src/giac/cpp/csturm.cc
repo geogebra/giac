@@ -1647,26 +1647,30 @@ namespace giac {
     vector<short int> clsign;
     if (!compute_lnabsmantexpo(cl,cllnabsmant,clexpo,clsign,contextptr))
       return gensizeerr(contextptr);
-    gen tempmax=minus_inf;
+    // doubles, not gen: VAS runs in 2 threads and plus_inf/minus_inf are shared
+    // gen (non atomic reference counts)
+    double tempmax=-HUGE_VAL;
     vector<int> timesused(k+1,1);
     for (int m=k-1;m>=1;--m){
       if (clsign[m-1]==-1){ // is_strictly_positive(-cl[m-1],contextptr)
-	gen tempmin=plus_inf;
+	double tempmin=HUGE_VAL;
 	for (int n=k;n>m;--n){
 	  if (clsign[n-1]==1){ // is_strictly_positive(cl[n-1],contextptr)
-	    gen temp= (cllnabsmant[m-1]-cllnabsmant[n-1] + (clexpo[m-1]-clexpo[n-1]+timesused[n-1])*M_LN2)/(n-m);// LMQ_evalf(cl[m-1],cl[n-1],timesused[n-1],n-m,contextptr);
+	    double temp= (cllnabsmant[m-1]-cllnabsmant[n-1] + (clexpo[m-1]-clexpo[n-1]+timesused[n-1])*M_LN2)/(n-m);// LMQ_evalf(cl[m-1],cl[n-1],timesused[n-1],n-m,contextptr);
 	    // gen temp=pow(-cl[m-1]/cl[n-1]*pow(plus_two,timesused[n-1]),inv(n-m,contextptr),contextptr);
 	    // temp=evalf(temp,1,contextptr);
 	    ++timesused[n-1];
-	    if (is_strictly_greater(tempmin,temp,contextptr))
+	    if (tempmin>temp)
 	      tempmin=temp;
 	  }
 	}
-	if (is_strictly_greater(tempmin,tempmax,contextptr))
+	if (tempmin>tempmax)
 	  tempmax=tempmin;
       }
     }
-    return _ceil(65*exp(tempmax,contextptr)/64,contextptr); // small margin
+    if (tempmax==-HUGE_VAL)
+      return 0; // exp(-inf)
+    return _ceil(65*exp(gen(tempmax),contextptr)/64,contextptr); // small margin
   }
 
   gen _posubLMQ(const gen & g,GIAC_CONTEXT){
@@ -1701,27 +1705,32 @@ namespace giac {
     vector<short int> clsign;
     if (!compute_lnabsmantexpo(cl,cllnabsmant,clexpo,clsign,contextptr))
       return gensizeerr(contextptr);
-    gen tempmax=symbolic(at_neg,_IDNT_infinity());
+    // doubles, not gen: VAS runs in 2 threads and infinity is a shared gen
+    // (non atomic reference counts)
+    double tmax=-HUGE_VAL;
     vector<int> timesused(k,1);
     for (int m=1;m<k;++m){
       if (clsign[m]==-1){ // is_strictly_positive(-cl[m],contextptr)
-	gen tempmin=symbolic(at_plus,_IDNT_infinity());
+	double tempmin=HUGE_VAL;
 	for (int n=0;n<m;++n){
 	  if (clsign[n]==1){ // is_strictly_positive(cl[n],contextptr)
 	    // gen temp=pow(-cl[m]/cl[n]*pow(plus_two,timesused[n]),inv(m-n,contextptr),contextptr);
 	    // temp=evalf(temp,1,contextptr);
-	    gen temp= (cllnabsmant[m]-cllnabsmant[n] + (clexpo[m]-clexpo[n]+timesused[n])*M_LN2)/(m-n);// LMQ_evalf(cl[m],cl[n],timesused[n],m-n,contextptr);
+	    double temp= (cllnabsmant[m]-cllnabsmant[n] + (clexpo[m]-clexpo[n]+timesused[n])*M_LN2)/(m-n);// LMQ_evalf(cl[m],cl[n],timesused[n],m-n,contextptr);
 	    ++timesused[n];
-	    if (is_strictly_greater(tempmin,temp,contextptr))
+	    if (tempmin>temp)
 	      tempmin=temp;
 	  }
 	}
-	if (is_strictly_greater(tempmin,tempmax,contextptr))
-	  tempmax=tempmin;
+	if (tempmin>tmax)
+	  tmax=tempmin;
       }
     }
-    tempmax=tempmax/M_LN2;
-    tempmax=-_ceil(tempmax,contextptr);
+    if (tmax==-HUGE_VAL){
+      res=1<<31;
+      return plus_inf;
+    }
+    gen tempmax=-_ceil(gen(tmax/M_LN2),contextptr);
     if (tempmax.type==_INT_)
       res=tempmax.val;
     else
