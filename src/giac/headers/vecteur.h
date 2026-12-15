@@ -346,6 +346,11 @@ namespace giac {
   vecteur fracmod(const vecteur & v,const gen & modulo,gen * den=0,int prealloc=128);
   gen modproduct(const vecteur & v, const gen & modulo);
   matrice mrref(const matrice & a,GIAC_CONTEXT);
+  // the count of float pivot decisions the rounding made, and the warning when it moved since `before`
+  unsigned float_pivot_rounding_count();
+  void float_pivot_rounding_warn(unsigned before,GIAC_CONTEXT);
+  // the count of float pivots a row reduction lost to the rounding (minv and _linsolve read it)
+  unsigned float_pivot_lost_count();
   gen _rref(const gen & a,GIAC_CONTEXT); // first non 0 elem in row is 1
   extern const unary_function_ptr * const  at_rref ;
   void add_identity(matrice & arref);

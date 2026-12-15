@@ -1076,8 +1076,8 @@ namespace giac {
       if (has_evalf(b,b1,1,contextptr) && b.type!=b1.type){
 #ifdef HAVE_LIBMPFR
 	if (a.type==_REAL){
-	  gen b2=accurate_evalf(b,mpfr_get_prec(a._REALptr->inf));
-	  if (b2.is_approx())
+	  gen b2=accurate_evalf_value(b,mpfr_get_prec(a._REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(b2))
 	    return (*a._REALptr)/b2;
 	}
 #endif
@@ -1089,8 +1089,8 @@ namespace giac {
       if (has_evalf(a,a1,1,contextptr) && a.type!=a1.type){
 #ifdef HAVE_LIBMPFR
 	if (b.type==_REAL){
-	  gen a2=accurate_evalf(a,mpfr_get_prec(b._REALptr->inf));
-	  if (a2.is_approx())
+	  gen a2=accurate_evalf_value(a,mpfr_get_prec(b._REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(a2))
 	    return a2/b;
 	}
 #endif

@@ -1499,7 +1499,19 @@ namespace giac {
   // where s_x=product(k-decals[i],i) and decals[i] is rationnal
   // if decals[i] is an integer, multiply by x^(-1-decals[i]), int
   // and mult by x^decals[i]
-  static bool in_sumab_int(gen & tmp1,const gen & gx,const vecteur & decals,const gen & lcoeff,GIAC_CONTEXT){
+  static bool in_sumab_int(gen & tmp1,const gen & gx,const vecteur & decals_,const gen & lcoeff,GIAC_CONTEXT){
+    // the integer shifts first, the fractional ones last. Each step divides the k-th coefficient
+    // by k-decals[i], so the order does not change the sum; but a fractional step leaves powers gx^(1/d), and an integer
+    // step after it integrated them: sum(1/(k*(3*k+1)),k,1,inf) threw "Unable to divide", (3*k+4) never returned
+    vecteur decals;
+    for (int i=0;i<int(decals_.size());++i){
+      if (decals_[i].type!=_FRAC)
+	decals.push_back(decals_[i]);
+    }
+    for (int i=0;i<int(decals_.size());++i){
+      if (decals_[i].type==_FRAC)
+	decals.push_back(decals_[i]);
+    }
     int nstep=int(decals.size());
     gen coeff=lcoeff;
     gen remains;
@@ -1525,6 +1537,9 @@ namespace giac {
 	tmp1=integrate_id_rem(tmp1,gx,remains,contextptr,0);
 	if (is_undef(tmp1)) return false;
 	tmp1=tmp1-limit(tmp1,*gx._IDNTptr,0,1,contextptr);
+	// an infinite value at 0 is no antiderivative's constant (sum(1/(k*(k+3)),k,1,inf) gave
+	// infinity, right 11/18): give up as the fractional branch does, so intg.cc's sum takes the antidifference
+	if (is_inf(tmp1)) return false;
 	tmp1=tmp1*pow(gx,decals[i],contextptr);
       }
       if (!is_zero(remains))
@@ -1535,16 +1550,54 @@ namespace giac {
     // do_lnabs(b,contextptr);
   }
 
-  static bool sumab_int(gen & tmp1,const gen & gx,const vecteur & decals,const gen & lcoeff,GIAC_CONTEXT){
+  // ln without abs only for a ratio Q with i in it (sum(i^k/k,k,1,inf), whose parts are summed
+  // with Q=i, keeps its imaginary part). For a real Q do_lnabs stays as it was: with ln without abs the integrator dropped
+  // the atan of a complex pair of roots (the integral of -ln(1-w^4) lost -2*atan(w)), so sum(1/(k*(4*k+1)),k,1,inf) gave
+  // 2-3*ln(2), right 4-pi/2-3*ln(2), and the 3*k+b sums lost their pi*sqrt(3) term
+  static bool sumab_int(gen & tmp1,const gen & gx,const vecteur & decals,const gen & lcoeff,bool real_ratio,GIAC_CONTEXT){
     bool b=do_lnabs(contextptr);
-    do_lnabs(false,contextptr);
+    if (!real_ratio)
+      do_lnabs(false,contextptr);
     // bool c=complex_mode(contextptr);
     // complex_mode(true,contextptr);
-    bool bres=in_sumab_int(tmp1,gx,decals,lcoeff,contextptr);
+    // an error inside (the integrator's "Unable to divide", "rootof minimal polynomial must be
+    // unitary") gives up this route, so intg.cc's sum takes the antidifference; an interruption goes on
+    bool bres=false;
+#ifndef NO_STDEXCEPT
+    try {
+#endif
+      bres=in_sumab_int(tmp1,gx,decals,lcoeff,contextptr);
+#ifndef NO_STDEXCEPT
+    } catch (std::runtime_error &) {
+      do_lnabs(b,contextptr);
+      if (interrupted || ctrl_c)
+	throw;
+      return false;
+    }
+#endif
     do_lnabs(b,contextptr);
     // complex_mode(c,contextptr);
     return bres;
   }
+
+  // sumab_ps assumes its local name gx in [0,1] with sto, which keys the variable table by the
+  // name's own characters; it purged gx before a return true and the undef answers only, so every return false (and an
+  // error) left an entry under a freed name: VARS() after sum(1/(k*(5*k+3)),k,1,inf) listed garbage, and a stored A was
+  // lost. The guard purges gx when sumab_ps's scope ends, on every exit (a second purge is harmless).
+  struct sumab_ps_name_purge {
+    gen n;
+    const context * ctx;
+    sumab_ps_name_purge(const gen &n_,const context * ctx_):n(n_),ctx(ctx_) {}
+    ~sumab_ps_name_purge() {
+#ifndef NO_STDEXCEPT
+      try {
+#endif
+	purgenoassume(n,ctx);
+#ifndef NO_STDEXCEPT
+      } catch (...) {}
+#endif
+    }
+  };
 
   static bool sumab_ps(const polynome & Q,const polynome & R,const vecteur & v,const gen & a,const gen & x,const gen & g,bool est_reel,const polynome & p,const polynome & s,gen & res,GIAC_CONTEXT){
     // p corresponds to derivation, s to integration
@@ -1560,12 +1613,14 @@ namespace giac {
       polynome lcoeffs;
       if (is_admissible_poly(s,intstep,lcoeffs,decals,contextptr)){
 	gen lcoeff=r2e(lcoeffs,v,contextptr);
+	bool real_ratio=!has_i(r2e(Q,v,contextptr)); // see sumab_int
 #ifdef GIAC_HAS_STO_38
 	identificateur idx("sumw_"); // identificateur idx(" x"); // 
 #else
 	identificateur idx(" sumw"); // identificateur idx(" x"); // 
 #endif
 	gen gx(idx); // ("` sumw`",contextptr); 
+	sumab_ps_name_purge gx_purge(gx,contextptr);
 	// parser instead of temporary otherwise bug with a:=1; ZT(f,z):=sum(f(n)/z^n,n,0,inf); ZT(k->c^k,z);  ZT;
 	// otherwise while purge(gx) happens, the string `sumw` is destroyed
 	// and the global map is not sorted correctly anymore
@@ -1610,7 +1665,7 @@ namespace giac {
 	  }
 	  // Integration step
 	  decals = subvecteur(decals,vecteur(decals.size(),R0));
-	  if (sumab_int(tmp1,gx,decals,lcoeff,contextptr)){
+	  if (sumab_int(tmp1,gx,decals,lcoeff,real_ratio,contextptr)){
 	    gen coeffa=limit(g*r2e(s,v,contextptr)/r2e(p,v,contextptr)*factorial(a.val-R0.val),*x._IDNTptr,a,1,contextptr);
 	    res=limit(coeffa*tmp1,*gx._IDNTptr,Qg,1,contextptr)/pow(Qg,a-R0,contextptr);
 	    if (est_reel)
@@ -1684,7 +1739,7 @@ namespace giac {
 	  }
 	  tmp1=tmp1/r;
 	  // Integration step
-	  if (sumab_int(tmp1,gx,decals,lcoeff,contextptr)){
+	  if (sumab_int(tmp1,gx,decals,lcoeff,real_ratio,contextptr)){
 	    res=limit(coeffa*tmp1,*gx._IDNTptr,Qg,1,contextptr);
 	    if (est_reel)
 	      res=re(res,contextptr);
@@ -1707,8 +1762,18 @@ namespace giac {
 	  tmp1=-subst(tmp1,x,a,false,contextptr);
 	  // bool b=do_lnabs(contextptr);
 	  // do_lnabs(false,contextptr);
-	  if (sumab_int(tmp1,gx,decals,lcoeff,contextptr)){
+	  if (sumab_int(tmp1,gx,decals,lcoeff,real_ratio,contextptr)){
 	    gen Qg=r2e(Q,v,contextptr)/r2e(R,v,contextptr);
+	    // a rational g whose terms fall like L/x, L a non-zero number, sums to sign(L)*infinity;
+	    // the limit at Qg=1 of the closed form below gave the same after 0.4 s for the 5*k+7 piece of
+	    // sum(1/(k*(5*k+7)),k,1,inf) (the pieces' infinities then make undef, and the whole g is summed)
+	    if (is_one(Qg) && lvarx(g,x)==vecteur(1,x)){
+	      gen L=limit(g*x,*x._IDNTptr,plus_inf,0,contextptr);
+	      if ( (L.type==_INT_ || L.type==_ZINT || L.type==_FRAC) && !is_zero(L)){
+		res=is_positive(L,contextptr)?plus_inf:minus_inf;
+		return true;
+	      }
+	    }
 	    gen coeffa=limit(g*r2e(s,v,contextptr)/r2e(p,v,contextptr),*x._IDNTptr,a,1,contextptr);
 	    res=limit(coeffa*tmp1,*gx._IDNTptr,Qg,1,contextptr)/pow(Qg,a,contextptr);
 	    if (est_reel)
@@ -1981,11 +2046,18 @@ namespace giac {
 	    return false;
 	}
 	int ai=a.val;
+	// the poles and residues of g are taken in a fresh name with no assumption, as
+	// residue() does for a name with a value: singular() honours an assumption on x (singular(1/k^2,k) is []
+	// after assume(k>0)), so the pole at 0 was neither summed as a residue nor skipped, and g(0)=1/0 made
+	// sum(1/k^2,k,1,inf) infinity
+	identificateur tid(" sumab_t");
+	gen t(tid);
+	gen gt=quotesubst(g,x,t,contextptr);
 	// find the value of int(cos(pi*x)/sin(pi*x)*g,circle(0,R))
-	vecteur v=singular(g,x,contextptr);
+	vecteur v=singular(gt,t,contextptr);
 	if (is_undef(v))
 	  return false;
-	gen g2=g*cst_pi*symb_cos(cst_pi*x)/symb_sin(cst_pi*x);
+	gen g2=gt*cst_pi*symb_cos(cst_pi*t)/symb_sin(cst_pi*t);
 	// if root is integer it must not be inside a..b
 	// the sum of residues of v + sum(g,n=-inf..inf, n not in v) will be 0
 	gen somme_residus;
@@ -1999,7 +2071,7 @@ namespace giac {
 	      return true;
 	    }
 	  }
-	  somme_residus += residue(g2,x,vi,contextptr);
+	  somme_residus += residue(g2,t,vi,contextptr);
 	  if (is_undef(somme_residus))
 	    return false;
 	}
@@ -2008,13 +2080,13 @@ namespace giac {
 	else { // even fraction
 	  if (ai>0){
 	    for (int i=1;i<ai;++i)
-	      correc -= quotesubstcheck(g,x,i,v,contextptr);
+	      correc -= quotesubstcheck(gt,t,i,v,contextptr);
 	  }
 	  if (ai<=0){
 	    for (int i=0;i>=ai;--i)
-	      correc += quotesubstcheck(g,x,i,v,contextptr);
+	      correc += quotesubstcheck(gt,t,i,v,contextptr);
 	  }
-	  res=(-quotesubstcheck(g,x,0,v,contextptr)-somme_residus)/2;
+	  res=(-quotesubstcheck(gt,t,0,v,contextptr)-somme_residus)/2;
 	}
 	res=correc+res;
 	res=recursive_normal(trig2exp(res,contextptr),contextptr);

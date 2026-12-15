@@ -1602,13 +1602,22 @@ namespace giac {
 #endif
     return a._DOUBLE_val<b._DOUBLE_val;
   }
+  // +inf and -inf take their place in the order (a double infinity as the key; stock sorted -inf last, by form)
+  static bool ascsort_inf(const gen & t){
+    return t==plus_inf || t==minus_inf;
+  }
+  static gen ascsort_key(const gen & t){
+    if (ascsort_inf(t))
+      return gen(t==plus_inf?HUGE_VAL:-HUGE_VAL);
+    return t.type==_FLOAT_?evalf_double(t,1,context0):t;
+  }
   static void ascsort_floats(vecteur & v,const vector<gen> & vf){
     int n=int(vf.size());
     vector<ascsort_elem> w(n);
     for (int j=0;j<n;++j){
-      const gen & t=vf[j]; // a real float: ascsort_real held for it
+      const gen & t=vf[j]; // a real float or +-inf: ascsort_real or ascsort_inf held for it
       w[j].val=t;
-      w[j].key=t.type==_FLOAT_?evalf_double(t,1,context0):t;
+      w[j].key=ascsort_key(t);
     }
     std::stable_sort(w.begin(),w.end(),ascsort_less);
     for (int j=0;j<n;++j)
@@ -1664,7 +1673,9 @@ namespace giac {
 	else
 	  tmp=*jt;
 	tmp=evalf(tmp,1,0);
-	if (!ascsort_real(tmp)){
+	if (ascsort_inf(tmp))
+	  hasfloat=true; // +-inf, sorted by value with the others (stock wrote 0 for it; ascsort refused it before)
+	else if (!ascsort_real(tmp)){
 	  nonreal=true;
 	  return matrice();
 	}
@@ -1689,6 +1700,26 @@ namespace giac {
       *it=v;
     }
     return mt;
+  }
+
+  // the sort under median, quartile1, quartile3, quantile and quartiles for a list that is not fully numeric (stock:
+  // islesscomplexthanf_sort, by form: median([3,1,undef]) = 3, median([3,1,x]) = 3, median([3,1,-inf]) = 3). Each element's
+  // evalf must be a real float or +-inf, else false (the caller's error); the elements are sorted by value (stable) and
+  // written back as they are, so an exact element stays exact.
+  bool ascsort_list(vecteur & v,GIAC_CONTEXT){
+    int n=int(v.size());
+    vector<ascsort_elem> w(n);
+    for (int j=0;j<n;++j){
+      gen t=evalf(v[j],1,contextptr);
+      if (!ascsort_inf(t) && !ascsort_real(t))
+	return false;
+      w[j].val=v[j];
+      w[j].key=ascsort_key(t);
+    }
+    std::stable_sort(w.begin(),w.end(),ascsort_less);
+    for (int j=0;j<n;++j)
+      v[j]=w[j].val;
+    return true;
   }
 
   gen _permu2mat(const gen & args,GIAC_CONTEXT){

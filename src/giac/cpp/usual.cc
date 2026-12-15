@@ -948,14 +948,374 @@ namespace giac {
   symbolic symb_exp(const gen & e){
     return symbolic(at_exp,e);
   }
-  static gen numeric_matrix_exp(const gen & e,double eps,GIAC_CONTEXT){
-    gen res=midn(int(e._VECTptr->size()));
-    gen eee(e);
-    for (double j=2;j<max_numexp && linfnorm(eee,contextptr)._DOUBLE_val>eps;++j){
-      res = res + eee;
-      eee = gen(1/j) * eee * e ; 
+  // the largest |re|+|im| of a matrix's entries as a double (finite false when one has no finite double)
+  // and the largest MPFR precision among them in bits (0: doubles only).
+  static void numeric_matrix_exp_scan(const gen & g,double & nrm,int & prec,bool & finite,GIAC_CONTEXT){
+    if (g.type==_VECT){
+      const_iterateur it=g._VECTptr->begin(),itend=g._VECTptr->end();
+      for (;it!=itend;++it)
+	numeric_matrix_exp_scan(*it,nrm,prec,finite,contextptr);
+      return;
+    }
+    gen r,i;
+    reim(g,r,i,contextptr);
+    double a=0;
+    for (int k=0;k<2;++k){
+      const gen & p=k?i:r;
+#ifdef HAVE_LIBMPFR
+      if (p.type==_REAL)
+	prec=giacmax(prec,int(mpfr_get_prec(p._REALptr->inf)));
+#endif
+      gen d=evalf_double(p,1,contextptr);
+      if (d.type!=_DOUBLE_ || !(absdouble(d._DOUBLE_val)<=1e300)){
+	finite=false;
+	return;
+      }
+      a+=absdouble(d._DOUBLE_val);
+    }
+    if (a>nrm)
+      nrm=a;
+  }
+  // the product of two numeric square matrices entry by entry. Giac's matrix product gives the zero matrix
+  // when every entry of a factor is within epsilon (1e-12) of 0 at any Digits (evalf([[10^-19,0],[0,10^-19]])*
+  // evalf([[1,0],[0,1]]) = [[0,0],[0,0]] at Digits 40), which cut the series once its terms were below 1e-12.
+  static gen numeric_matrix_exp_mult(const gen & a,const gen & b){
+    const vecteur & A=*a._VECTptr,& B=*b._VECTptr;
+    int n=int(A.size());
+    vecteur res(n);
+    for (int i=0;i<n;++i){
+      const vecteur & Ai=*A[i]._VECTptr;
+      vecteur row(n);
+      for (int j=0;j<n;++j){
+	gen sum=0;
+	for (int k=0;k<n;++k)
+	  sum=sum+Ai[k]*(*B[k]._VECTptr)[j];
+	row[j]=sum;
+      }
+      res[i]=gen(row);
+    }
+    return gen(res);
+  }
+  // a matrix of floats back to doubles, entry by entry (evalf_double keeps a complex with MPFR parts).
+  static gen numeric_matrix_exp_double(const gen & g,GIAC_CONTEXT){
+    if (g.type==_VECT){
+      vecteur v(*g._VECTptr);
+      for (size_t k=0;k<v.size();++k)
+	v[k]=numeric_matrix_exp_double(v[k],contextptr);
+      return gen(v,g.subtype);
+    }
+    gen r,i;
+    reim(g,r,i,contextptr);
+    if (is_exactly_zero(i))
+      return evalf_double(r,1,contextptr);
+    return gen(evalf_double(r,1,contextptr),evalf_double(i,1,contextptr));
+  }
+  // exp of a numeric square matrix by scaling and squaring at the entries' precision. Stock summed the
+  // series while linfnorm(term)._DOUBLE_val>epsilon: above Digits 14 the norm is an MPFR real, whose _DOUBLE_val reads
+  // other bits of the union as a tiny double, so the loop never ran and the identity came back (exp(evalf([[1,2],[3,4]]))
+  // at Digits 15 and 40); the factor gen(1/j) was a double and epsilon absolute; at Digits 12 the 100 terms of max_numexp
+  // did not reach a large norm and the terms cancelled (exp(evalf([[0,40],[-40,0]])) gave -155.95 for cos 40,
+  // exp(evalf([[-30,0],[0,-30]])) 0.0024 for 9.4e-14). Now e is divided by 2^s, s the least with N/2^s <= 1/2 (N =
+  // n*max|entry| bounds the row-sum norm, so the norm of e^j/j! is at most N^j/j!), the series runs at the entries'
+  // precision plus s+16 bits (53 for doubles), each product entry by entry and each scalar a float of those bits, until
+  // the bound of the next term is below 2^-(bits+2); the sum is squared s times and rounded back to the entries'
+  // precision (doubles stay doubles).
+  // the entries of an exact numeric matrix m (integers, fractions, pi, exp(1), sqrt(2)) as floats of nbits bits,
+  // each from its exact value: evalf at the Digits of nbits. The scan's floats at Digits 12 are doubles, so 10^10*pi
+  // extended to nbits would keep only its 16 digits, and sin of it none.
+  static gen numeric_matrix_exact_evalf(const gen & m,int nbits,GIAC_CONTEXT){
+    int save=decimal_digits(contextptr);
+    set_decimal_digits(giacmax(bits2digits(nbits)+1,save),contextptr);
+    gen res;
+#ifndef NO_STDEXCEPT
+    try {
+#endif
+      res=evalf(m,1,contextptr);
+#ifndef NO_STDEXCEPT
+    } catch (...) {
+      set_decimal_digits(save,contextptr);
+      throw;
+    }
+#endif
+    set_decimal_digits(save,contextptr);
+#ifdef HAVE_LIBMPFR
+    res=accurate_evalf(res,nbits);
+#endif
+    return res;
+  }
+
+  // exact true when e0 is an exact numeric matrix (exact_matrix_analytic): the series' entries come from its
+  // exact values at the working bits, not from its floats at Digits.
+  static gen numeric_matrix_exp(const gen & e0,GIAC_CONTEXT,bool exact=false){
+    gen e=evalf(e0,1,contextptr); // pi, which is_fully_numeric admits, to a float ([[pi,pi],[pi,pi]] gave the identity)
+    if (e.type!=_VECT)
+      return gensizeerr(contextptr);
+    int n=int(e._VECTptr->size()),prec=0;
+    double nrm=0;
+    bool finite=true;
+    numeric_matrix_exp_scan(e,nrm,prec,finite,contextptr);
+    if (!finite)
+      return gensizeerr(gettext("exp: a matrix entry is not a finite number"));
+    if (nrm==0)
+      return midn(n);
+    nrm*=n;
+    int s=0;
+    for (;nrm>0.5;++s)
+      nrm/=2;
+    int nbits=giacmax(prec,53)+s+16;
+    if (exact)
+      e=numeric_matrix_exact_evalf(e0,nbits,contextptr);
+#ifdef HAVE_LIBMPFR
+    else
+      e=accurate_evalf(e,nbits);
+#endif
+    // the scalars as floats of nbits: e*inv(gen(j)) has no context and made 1/j a double (Digits 12)
+    if (s)
+      e=e*accurate_evalf(inv(pow(plus_two,s),contextptr),nbits);
+    gen res=midn(n),term(e);
+    double l2nrm=std::log(nrm)/std::log(2.0),lg=l2nrm; // lg: log2 of the bound of the term in `term`
+    for (int j=2;;++j){
+      control_c();
+      if (interrupted)
+	return gensizeerr(gettext("Stopped by user interruption."));
+      res=res+term;
+      lg+=l2nrm-std::log(double(j))/std::log(2.0);
+      if (lg<-nbits-2) // the rest of the series is below twice this bound (N/2^s <= 1/2)
+	break;
+      term=numeric_matrix_exp_mult(term,e)*accurate_evalf(inv(gen(j),contextptr),nbits);
+    }
+    for (int k=0;k<s;++k){
+      control_c();
+      if (interrupted)
+	return gensizeerr(gettext("Stopped by user interruption."));
+      res=numeric_matrix_exp_mult(res,res);
+    }
+#ifdef HAVE_LIBMPFR
+    res=prec?accurate_evalf(res,prec):numeric_matrix_exp_double(res,contextptr);
+#endif
+    return res;
+  }
+
+  // true when g holds a float (a double, an MPFR real, a giac float; a complex with one as a part).
+  static bool numeric_matrix_has_float(const gen & g){
+    switch (g.type){
+    case _DOUBLE_: case _REAL: case _FLOAT_:
+      return true;
+    case _CPLX:
+      return numeric_matrix_has_float(*g._CPLXptr) || numeric_matrix_has_float(*(g._CPLXptr+1));
+    case _VECT: {
+      const_iterateur it=g._VECTptr->begin(),itend=g._VECTptr->end();
+      for (;it!=itend;++it){
+	if (numeric_matrix_has_float(*it))
+	  return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+    }
+  }
+  // a square matrix of numbers (integers, fractions and pi admitted) with at least one float entry: sin, cos,
+  // sinh and cosh take numeric_matrix_trig for it, an exact matrix keeps analytic_apply.
+  static bool is_float_squarematrix(const gen & e){
+    return is_squarematrix(e) && is_fully_numeric(e,num_mask_withint|num_mask_withfrac) && numeric_matrix_has_float(e);
+  }
+  // for a matrix of floats whose doubles are all 0 (numeric_matrix_exp_scan's nrm 0), log2 of a bound of
+  // max |re|+|im| over the entries, and nonzero true when an entry is not exactly 0: an MPFR part x has |x| < 2^exp(x),
+  // any other part whose double is 0 is below 2^-1074.
+  static double numeric_matrix_tiny_log2(const gen & g,bool & nonzero){
+    double res=-1e9;
+    if (g.type==_VECT){
+      const_iterateur it=g._VECTptr->begin(),itend=g._VECTptr->end();
+      for (;it!=itend;++it)
+	res=std::max(res,numeric_matrix_tiny_log2(*it,nonzero));
+      return res;
+    }
+    for (int k=0;k<2;++k){
+      const gen & p=g.type==_CPLX?*(g._CPLXptr+k):(k?gen(0):g);
+      if (is_exactly_zero(p))
+	continue;
+      nonzero=true;
+      double l=-1074;
+#ifdef HAVE_LIBMPFR
+      if (p.type==_REAL)
+	l=double(mpfr_get_exp(p._REALptr->inf));
+#endif
+      res=std::max(res,l+1); // |re|+|im| below twice the larger part
     }
     return res;
+  }
+  // sin, cos (hyp false) or sinh, cosh (hyp true) of a numeric square matrix, the odd function when odd, by
+  // numeric_matrix_exp's scaling and squaring. Stock sent a float matrix to analytic_apply, which
+  // diagonalises over the complex eigenvalues and transforms back: the eigenvectors' round-off stayed as imaginary noise
+  // in a real result (sin(evalf([[0,1],[-1,0]])) = [[2.998e-15*i,1.17520119364],[-1.17520119364,2.998e-15*i]] at Digits
+  // 12), and at Digits 40 the entries came back as doubles with that noise (cos(evalf([[1,2],[3,4]])) printed 14 digits).
+  // Now e (in radians) is divided by 2^s as in numeric_matrix_exp; the series of the even part C (cos or cosh) and of the
+  // odd part S (sin or sinh) run at the same bits until the same bound, and the double-angle rules S'=2*S*C, C'=C^2-S^2
+  // (cos) or C^2+S^2 (cosh) run s times (C and S are series in e, so they commute); the result is rounded back to the
+  // entries' precision. A real matrix stays real, and sinh is never (e^M-e^-M)/2, which cancels where an entry is small
+  // (stock's diagonal path gave sinh(evalf([[1,0],[0,10^-20]])) its 1e-20). A matrix whose entries are all exactly 0 gives
+  // the exact identity (cos, cosh) or the exact zero matrix (sin, sinh), as exp does; one whose entries are below the
+  // double range runs the series with a bound from their MPFR exponents.
+  // exact as for numeric_matrix_exp; the angle is converted exactly (pi/180, pi/200) before the evalf.
+  static gen numeric_matrix_trig(const gen & e0,bool hyp,bool odd,GIAC_CONTEXT,bool exact=false){
+    gen e=evalf(e0,1,contextptr);
+    if (e.type!=_VECT)
+      return gensizeerr(contextptr);
+    if (!hyp && !angle_radian(contextptr))
+      e=e*evalf(angle_degree(contextptr)?deg2rad_g:grad2rad_g,1,contextptr);
+    if (e.type!=_VECT)
+      return gensizeerr(contextptr);
+    int n=int(e._VECTptr->size()),prec=0;
+    double nrm=0;
+    bool finite=true;
+    numeric_matrix_exp_scan(e,nrm,prec,finite,contextptr);
+    if (!finite)
+      return gensizeerr(gettext("a matrix entry is not a finite number"));
+    int s=0;
+    double l2nrm; // log2 of N/2^s, N = n*max(|re|+|im|) over the entries
+    if (nrm==0){
+      // the scan's doubles are all 0: the exact identity or zero matrix only when every entry is exactly 0; an MPFR entry
+      // below the double range (10^-400 at Digits 40) reads as a double 0 too, and its bound comes from its exponent
+      // (sin(evalf([[10^-400,0],[0,10^-400]])) at Digits 40 is that matrix, not the exact zero matrix)
+      bool nonzero=false;
+      l2nrm=numeric_matrix_tiny_log2(e,nonzero);
+      if (!nonzero)
+        return odd?gen(vecteur(n,gen(vecteur(n,0))),_MATRIX__VECT):midn(n);
+      l2nrm+=std::log(double(n))/std::log(2.0);
+    }
+    else {
+      nrm*=n;
+      for (;nrm>0.5;++s)
+	nrm/=2;
+      l2nrm=std::log(nrm)/std::log(2.0);
+    }
+    int nbits=giacmax(prec,53)+s+16;
+    if (exact){
+      gen x=e0;
+      if (!hyp && !angle_radian(contextptr))
+	x=x*(cst_pi/(angle_degree(contextptr)?180:200));
+      e=numeric_matrix_exact_evalf(x,nbits,contextptr);
+      if (e.type!=_VECT)
+	return gensizeerr(contextptr);
+    }
+#ifdef HAVE_LIBMPFR
+    else
+      e=accurate_evalf(e,nbits);
+#endif
+    if (s)
+      e=e*accurate_evalf(inv(pow(plus_two,s),contextptr),nbits);
+    gen C=accurate_evalf(midn(n),nbits),S(e),term(e);
+    double lg=l2nrm; // lg: log2 of the bound of the term in `term`, as in numeric_matrix_exp
+    for (int j=2;;++j){
+      control_c();
+      if (interrupted)
+	return gensizeerr(gettext("Stopped by user interruption."));
+      lg+=l2nrm-std::log(double(j))/std::log(2.0);
+      // the rest of each series is below twice this bound (N/2^s <= 1/2); the bound is taken relative to N/2^s, not to 1,
+      // because the odd part S is of N's size: sin of a matrix of 10^-400 at Digits 1000 needs its M^3/6
+      if (lg<l2nrm-nbits-2)
+	break;
+      term=numeric_matrix_exp_mult(term,e)*accurate_evalf(inv(gen(j),contextptr),nbits);
+      // e^j/j! goes to C (j even) or S (j odd); cos and sin alternate: + at j = 0 and 1 mod 4
+      bool plus=hyp || j%4<2;
+      if (j%2==0)
+	C=plus?C+term:C-term;
+      else
+	S=plus?S+term:S-term;
+    }
+    for (int k=0;k<s;++k){
+      control_c();
+      if (interrupted)
+	return gensizeerr(gettext("Stopped by user interruption."));
+      gen SC=numeric_matrix_exp_mult(S,C),CC=numeric_matrix_exp_mult(C,C),SS=numeric_matrix_exp_mult(S,S);
+      S=SC+SC;
+      C=hyp?CC+SS:CC-SS;
+    }
+    gen res=odd?S:C;
+#ifdef HAVE_LIBMPFR
+    res=prec?accurate_evalf(res,prec):numeric_matrix_exp_double(res,contextptr);
+#endif
+    return res;
+  }
+
+  // a square matrix with no float whose entries evaluate to numbers (integers, fractions, pi, exp(1), sqrt(2)).
+  static bool is_exact_numeric_squarematrix(const gen & e,GIAC_CONTEXT){
+    if (!is_squarematrix(e) || has_num_coeff(e))
+      return false;
+    gen f=evalf(e,1,contextptr);
+    return is_squarematrix(f) && is_fully_numeric(f);
+  }
+  // analytic_apply(u,e) in res, and true to keep it; false when e is an exact numeric matrix and that answer
+  // holds a float or analytic_apply fails. analytic_apply diagonalises; for an exact matrix whose eigenvalues egv does not
+  // find exactly (a 3x3 with pi, 37/10, 1500) it finds them in doubles at any Digits, with Digits and epsilon of the
+  // session, and the eigenvectors' round-off is in every entry: exp(10^-14*[[pi,1/5,2000],[1/1000,pi,1],
+  // [981/100,1/10,7]])[2][1] = 0.0 at Digits 30 (every entry a double; right 1.000000000000148808e-15, mpmath expm),
+  // sin(exp([[37/10,10,981/100],[1500,5/2,5],[pi,1,602/10^17]]))[0][0] = -0.00224105965251 (right -0.44167507629); or it
+  // throws (sin(10^6*pi/180*[[pi,10!,0],[12,exp(1),2],[7!,12,1]]): Bad Argument Value) and leaves complex_mode and
+  // withsqrt set. Such a matrix takes the series of numeric_matrix_exp and numeric_matrix_trig instead, from its exact
+  // entries at the working bits; an exact answer (sin([[0,1],[-1,0]]), exp([[1,2],[3,4]]) with sqrt(33)) is kept, and an interruption goes on.
+  // the step budget, in Giac's interrupt checks, of analytic_apply of an exact numeric matrix;
+  // past it, the series answers. egv of such a matrix can run for minutes: the exp of
+  // 10^-13*[[exp(1),602/10^17,2],[3/10,pi,7],[exp(1)+3/10,602/10^17+pi,9]] (row 3 = row 1 + row 2) is exact, 53 kB of
+  // text, and sin of it ran past 600 s (with 602/10^16: 5.3 million checks, 2.9 s); sin(exp(10^-13*[[1,2],[3,4]]))
+  // takes 5,800 checks and sin(exp([[1,2,3],[4,5,6],[7,8,10]])) 140,000. A budget of the caller with less left stays
+  // the caller's alone.
+  static const double exact_matrix_steps=1e6;
+  // own: exact_matrix_analytic set its budget; the caller's budget back, and true when this one ran out
+  // (control_c moved the mark), with its interrupt cleared.
+  static bool exact_matrix_budget_end(bool own,double start,double mark,double maxsteps){
+#ifdef TIMEOUT
+    if (!own)
+      return false;
+    bool spent=caseval_stepmark!=start;
+    caseval_stepmark=mark;
+    caseval_maxsteps=maxsteps;
+    if (spent)
+      ctrl_c=interrupted=false;
+    return spent;
+#else
+    return false;
+#endif
+  }
+  static bool exact_matrix_analytic(const unary_function_ptr * u,const gen & e,gen & res,GIAC_CONTEXT){
+    if (!is_exact_numeric_squarematrix(e,contextptr)){
+      res=analytic_apply(u,*e._VECTptr,contextptr);
+      return true;
+    }
+    bool cplx=complex_mode(contextptr),sqrtb=withsqrt(contextptr);
+    bool own=false; // analytic_apply under its own step budget, unless the caller's has less left
+    double start=0,mark=0,maxsteps=0;
+#ifdef TIMEOUT
+    start=caseval_steps;
+    mark=caseval_stepmark;
+    maxsteps=caseval_maxsteps;
+    own=maxsteps<=0 || maxsteps-(start-mark)>exact_matrix_steps;
+    if (own){
+      caseval_stepmark=start;
+      caseval_maxsteps=exact_matrix_steps;
+    }
+#endif
+#ifndef NO_STDEXCEPT
+    try {
+#endif
+      res=analytic_apply(u,*e._VECTptr,contextptr);
+#ifndef NO_STDEXCEPT
+    } catch (std::runtime_error &) {
+      bool spent=exact_matrix_budget_end(own,start,mark,maxsteps);
+      complex_mode(cplx,contextptr);
+      withsqrt(sqrtb,contextptr);
+      if (!spent && (interrupted || ctrl_c))
+	throw;
+      return false;
+    }
+#endif
+    if (exact_matrix_budget_end(own,start,mark,maxsteps)){ // whatever it returned, the series answers
+      complex_mode(cplx,contextptr);
+      withsqrt(sqrtb,contextptr);
+      return false;
+    }
+    return !has_num_coeff(res);
   }
 
   gen exp(const gen & e0,GIAC_CONTEXT){
@@ -1004,8 +1364,11 @@ namespace giac {
       if (is_squarematrix(e)){ 
 	// check for numeric entries -> numeric exp
 	if (is_fully_numeric(e))
-	  return numeric_matrix_exp(e,epsilon(contextptr),contextptr);
-	return analytic_apply(at_exp,*e._VECTptr,contextptr);
+	  return numeric_matrix_exp(e,contextptr);
+	gen res;
+	if (exact_matrix_analytic(at_exp,e,res,contextptr))
+	  return res;
+	return numeric_matrix_exp(e,contextptr,true);
       }
       return apply(e,contextptr,exp);
     }
@@ -1523,7 +1886,7 @@ namespace giac {
       return sqrt(e._FRACptr->num*e._FRACptr->den,contextptr)/abs(e._FRACptr->den,contextptr);
     if (is_algebraic_program(e,a,b))
       return symbolic(at_program,gen(makevecteur(a,0,sqrt(b,contextptr)),_SEQ__VECT));
-    if (e.is_symb_of_sommet(at_inv))
+    if (e.is_symb_of_sommet(at_inv) && inv_of_proven_positive(e._SYMBptr->feuille,contextptr))
       return inv(sqrt(e._SYMBptr->feuille,contextptr),contextptr);
     if (e.type==_SYMB){
       vecteur v=lvar(e);
@@ -1735,8 +2098,14 @@ namespace giac {
 	return e1;
       }
     }
-    if (is_squarematrix(e))
-      return analytic_apply(at_cos,*e._VECTptr,contextptr);
+    if (is_float_squarematrix(e))
+      return numeric_matrix_trig(e,false,false,contextptr);
+    if (is_squarematrix(e)){
+      gen res;
+      if (exact_matrix_analytic(at_cos,e,res,contextptr))
+	return res;
+      return numeric_matrix_trig(e,false,false,contextptr,true);
+    }
     if (e.type==_VECT)
       return apply(e,cos,contextptr);
     if (is_zero(e,contextptr))
@@ -1995,8 +2364,14 @@ namespace giac {
 	return res;
       }
     }
-    if (is_squarematrix(e))
-      return analytic_apply(at_sin,*e._VECTptr,contextptr);
+    if (is_float_squarematrix(e))
+      return numeric_matrix_trig(e,false,true,contextptr);
+    if (is_squarematrix(e)){
+      gen res;
+      if (exact_matrix_analytic(at_sin,e,res,contextptr))
+	return res;
+      return numeric_matrix_trig(e,false,true,contextptr,true);
+    }
     if (e.type==_VECT)
       return apply(e,sin,contextptr);
     if (is_zero(e,contextptr))
@@ -3039,8 +3414,14 @@ namespace giac {
 	return (g-inv(g,contextptr))/2;
       }
     }
-    if (is_squarematrix(e))
-      return analytic_apply(at_sinh,*e._VECTptr,contextptr);
+    if (is_float_squarematrix(e))
+      return numeric_matrix_trig(e,true,true,contextptr);
+    if (is_squarematrix(e)){
+      gen res;
+      if (exact_matrix_analytic(at_sinh,e,res,contextptr))
+	return res;
+      return numeric_matrix_trig(e,true,true,contextptr,true);
+    }
     if (e.type==_VECT)
       return apply(e,sinh,contextptr);
     if ( is_zero(e,contextptr) || (is_undef(e)) || (is_inf(e)))
@@ -3109,8 +3490,14 @@ namespace giac {
 	return (g+inv(g,contextptr))/2;
       }
     }
-    if (is_squarematrix(e))
-      return analytic_apply(at_cosh,*e._VECTptr,contextptr);
+    if (is_float_squarematrix(e))
+      return numeric_matrix_trig(e,true,false,contextptr);
+    if (is_squarematrix(e)){
+      gen res;
+      if (exact_matrix_analytic(at_cosh,e,res,contextptr))
+	return res;
+      return numeric_matrix_trig(e,true,false,contextptr,true);
+    }
     if (e.type==_VECT)
       return apply(e,cosh,contextptr);
     if (is_zero(e,contextptr))
@@ -3594,6 +3981,17 @@ namespace giac {
 #endif
   define_unary_function_ptr5( at_order_size ,alias_at_order_size,&__order_size,0,true);
 
+  // the commands re, im and conj of an algebraic number (_EXT) take its coefficients' parts, the
+  // value's only when its generator is real: re(%%{[1,0]:[1,0,1]%%}) (i) was itself and im 0. For a generator with a
+  // complex value they stay symbolic. The commands only: Giac's arithmetic over an extension calls the C++ re, im and conj
+  // for the coefficient-wise parts (simplify((i^(1/3))^(1/3)) ran for minutes with the test there)
+  static bool ext_complex_generator(const gen & e,GIAC_CONTEXT){
+    if (e.type!=_EXT)
+      return false;
+    gen g=evalf_double(algebraic_EXTension(makevecteur(1,0),*(e._EXTptr+1)),1,contextptr);
+    return g.type!=_DOUBLE_;
+  }
+
   gen re(const gen & a,GIAC_CONTEXT){
     if (is_equal(a))
       return apply_to_equal(a,re,contextptr);
@@ -3606,7 +4004,12 @@ namespace giac {
   static string texprintasre(const gen & g,const char * s,GIAC_CONTEXT){
     return "\\Re("+gen2tex(g,contextptr)+")";
   }
-  static define_unary_function_eval4 (__re,(const gen_op_context)re,_re_s,0,&texprintasre);
+  static gen re_command(const gen & a,GIAC_CONTEXT){
+    if (ext_complex_generator(a,contextptr))
+      return symbolic(at_re,a);
+    return re(a,contextptr);
+  }
+  static define_unary_function_eval4 (__re,(const gen_op_context)re_command,_re_s,0,&texprintasre);
   define_unary_function_ptr5( at_re ,alias_at_re,&__re,0,true);
 
   gen im(const gen & a,GIAC_CONTEXT){
@@ -3621,7 +4024,12 @@ namespace giac {
   static string texprintasim(const gen & g,const char * s,GIAC_CONTEXT){
     return "\\Im("+gen2tex(g,contextptr)+")";
   }
-  static define_unary_function_eval4 (__im,(const gen_op_context)im,_im_s,0,&texprintasim);
+  static gen im_command(const gen & a,GIAC_CONTEXT){
+    if (ext_complex_generator(a,contextptr))
+      return symbolic(at_im,a);
+    return im(a,contextptr);
+  }
+  static define_unary_function_eval4 (__im,(const gen_op_context)im_command,_im_s,0,&texprintasim);
   define_unary_function_ptr5( at_im ,alias_at_im,&__im,0,true);
 
   symbolic symb_conj(const gen & e){  
@@ -3639,7 +4047,12 @@ namespace giac {
   static string texprintasconj(const gen & g,const char * s,GIAC_CONTEXT){
     return "\\overline{"+gen2tex(g,contextptr)+"}";
   }
-  static define_unary_function_eval4 (__conj,(const gen_op_context)conj,_conj_s,0,&texprintasconj);
+  static gen conj_command(const gen & a,GIAC_CONTEXT){
+    if (ext_complex_generator(a,contextptr))
+      return symbolic(at_conj,a);
+    return conj(a,contextptr);
+  }
+  static define_unary_function_eval4 (__conj,(const gen_op_context)conj_command,_conj_s,0,&texprintasconj);
   define_unary_function_ptr5( at_conj ,alias_at_conj,&__conj,0,true);
 
   static gen taylor_sign (const gen & lim_point,const int ordre,const unary_function_ptr & f, int direction,gen & shift_coeff,GIAC_CONTEXT){
@@ -7021,19 +7434,32 @@ namespace giac {
   define_unary_function_ptr5( at_gcd ,alias_at_gcd,&__gcd,0,true);
 
   // static symbolic symb_lcm(const gen & a,const gen & b){    return symbolic(at_lcm,makevecteur(a,b));  }
+  // lcm(a,b) is normal(a/gcd(a,b))*b, which keeps the sign of a*b (lcm(-4,6) = -12, lcm([-4,6,10]) = -60,
+  // lcm([-4,6],[6,4]) = [-12,12]); the lcm of integers is the least positive common multiple, so when every argument is an
+  // integer (_INT_ or _ZINT) or a fraction of two such integers (lcm(1/2,-1/3) = -1), the result is its abs.
+  // Polynomials, floats, Gaussian integers and mixed symbolic arguments keep Giac's form.
+  static bool lcm_int(const gen & a){ return a.type==_INT_ || a.type==_ZINT; }
+  static bool lcm_integer(const gen & a){ return lcm_int(a) || (a.type==_FRAC && lcm_int(a._FRACptr->num) && lcm_int(a._FRACptr->den)); }
+  static gen lcm_positive(const gen & a,const gen & b){
+    gen res=lcm(a,b);
+    return (lcm_integer(a) && lcm_integer(b))?abs(res,context0):res;
+  }
   gen _lcm(const gen & args,GIAC_CONTEXT){
     if ( args.type==_STRNG && args.subtype==-1) return  args;
     if (args.type!=_VECT)
-      return args;
+      return lcm_integer(args)?abs(args,contextptr):args;
     vecteur::const_iterator it=args._VECTptr->begin(),itend=args._VECTptr->end();
     if (itend==it)
       return 1;
     if (ckmatrix(args) && itend-it==2 && it->subtype!=_POLY1__VECT && (it+1)->subtype!=_POLY1__VECT)
-      return apply(*it,*(it+1),lcm);
+      return apply(*it,*(it+1),lcm_positive);
     gen res(*it);
-    for (++it;it!=itend;++it)
+    bool allint=lcm_integer(res);
+    for (++it;it!=itend;++it){
+      allint=allint && lcm_integer(*it);
       res=lcm(res,*it);
-    return res;
+    }
+    return allint?abs(res,contextptr):res;
   }
   static const char _lcm_s []="lcm";
   static define_unary_function_eval (__lcm,&_lcm,_lcm_s);
@@ -7685,6 +8111,27 @@ namespace giac {
   gen apply_unit(const gen & args,const gen_op_context & f,GIAC_CONTEXT){
     return symbolic(at_unit,gen(makevecteur(f(args._SYMBptr->feuille[0],contextptr),args._SYMBptr->feuille[1]),_SEQ__VECT));  
   }
+  // a negative MPFR tmp is its truncation n when n-tmp (exact: a float minus its integer part) is 0 or below
+  // the rounding of tmp at its own precision, 2^(8-prec) of |tmp|, never within is_zero's absolute epsilon (1e-12 at any
+  // Digits): ceil(pi*10^-13) was 0, floor(-pi*10^-13) 0, ceil(log10(10^12+1)) 12. A value at rounding noise of an
+  // integer keeps it, as before (floor(-(sin(1)^2+cos(1)^2)) = -1); a positive tmp is not asked, as before.
+  static bool real_is_int(const gen & n,const gen & tmp,GIAC_CONTEXT){
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+    gen d=n-tmp;
+    if (d.type!=_REAL || tmp.type!=_REAL)
+      return is_exactly_zero(d);
+    if (mpfr_nan_p(d._REALptr->inf) || mpfr_nan_p(tmp._REALptr->inf))
+      return false;
+    if (mpfr_zero_p(d._REALptr->inf))
+      return true;
+    if (mpfr_zero_p(tmp._REALptr->inf) || !mpfr_number_p(tmp._REALptr->inf))
+      return false;
+    return mpfr_get_exp(d._REALptr->inf)<=mpfr_get_exp(tmp._REALptr->inf)-long(mpfr_get_prec(tmp._REALptr->inf))+8;
+#else
+    return is_zero(n-tmp,contextptr);
+#endif
+  }
+
   gen _floor(const gen & args,GIAC_CONTEXT){
     if ( args.type==_STRNG && args.subtype==-1) return  args;
     if (is_equal(args))
@@ -7825,7 +8272,7 @@ namespace giac {
       }
 #endif
       gen res=real2int(tmp,contextptr);
-      if (is_strictly_positive(-tmp,contextptr) && !is_zero(res-tmp,contextptr))
+      if (is_strictly_positive(-tmp,contextptr) && !real_is_int(res,tmp,contextptr))
 	return res-1;
       return res;
     }
@@ -9450,7 +9897,10 @@ namespace giac {
 
   gen lower_incomplete_gamma(double s,double z,bool regularize,GIAC_CONTEXT){ // regularize=true by default
     // should be fixed if z is large using upper_incomplete_gamma asymptotics
-    if (z>0 && -z+s*std::log(z)-lngamma(s+1)<-37)
+    // the tail is complete only past s; below s the same test means the lower tail is tiny
+    // (z^s*exp(-z)/Gamma(s+1) below exp(-37)), which returned 1 (igamma(2,3e-13,1), right 4.5e-26): the continued
+    // fraction below gives it
+    if (z>0 && z>=s && -z+s*std::log(z)-lngamma(s+1)<-37)
       return regularize?1:std::exp(lngamma(s));
     if (z<0){
       // FIXME: this does not work if z is large with double precision
@@ -9514,6 +9964,119 @@ namespace giac {
     return undef; //error
   }
 
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+  // the value of an exact real number or an MPFR real in r (at r's precision); false otherwise
+  static bool igamma_mpfr_value(mpfr_t r,const gen & g){
+    switch (g.type){
+    case _INT_:
+      mpfr_set_si(r,g.val,MPFR_RNDN);
+      return true;
+    case _ZINT:
+      mpfr_set_z(r,*g._ZINTptr,MPFR_RNDN);
+      return true;
+    case _REAL:
+      mpfr_set(r,g._REALptr->inf,MPFR_RNDN);
+      return true;
+    case _FRAC: {
+      const gen & n=g._FRACptr->num;
+      const gen & d=g._FRACptr->den;
+      if ((n.type!=_INT_ && n.type!=_ZINT) || (d.type!=_INT_ && d.type!=_ZINT))
+	return false;
+      mpfr_t t;
+      mpfr_init2(t,mpfr_get_prec(r));
+      igamma_mpfr_value(r,n);
+      igamma_mpfr_value(t,d);
+      mpfr_div(r,r,t,MPFR_RNDN);
+      mpfr_clear(t);
+      return true;
+    }
+    default:
+      return false;
+    }
+  }
+
+  // the lower incomplete gamma, regularized P(a,x) or not (gamma(a,x) = Gamma(a)*P(a,x)), for
+  // real a > 0 and x > 0, one of them MPFR (the other MPFR or exact), with 2*x <= a+1, by its series
+  // P(a,x) = x^a*exp(-x)/Gamma(a+1)*sum(n>=0, x^n/((a+1)*...*(a+n))): every term is positive and at most half the one
+  // before (x/(a+n+1) <= 1/2), so nothing cancels and wprec+2 terms reach the last bit. Giac had no MPFR path there
+  // (igamma(a,x,1) stayed unevaluated at Digits > 14, igamma(a,x) was 0 for x below epsilon), and its double path
+  // returned 1 for a tiny lower tail. The factor exp(t), t = a*ln(x)-x-lngamma(a+1) (-ln(a) unregularized), is
+  // computed with the precision raised by t's exponent (exp turns t's absolute error into a relative one).
+  // undef where it does not apply (the caller keeps Giac's path).
+  static gen igamma_lower_mpfr(const gen & a0,const gen & x0,bool regularize){
+    long prec=0;
+    if (a0.type==_REAL)
+      prec=long(mpfr_get_prec(a0._REALptr->inf));
+    if (x0.type==_REAL && long(mpfr_get_prec(x0._REALptr->inf))>prec)
+      prec=long(mpfr_get_prec(x0._REALptr->inf));
+    if (prec<2)
+      return undef;
+    gen res=undef;
+    long wprec=prec+64;
+    mpfr_t a,x,t,sum,term,den;
+    mpfr_inits2(wprec,a,x,t,sum,term,den,(mpfr_ptr) 0);
+    for (int pass=0;pass<2;++pass){
+      if (pass){
+	mpfr_set_prec(a,wprec); mpfr_set_prec(x,wprec); mpfr_set_prec(t,wprec);
+	mpfr_set_prec(sum,wprec); mpfr_set_prec(term,wprec); mpfr_set_prec(den,wprec);
+      }
+      if (!igamma_mpfr_value(a,a0) || !igamma_mpfr_value(x,x0))
+	break;
+      if (!mpfr_number_p(a) || !mpfr_number_p(x) || mpfr_sgn(a)<=0 || mpfr_sgn(x)<=0)
+	break;
+      mpfr_add_ui(den,a,1,MPFR_RNDN); // a+1
+      mpfr_mul_2ui(t,x,1,MPFR_RNDN); // 2*x
+      if (mpfr_cmp(t,den)>0)
+	break;
+      mpfr_log(t,x,MPFR_RNDN);
+      mpfr_mul(t,t,a,MPFR_RNDN);
+      mpfr_sub(t,t,x,MPFR_RNDN);
+      if (regularize)
+	mpfr_lngamma(term,den,MPFR_RNDN);
+      else
+	mpfr_log(term,a,MPFR_RNDN);
+      mpfr_sub(t,t,term,MPFR_RNDN); // a*ln(x)-x-lngamma(a+1), or a*ln(x)-x-ln(a)
+      long et=mpfr_zero_p(t)?0:long(mpfr_get_exp(t));
+      if (pass==0){
+	// past MPFR's exponent range (t below (emin-1)*ln(2) or above emax*ln(2)) exp(t) is 0 or infinite in pass 1 too:
+	// stop before the precision grows by t's exponent, which made a huge a pay for an MPFR lngamma at millions of bits
+	// (evalf(igamma(10^(10^6),1/10,1),30) took 93 s for the same unevaluated answer)
+	if (mpfr_cmp_d(t,(double(mpfr_get_emin())-1)*std::log(2.0))<0 || mpfr_cmp_d(t,double(mpfr_get_emax())*std::log(2.0))>0)
+	  break;
+	if (et>0)
+	  wprec=prec+64+et;
+	continue;
+      }
+      mpfr_exp(t,t,MPFR_RNDN);
+      if (mpfr_zero_p(t) || !mpfr_number_p(t))
+	break; // past MPFR's exponent range
+      mpfr_set_ui(sum,1,MPFR_RNDN);
+      mpfr_set_ui(term,1,MPFR_RNDN);
+      bool done=false;
+      for (long n=1;n<=wprec+64;++n){
+	mpfr_add_ui(den,a,(unsigned long) n,MPFR_RNDN); // a+n
+	mpfr_mul(term,term,x,MPFR_RNDN);
+	mpfr_div(term,term,den,MPFR_RNDN);
+	mpfr_add(sum,sum,term,MPFR_RNDN);
+	// the rest is below the last term (each ratio is at most 1/2), so the sum is complete when that term is
+	if (mpfr_zero_p(term) || long(mpfr_get_exp(term))<long(mpfr_get_exp(sum))-wprec-2){
+	  done=true;
+	  break;
+	}
+      }
+      if (!done)
+	break;
+      mpfr_t r;
+      mpfr_init2(r,prec);
+      mpfr_mul(r,t,sum,MPFR_RNDN);
+      res=real_object(r);
+      mpfr_clear(r);
+    }
+    mpfr_clears(a,x,t,sum,term,den,(mpfr_ptr) 0);
+    return res;
+  }
+#endif
+
   gen _lower_incomplete_gamma(const gen & args,GIAC_CONTEXT){
     if ( args.type==_STRNG && args.subtype==-1) return  args;
     if (args.type!=_VECT)
@@ -9528,6 +10091,15 @@ namespace giac {
       return lower_incomplete_gamma(v[0]._DOUBLE_val,v[1]._DOUBLE_val,s==3?!is_zero(v[2]):false,contextptr);
     if (s<2 || s>3)
       return gendimerr(contextptr);
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+    // the lower tail of MPFR arguments by its series where 2*x <= a+1 (before the is_zero test
+    // below, which took an MPFR x below epsilon for 0)
+    if (v[0].type==_REAL || v[1].type==_REAL){
+      gen r=igamma_lower_mpfr(v[0],v[1],s==3 && !is_zero(v[2]));
+      if (!is_undef(r))
+	return r;
+    }
+#endif
     if (s==2 && is_zero(v[1],contextptr))
       return 0;
     if (s==2 && v[1]==plus_inf)
@@ -10068,9 +10640,37 @@ namespace giac {
 	return gentypeerr(contextptr);
       double y=absdouble(ix._DOUBLE_val);
       int ndigits=16; // FIXME? use decimal_digits;
+#ifdef HAVE_LIBMPFR
+      // an MPFR s takes the terms its precision needs. With 16 digits' terms Eta (so Zeta) of a complex
+      // MPFR argument was right to about 20 digits at any Digits; a double met inside hid it until accurate_evalf_value
+      // (gen.cc) kept the sum MPFR, and then Zeta(1/2+i) at 40 and 60 digits agreed on wrong digits.
+      if (s.type==_REAL)
+	ndigits=giacmax(ndigits,bits2digits(mpfr_get_prec(s._REALptr->inf))+2);
+      if (s.type==_CPLX && s._CPLXptr->type==_REAL)
+	ndigits=giacmax(ndigits,bits2digits(mpfr_get_prec(s._CPLXptr->_REALptr->inf))+2);
+#endif
       double n=(std::log10(3*(1+2*y)*std::exp(y*M_PI/2))+ndigits)/std::log10(3.+std::sqrt(8.));
       if (is_inf(n))
 	return gensizeerr(contextptr);
+#ifdef HAVE_LIBMPFR
+      // with an MPFR s the terms are taken as numbers, (k+1)^-s with k+1 an MPFR float of the working
+      // precision, in alternate_series' recurrence: its symbolic substitution per term cost 0.6 ms a term at 200 digits.
+      if (!ndiff && ndigits>16){
+	int N=int(std::ceil(n)),nbits=digits2bits(ndigits);
+	if (N>1e6)
+	  return gensizeerr(contextptr);
+	gen d=normal((pow(3+2*sqrt(2,contextptr),N)+pow(3-2*sqrt(2,contextptr),N))/2,contextptr);
+	gen p=1;
+	gen c=d-p;
+	gen S=c;
+	for (int k=1;k<N;k++) {
+	  p=p*gen(k+N-1)*gen(k-N-1)/gen(k-inv(2,contextptr))/gen(k);
+	  c=-p-c;
+	  S=S+pow(accurate_evalf(gen(k+1),nbits),-s,contextptr)*c;
+	}
+	return (S/d).evalf(1,contextptr);
+      }
+#endif
       identificateur idx(" ");
       gen x(idx);
       gen res=alternate_series(inv(pow(idx+1,s,contextptr),contextptr)*pow(-ln(idx+1,contextptr),ndiff,contextptr),idx,int(std::ceil(n)),contextptr);

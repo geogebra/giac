@@ -176,6 +176,26 @@ namespace giac {
   static define_unary_function_eval (__lvar,&cklvar,_lvar_s);
   define_unary_function_ptr5( at_lvar ,alias_at_lvar,&__lvar,0,true);
 
+  // (a^n)^(p/d) with an odd n that d divides, an a with no numeric value and a >= 0 not proven
+  // (pow keeps it unfolded in gen.cc). As an extension, normal took the d-th root of a^n as a^(n/d), the
+  // real root ((x^3)^(1/3) = x), and the integrator, which normalizes first, gave x^2/2 for it; it is a plain variable.
+  static bool odd_root_of_free_power(const gen & e){
+    const gen & B=e._SYMBptr->feuille._VECTptr->front();
+    const gen & c=e._SYMBptr->feuille._VECTptr->back();
+    if (!B.is_symb_of_sommet(at_pow) || B._SYMBptr->feuille.type!=_VECT || B._SYMBptr->feuille._VECTptr->size()!=2)
+      return false;
+    const gen & a=B._SYMBptr->feuille._VECTptr->front();
+    const gen & n=B._SYMBptr->feuille._VECTptr->back();
+    if (n.type!=_INT_ || n.val%2==0 || n.val==1 || n.val==-1)
+      return false;
+    if (c.type!=_FRAC || c._FRACptr->den.type!=_INT_ || c._FRACptr->den.val==0 || n.val%c._FRACptr->den.val)
+      return false;
+    gen av=evalf_double(a,1,context0);
+    if (av.type==_DOUBLE_ || av.type==_CPLX)
+      return false;
+    return !is_greater(a,0,context0);
+  }
+
   static bool is_algebraic_EXTension(const gen & e){
     if (e.type==_EXT)
       return true;
@@ -183,6 +203,8 @@ namespace giac {
       return false;
     if ( (e._SYMBptr->sommet==at_sqrt) || (e._SYMBptr->sommet==at_rootof) )
       return true;
+    if ( (e._SYMBptr->sommet==at_pow) && odd_root_of_free_power(e) )
+      return false;
     if ( (e._SYMBptr->sommet==at_pow) && (e._SYMBptr->feuille._VECTptr->back().type==_FRAC) && (e._SYMBptr->feuille._VECTptr->back()._FRACptr->den.type==_INT_) &&(absint(e._SYMBptr->feuille._VECTptr->back()._FRACptr->den.val)<=MAX_ALG_EXT_ORDER_SIZE)  )
       return true;
     return false;
@@ -5151,13 +5173,15 @@ namespace giac {
           } // end variable can be eliminated
           // replace syst.back() using curP
           // code not tested, needs an example
-          for (int i=0;i<curP.size();++i){
-            fxnd(curP[i],ggn,ggd);
+          // the coefficient index is k, not i, which hid the variable's index: vars.begin()+i read past
+          // the end of vars for a factor of degree past the number of variables (simplify((sqrt(2)+i)^(1/3)) trapped the engine)
+          for (int k=0;k<curP.size();++k){
+            fxnd(curP[k],ggn,ggd);
             if (ggn.type==_EXT && ggn._EXTptr->type==_VECT){
               // vars[i] will be replaced using sep
               //gen dep=horner(*ggn._EXTptr->_VECTptr,sep)/ggd;
               gen dep=horner_rur(*ggn._EXTptr->_VECTptr,sep,vecteur(syst.begin(),syst.end()-1),vecteur(vars.begin(),vars.begin()+i),contextptr,ggd);
-              curP[i]=dep;
+              curP[k]=dep;
             }
           }
           syst.back()=r2e(curP,vars[i],contextptr);
@@ -5843,7 +5867,12 @@ namespace giac {
               vecteur v=*fbase._VECTptr;
               for (int i=0;i<v.size();i+=2){
                 int mult=v[i+1].val;
-                if (mult%den.val==0){
+                // for an odd den the root of f^mult is f^(mult/den) only for f >= 0; a factor
+                // with no numeric value and f >= 0 not proven stays in the root (normal((x^3)^(1/3)) was x)
+                gen fv=evalf_double(v[i],1,contextptr);
+                if (mult%den.val==0 && den.val%2 && fv.type!=_DOUBLE_ && fv.type!=_CPLX && !is_greater(v[i],0,contextptr))
+                  base2=base2*pow(v[i],mult,contextptr);
+                else if (mult%den.val==0){
                   if (den.val%2==0 && is_real(v[i],contextptr))
                     v[i]=abs(v[i],contextptr);
                   base1=base1*pow(v[i],mult*num.val/den.val,contextptr);

@@ -9387,6 +9387,11 @@ namespace giac {
 	}
       }
 #endif
+      // the subtype is the last argument's integer value; any other type (a fraction, a float, a name:
+      // convert(129,2,1/2)) has no val, and reading it took the subtype from the pointer's bits, so the answer depended on the
+      // heap ([129,1/2], pnt[129,1/2] or gr2d(logo([129,1/2]))). Refused as a bad argument (B. Parisse, 2026-11-24).
+      if (v.back().type!=_INT_)
+	return gensizeerr(contextptr);
       g.subtype=v.back().val;
       return g;
     }

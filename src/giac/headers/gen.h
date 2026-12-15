@@ -504,6 +504,9 @@ namespace giac {
   // Convert g to a real or complex object of precision nbits
   gen accurate_evalf(const gen & g,int nbits);
   vecteur accurate_evalf(const vecteur & v,int nbits);
+  // true when g, a result of accurate_evalf, is a number or a vector of numbers only.
+  bool accurate_evalf_is_number(const gen & g);
+  gen accurate_evalf_value(const gen & g,int nbits,const context * contextptr);
   std::string print_DOUBLE_(double d,GIAC_CONTEXT);
   bool islogo(const gen & g);
 

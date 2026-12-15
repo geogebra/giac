@@ -351,6 +351,21 @@ namespace giac {
   static define_unary_function_eval (__equal2list,&_equal2list,_equal2list_s);
   define_unary_function_ptr5( at_equal2list ,alias_at_equal2list,&__equal2list,0,true);
 
+  // a row of mrref's result is zero when its MPFR entries are exact zeros (the row reduction makes a
+  // cancellation an exact 0) and its other entries are zero for is_zero, as before: is_zero of an MPFR row is |x| <=
+  // 1e-12 at any Digits, and mrref leaves its rows multiplied by the pivots, so evalf([[1,1],[1,1+10^-20]]) at
+  // Digits 40, whose pivots are near 1e-20, had rank 0 (right 2)
+  static bool rank_row_zero(const gen & row){
+    if (row.type!=_VECT)
+      return is_zero(row);
+    const_iterateur it=row._VECTptr->begin(),itend=row._VECTptr->end();
+    for (;it!=itend;++it){
+      bool mpfr=it->type==_REAL || (it->type==_CPLX && (it->_CPLXptr->type==_REAL || (it->_CPLXptr+1)->type==_REAL));
+      if (mpfr ? !is_exactly_zero(*it) : !is_zero(*it))
+	return false;
+    }
+    return true;
+  }
   gen _rank(const gen & args,GIAC_CONTEXT){
     if ( args.type==_STRNG && args.subtype==-1) return  args;
     if (args.type!=_VECT)
@@ -358,10 +373,12 @@ namespace giac {
     matrice mr(*args._VECTptr);
     if (!ckmatrix(mr))
       return gensizeerr(contextptr);
+    unsigned rounded=float_pivot_rounding_count(); // the host reads the warning (a rank the rounding decided)
     mr=mrref(mr,contextptr);
+    float_pivot_rounding_warn(rounded,contextptr);
     int r=int(mr.size());
     for (;r;--r){
-      if (!is_zero(mr[r-1]))
+      if (!rank_row_zero(mr[r-1]))
 	break;
     }
     return r;
@@ -3119,7 +3136,8 @@ namespace giac {
       return freq_quantile(v,0.5,contextptr);
     if (!ckmatrix(v)){
       if (!is_fully_numeric(evalf(v,1,contextptr))){
-	islesscomplexthanf_sort(v.begin(),v.end());
+	if (!ascsort_list(v,contextptr)) // by value; undef, a name, a complex refused (stock: islesscomplexthanf_sort, by form)
+	  return ascsort_nonreal_err("median");
 	return v[int(std::ceil(v.size()/2.0))-1]; // v[(v.size()-1)/4];
       }
       bool nonreal;
@@ -3153,7 +3171,8 @@ namespace giac {
       return freq_quantile(v,0.25,contextptr);
     if (!ckmatrix(v)){
       if (!is_fully_numeric(evalf(v,1,contextptr))){
-	islesscomplexthanf_sort(v.begin(),v.end());
+	if (!ascsort_list(v,contextptr)) // by value; undef, a name, a complex refused (stock: islesscomplexthanf_sort, by form)
+	  return ascsort_nonreal_err("quartile1");
 	return v[int(std::ceil(v.size()/4.0))-1]; // v[(v.size()-1)/4];
       }
       bool nonreal;
@@ -3183,7 +3202,8 @@ namespace giac {
       return freq_quantile(v,0.75,contextptr);
     if (!ckmatrix(v)){
       if (!is_fully_numeric(evalf(v,1,contextptr))){
-	islesscomplexthanf_sort(v.begin(),v.end());
+	if (!ascsort_list(v,contextptr)) // by value; undef, a name, a complex refused (stock: islesscomplexthanf_sort, by form)
+	  return ascsort_nonreal_err("quartile3");
 	return v[int(std::ceil(3*v.size()/4.0))-1]; // v[(v.size()-1)/4];
       }
       bool nonreal;
@@ -3229,7 +3249,8 @@ namespace giac {
     if (!ckmatrix(v)){
       matrix=false;
       if (!is_fully_numeric(evalf(v,1,contextptr))){
-	islesscomplexthanf_sort(v.begin(),v.end());
+	if (!ascsort_list(v,contextptr)) // by value; undef, a name, a complex refused (stock: islesscomplexthanf_sort, by form)
+	  return ascsort_nonreal_err("quantile");
 	for (unsigned j=0;j<w.size();++j){
 	  gen tmp=evalf_double(w[j],1,contextptr);
 	  if (tmp.type!=_DOUBLE_ || tmp._DOUBLE_val<=0 || tmp._DOUBLE_val>=1)
@@ -3271,7 +3292,8 @@ namespace giac {
     bool nonreal;
     if (!ckmatrix(v)){
       if (!is_fully_numeric(evalf(v,1,contextptr))){
-	islesscomplexthanf_sort(v.begin(),v.end());
+	if (!ascsort_list(v,contextptr)) // by value; undef, a name, a complex refused (stock: islesscomplexthanf_sort, by form)
+	  return ascsort_nonreal_err("quartiles");
 	int s=int(v.size());
 	return makevecteur(v[0],v[int(std::ceil(s/4.))-1],v[int(std::ceil(s/2.))-1],v[int(std::ceil(3*s/4.))-1],v[s-1]);
       }
@@ -6179,6 +6201,9 @@ static define_unary_function_eval (__simplex_reduce,&_simplex_reduce,_simplex_re
 static define_unary_function_eval (__spline,&_spline,_spline_s);
   define_unary_function_ptr5( at_spline ,alias_at_spline,&__spline,0,true);
 
+  // the _INT_ beside a _ZINT is set with mpz_set_si, so a negative one keeps its sign (two's complement,
+  // unbounded, as mpz_and, mpz_ior and mpz_xor read it); mpz_set_ui read it as 2^32+v (bitand(-2,2^64-1) = 4294967294,
+  // bitor(-1,2^31) = 4294967295, bitand(-1,2^70) = 0).
   gen giac_bitand(const gen & a,const gen & b){
     register unsigned t=(a.type<< _DECALAGE) | b.type;
     if (!t)
@@ -6191,12 +6216,12 @@ static define_unary_function_eval (__spline,&_spline,_spline_s);
       return e;
     case _INT___ZINT: 
       e = new ref_mpz_t;
-      mpz_set_ui(e->z,a.val);
+      mpz_set_si(e->z,a.val);
       mpz_and(e->z,e->z,*b._ZINTptr);
       return(e);
     case _ZINT__INT_:
       e = new ref_mpz_t;
-      mpz_set_ui(e->z,b.val);
+      mpz_set_si(e->z,b.val);
       mpz_and(e->z,*a._ZINTptr,e->z);
       return(e);
     }
@@ -6214,12 +6239,12 @@ static define_unary_function_eval (__spline,&_spline,_spline_s);
       return(e);
     case _INT___ZINT: 
       e = new ref_mpz_t;
-      mpz_set_ui(e->z,a.val);
+      mpz_set_si(e->z,a.val);
       mpz_ior(e->z,e->z,*b._ZINTptr);
       return(e);
     case _ZINT__INT_:
       e = new ref_mpz_t;
-      mpz_set_ui(e->z,b.val);
+      mpz_set_si(e->z,b.val);
       mpz_ior(e->z,*a._ZINTptr,e->z);
       return(e);
     }
@@ -6237,20 +6262,29 @@ static define_unary_function_eval (__spline,&_spline,_spline_s);
       return(e);
     case _INT___ZINT: 
       e = new ref_mpz_t;
-      mpz_set_ui(e->z,a.val);
+      mpz_set_si(e->z,a.val);
       mpz_xor(e->z,e->z,*b._ZINTptr);
       return(e);
     case _ZINT__INT_:
       e = new ref_mpz_t;
-      mpz_set_ui(e->z,b.val);
+      mpz_set_si(e->z,b.val);
       mpz_xor(e->z,*a._ZINTptr,e->z);
       return(e);
     }
     return symbolic(at_bitxor,gen(makevecteur(a,b),_SEQ__VECT));
   }
 
+  // two integers of opposite signs differ in infinitely many bits (two's complement, unbounded), so
+  // hamdist refuses them (stock counted 31 bits of a small pair, hamdist(-1,2) = 30, and mpz_hamdist gives the largest
+  // bit count, hamdist(-2^40,2^40) = 4294967295); the _INT_ beside a _ZINT is set with mpz_set_si, as in giac_bitand,
+  // giac_bitor and giac_bitxor (mpz_set_ui read -1 as 2^32-1: hamdist(-1,2^40) = 33, hamdist(-1,-2^40) = 4294967295, right 40).
+  static bool hamdist_negative(const gen & g){
+    return g.type==_INT_?g.val<0:mpz_sgn(*g._ZINTptr)<0;
+  }
   gen giac_hamdist(const gen & a,const gen & b){
     unsigned long t=(a.type<< _DECALAGE) | b.type;
+    if ( (a.type==_INT_ || a.type==_ZINT) && (b.type==_INT_ || b.type==_ZINT) && hamdist_negative(a)!=hamdist_negative(b) )
+      return gensizeerr(gettext("hamdist: the integers have opposite signs"));
     if (t==0){
       unsigned res=0;
       unsigned val=a.val ^ b.val;
@@ -6271,11 +6305,11 @@ static define_unary_function_eval (__spline,&_spline,_spline_s);
       t=mpz_hamdist(*a._ZINTptr,*b._ZINTptr);
       break;
     case _INT___ZINT: 
-      mpz_set_ui(e->z,a.val);
+      mpz_set_si(e->z,a.val);
       t=mpz_hamdist(e->z,*b._ZINTptr);
       break;
     case _ZINT__INT_:
-      mpz_set_ui(e->z,b.val);
+      mpz_set_si(e->z,b.val);
       t=mpz_hamdist(*a._ZINTptr,e->z);
       break;
     default:

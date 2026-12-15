@@ -290,10 +290,18 @@ namespace giac {
   // protect_sort and _solve's comprim drop an entry == to the one before, and == of two MPFR parts
   // is is_zero of their difference (an absolute epsilon, 1e-12), so the pair 1 +- 5.7735E-16*i of
   // csolve(x^3-3*x+2+10^-30=0,x) at Digits > 14 was one root; two complex numbers whose imaginary parts have opposite
-  // strict signs are never one root
+  // strict signs are never one root; nor two real floats that differ by more than 10^-(Digits+3) of their size, the
+  // precision realroot isolated them to (1 -+ 5.7735E-16 of x^3-3*x+2-10^-30 were one root at Digits 40:
+  // realroot gave three intervals); two doubles only when they are equal
   static bool solve_same_root(const gen & a,const gen & b,GIAC_CONTEXT){
     if (!(a==b))
       return false;
+    if (a.type==_DOUBLE_ && b.type==_DOUBLE_)
+      return a._DOUBLE_val==b._DOUBLE_val;
+    if ((a.type==_DOUBLE_ || a.type==_REAL) && (b.type==_DOUBLE_ || b.type==_REAL)){
+      gen m=max(abs(a,contextptr),abs(b,contextptr),contextptr);
+      return is_greater(m*pow(gen(10),-(decimal_digits(contextptr)+3),contextptr),abs(a-b,contextptr),contextptr);
+    }
     return !(a.type==_CPLX && b.type==_CPLX && is_strictly_positive(-(*(a._CPLXptr+1))*(*(b._CPLXptr+1)),contextptr));
   }
 
@@ -762,11 +770,22 @@ namespace giac {
   // 1 +- 5.7735E-16*i), and realroot to epsilon (1e-12), which leaves digits past the 12th wrong at Digits 40.
   static vecteur cubic_huge_roots(const gen & c,bool complexmode,GIAC_CONTEXT){
     int D=decimal_digits(contextptr);
-    gen eps=inv(pow(gen(10),D+3),contextptr);
-    gen r=_realroot(gen(makevecteur(c,eps,at_evalf),_SEQ__VECT),contextptr);
+    // at Digits <= 14 isolated to 10^-20 and each centre rounded to the nearest double from 128 bits, so two roots
+    // closer than 10^-(Digits+3) (1 -+ 5.7735E-16 of x^3-3*x+2-10^-30) stay two doubles, which solve_same_root keeps apart
+    // (realroot's own evalf gave 1.0 for both)
+    gen eps=inv(pow(gen(10),(D>14?D+3:20)),contextptr);
+    gen r=_realroot(D>14?gen(makevecteur(c,eps,at_evalf),_SEQ__VECT):gen(makevecteur(c,eps),_SEQ__VECT),contextptr);
     vecteur res;
-    if (r.type==_VECT)
+    if (r.type==_VECT && D>14)
       res=*r._VECTptr;
+    for (int k=0;D<=14 && r.type==_VECT && k<int(r._VECTptr->size());++k){
+      gen it=(*r._VECTptr)[k];
+      if (it.type!=_VECT || it._VECTptr->empty())
+	continue;
+      gen I=it._VECTptr->front();
+      gen m=(I.type==_VECT && I._VECTptr->size()==2)?(I._VECTptr->front()+I._VECTptr->back())/2:I;
+      res.push_back(evalf_double(accurate_evalf(m,128),1,contextptr));
+    }
     if (!complexmode)
       return res;
     gen b=_complexroot(gen(makevecteur(c,inv(pow(gen(10),2*D+20),contextptr)),_SEQ__VECT),contextptr);
@@ -5787,7 +5806,38 @@ namespace giac {
 	if (res==1)
 	  return A;
       }
-      A=mtran(sl);
+      // a matrix of doubles (Digits <= 14) whose largest |entry| is below 1 is scaled by a power of 2 S (exact)
+      // to a largest |entry| in [1,2): the double row reduction of [sl|-x] took a pivot below 1e-12 for 0 when x sets the
+      // scale (linsolve(evalf([[10^-13,2*10^-13],[3*10^-13,4*10^-13]]),[1,1]) at Digits 12 = [], right [-1e13,1e13]);
+      // (sl/S).y = x gives sl.(y/S) = x, and the kernel of sl/S is the kernel of sl
+      gen S(1);
+      {
+	double s=0;
+	bool dbl=true;
+	for (unsigned i=0;dbl && i<n;++i){
+	  const vecteur & w=*sl[i]._VECTptr;
+	  for (unsigned j=0;dbl && j<w.size();++j){
+	    if (w[j].type==_DOUBLE_){
+	      double t=absdouble(w[j]._DOUBLE_val);
+	      if (t>s) s=t;
+	    }
+	    else
+	      dbl=is_exactly_zero(w[j]);
+	  }
+	}
+	if (dbl && s>0 && s<1){
+	  int e;
+	  std::frexp(s,&e);
+	  S=gen(std::ldexp(1.0,e-1));
+	}
+      }
+      if (is_one(S))
+	A=mtran(sl);
+      else {
+	vecteur slS;
+	multvecteur(inv(S,contextptr),sl,slS);
+	A=mtran(slS);
+      }
       if (ckmatrix(x)){
 	if (x.size()==1){
 	  if (x.front()._VECTptr->size()!=n)
@@ -5819,6 +5869,8 @@ namespace giac {
       if (is_zero(last,contextptr))
 	return vecteur(0);
       gen R=Bend/last;
+      if (!is_one(S))
+	R=rdiv(R,S,contextptr);
       // The solution is sum(B[k]*Ck+Blast/last)
       int s=int(B.size());
       for (int k=0;k<s-1;k++)
@@ -5974,8 +6026,7 @@ namespace giac {
     }
   }
 
-  gen _linsolve(const gen & args,GIAC_CONTEXT){
-    if ( args.type==_STRNG && args.subtype==-1) return  args;
+  static gen linsolve_args(const gen & args,GIAC_CONTEXT){
     vecteur v(plotpreprocess(args,contextptr));
     if (is_undef(v))
       return v;
@@ -6047,13 +6098,16 @@ namespace giac {
       else 
 	b=mtran(*v[1]._VECTptr);
       if (n>=2){
-	if (is_zero(m[0][1],contextptr)){
+	// triangular means exact zeros: is_zero of a float is |x| <= 1e-12 at any Digits, so a matrix of
+	// floats near 1e-13 was taken as triangular (linsolve(evalf([[10^-13,2*10^-13],[3*10^-13,4*10^-13]]),[1,1])
+	// = [1e13,-5e12], right [-1e13,1e13])
+	if (is_exactly_zero(m[0][1])){
 	  // lower triangular?
 	  bool lower=true;
 	  for (int i=0;lower && i<n;++i){
 	    vecteur & v=*m[i]._VECTptr;
 	    for (int j=i+1;lower && j<n;++j){
-	      lower=is_zero(v[j]);
+	      lower=is_exactly_zero(v[j]);
 	    }
 	  }
 	  if (lower){
@@ -6072,7 +6126,7 @@ namespace giac {
 	for (int i=1;upper && i<n;++i){
 	  vecteur & v=*m[i]._VECTptr;
 	  for (int j=0;upper && j<i;++j){
-	    upper=is_zero(v[j]);
+	    upper=is_exactly_zero(v[j]);
 	  }
 	}
 	if (upper){
@@ -6093,6 +6147,22 @@ namespace giac {
     gen res= linsolve(syst,v[1],contextptr);
     if (eq)
       res=_list2exp(makesequence(res,v[1]),contextptr);
+    return res;
+  }
+  // a float system whose row reduction lost a pivot to the rounding (vecteur.cc float_pivot_lost) is not
+  // solved at this precision: its matrix is singular but for the rounding, or nearly so, and the solution was noise
+  // (linsolve(approx(A)^2,[3,1,pi]) for A = [[10!,3,0],[5,pi,0.001],[10!+5,3+pi,0.001]], row 3 = row 1 + row 2, was
+  // [-1.45e27,1.75e33,-5.51e36] at Digits 40; right: no solution, as 3+1 is not pi)
+  gen _linsolve(const gen & args,GIAC_CONTEXT){
+    if ( args.type==_STRNG && args.subtype==-1) return  args;
+    unsigned lost=float_pivot_lost_count();
+    gen res=linsolve_args(args,contextptr);
+    if (float_pivot_lost_count()!=lost && !is_undef(res)){
+#ifndef NO_STDEXCEPT
+      setsizeerr(gettext("Not invertible")); // thrown, as inv's is: a try block in a program catches it
+#endif
+      return gensizeerr(gettext("Not invertible"));
+    }
     return res;
   }
   static const char _linsolve_s []="linsolve";

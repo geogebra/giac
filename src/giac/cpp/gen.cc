@@ -2516,6 +2516,48 @@ namespace giac {
     return res;
   }
 
+  // sym_add, sym_sub, rdiv and _division (rpn.cc) bring an exact operand to the precision of an MPFR one with
+  // accurate_evalf and call themselves again when the result is_approx. For a vector is_approx is has_num_coeff (one float
+  // entry is enough), and accurate_evalf leaves a symbolic constant symbolic (exp(1) becomes exp(1.0)), so a vector holding
+  // a float and exp(1), sqrt(2), ln(2) or sin(1) came back as it was and the call repeated until the stack overflowed:
+  // [0.1,exp(1)]/2, [0.1,exp(1)]+2.0, 2.0-[0.1,exp(1)] at Digits > 14 (a typed decimal is an MPFR float there), so
+  // exp(approx([[0.1,exp(1),pi],[5,2,7],[exp(1),7,9.81]]/10^4)) killed the engine. A vector counts as converted only when
+  // every entry is a number; otherwise the callers go on with has_evalf's value, as for a symbolic scalar.
+  bool accurate_evalf_is_number(const gen & g){
+    return g.is_approx() && (g.type!=_VECT || is_fully_numeric(g));
+  }
+
+  // accurate_evalf leaves a product or a quotient of a symbolic constant symbolic (pi/10^11 becomes
+  // pi_mpfr*1e-11, no number), and the callers then went on with has_evalf's value at the context's Digits. Vector and
+  // matrix arithmetic (addvecteur, multvecteur, mmult) calls them with context0, whose Digits is the default, so such an
+  // entry beside an MPFR float was a double: [[pi]]/10^11+evalf([[30000000]]) = [[30000000.0]] at Digits 30 (the scalar
+  // sum was right), 10^14*[[pi]]+evalf([[2]]) lost 10^14*pi's digits past the 16th. accurate_evalf_value takes the
+  // value at the larger of the MPFR operand's precision (nbits) and the context's Digits (_round(x,n)'s 60-bit 10^n keeps
+  // x at Digits); a vector keeps accurate_evalf's result, and a value with no float stays as it was.
+  gen accurate_evalf_value(const gen & g,int nbits,GIAC_CONTEXT){
+    gen res=accurate_evalf(g,nbits);
+    if (g.type==_VECT || accurate_evalf_is_number(res))
+      return res;
+    int save=decimal_digits(contextptr);
+    set_decimal_digits(giacmax(bits2digits(nbits),save),contextptr);
+    gen v;
+    bool ok=false;
+#ifndef NO_STDEXCEPT
+    try {
+#endif
+      ok=has_evalf(g,v,1,contextptr);
+#ifndef NO_STDEXCEPT
+    } catch (...) {
+      set_decimal_digits(save,contextptr);
+      throw;
+    }
+#endif
+    set_decimal_digits(save,contextptr);
+    if (ok && v.is_approx())
+      return v;
+    return res;
+  }
+
   gen evalf(const gen & e,int level,const context * contextptr){ 
     return e.evalf(level,contextptr); 
   }
@@ -4227,7 +4269,11 @@ namespace giac {
       if (u==at_ln)
 	return real_abs(s,contextptr);
       if (!has_i(s)){
-	if (u==at_exp || ( (u==at_sqrt && is_positive(f,contextptr)) || (u==at_pow && f[1]==plus_one_half && is_positive(f[0],contextptr)) ) )
+	// no literal i in z is not a real z (abs(exp(asin(pi))) returned exp(asin(pi)), a complex
+	// number); abs(exp(z)) is exp(re(z)), and z itself only where im(z) is proven 0.
+	if (u==at_exp)
+	  return is_real(f,contextptr)?gen(s):exp(re(f,contextptr),contextptr);
+	if ( (u==at_sqrt && is_positive(f,contextptr)) || (u==at_pow && f[1]==plus_one_half && is_positive(f[0],contextptr)) )
 	  return s;
 	// if (calc_mode(contextptr)==1 && u==at_pow && f.type==_VECT && f._VECTptr->size()==2 && f._VECTptr->back()==plus_one_half && is_positive(f[0],contextptr)) return s;
       }
@@ -4423,6 +4469,18 @@ namespace giac {
     return res;
   }
 
+  // arg's range is (-pi,pi], _smod's for the modulus 2*pi is [-pi,pi) (x-m*round(x/m), round(1/2)=1), so
+  // pi, the arg of a negative real, came back as -pi. A result whose double is within 1e-9 of -pi, has no float and that
+  // recursive_normal proves equal to -pi is pi; an inexact one (a float, or an exact value not equal to -pi) stays.
+  static gen arg_smod_principal(const gen & g,GIAC_CONTEXT){
+    gen gd=evalf_double(g,1,contextptr);
+    if (gd.type!=_DOUBLE_ || fabs(gd._DOUBLE_val+M_PI)>1e-9 || has_num_coeff(g))
+      return g;
+    if (is_exactly_zero(recursive_normal(g+cst_pi,contextptr)))
+      return cst_pi;
+    return g;
+  }
+
   gen arg(const gen & a,GIAC_CONTEXT){ 
     if (a.type==_CPLX && a._CPLXptr->type==_DOUBLE_ && (a._CPLXptr+1)->type==_DOUBLE_){
       double d=atan2((a._CPLXptr+1)->_DOUBLE_val,a._CPLXptr->_DOUBLE_val);
@@ -4450,11 +4508,11 @@ namespace giac {
       gen af=a._SYMBptr->feuille;
       if (af.type==_VECT && af._VECTptr->size()==2){
 	gen res=im(ln(af._VECTptr->front(),contextptr)*af._VECTptr->back(),contextptr);
-	return _smod(makesequence(res,cst_two_pi),contextptr);
+	return arg_smod_principal(_smod(makesequence(res,cst_two_pi),contextptr),contextptr);
       }
     }
     if (a.is_symb_of_sommet(at_exp))
-      return _smod(makesequence(im(a._SYMBptr->feuille,contextptr),cst_two_pi),contextptr);
+      return arg_smod_principal(_smod(makesequence(im(a._SYMBptr->feuille,contextptr),cst_two_pi),contextptr),contextptr);
     if (a.is_symb_of_sommet(at_prod)){
       const gen & af=a._SYMBptr->feuille;
       if (af.type==_VECT){
@@ -4469,7 +4527,7 @@ namespace giac {
 	  }
 	}
 	if (nonzero>1)
-	  return _smod(makesequence(res,cst_two_pi),contextptr);	
+	  return arg_smod_principal(_smod(makesequence(res,cst_two_pi),contextptr),contextptr);	
 	return res;
       }
     }
@@ -5250,8 +5308,8 @@ namespace giac {
 	    b2=convert_interval(b,mpfi_get_prec(ptr->infsup),contextptr);
 	  else
 #endif	  
-	    b2=accurate_evalf(b,mpfr_get_prec(a._REALptr->inf));
-	  if (b2.is_approx())
+	    b2=accurate_evalf_value(b,mpfr_get_prec(a._REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(b2))
 	    return a+b2;
 	}
 	if (a.type==_CPLX && a._CPLXptr->type==_REAL){
@@ -5261,8 +5319,8 @@ namespace giac {
 	    b2=convert_interval(b,mpfi_get_prec(ptr->infsup),contextptr);
 	  else
 #endif	  
-	    b2=accurate_evalf(b,mpfr_get_prec(a._CPLXptr->_REALptr->inf));
-	  if (b2.is_approx())
+	    b2=accurate_evalf_value(b,mpfr_get_prec(a._CPLXptr->_REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(b2))
 	    return a+b2;
 	}
 #endif
@@ -5280,8 +5338,8 @@ namespace giac {
 	    a2=convert_interval(a,mpfi_get_prec(ptr->infsup),contextptr);
 	  else
 #endif	  
-	    a2=accurate_evalf(a,mpfr_get_prec(b._REALptr->inf));
-	  if (a2.is_approx())
+	    a2=accurate_evalf_value(a,mpfr_get_prec(b._REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(a2))
 	    return a2+b;
 	}
 	if (b.type==_CPLX && b._CPLXptr->type==_REAL){
@@ -5291,8 +5349,8 @@ namespace giac {
 	    a2=convert_interval(a,mpfi_get_prec(ptr->infsup),contextptr);
 	  else
 #endif	  
-	    a2=accurate_evalf(a,mpfr_get_prec(b._CPLXptr->_REALptr->inf));
-	  if (a2.is_approx())
+	    a2=accurate_evalf_value(a,mpfr_get_prec(b._CPLXptr->_REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(a2))
 	    return a2+b;
 	}
 #endif
@@ -5910,8 +5968,8 @@ namespace giac {
       if (has_evalf(b,b1,1,contextptr) && (b.type!=b1.type || b!=b1)){
 #ifdef HAVE_LIBMPFR
 	if (a.type==_REAL){
-	  gen b2=accurate_evalf(b,mpfr_get_prec(a._REALptr->inf));
-	  if (b2.is_approx())
+	  gen b2=accurate_evalf_value(b,mpfr_get_prec(a._REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(b2))
 	    return a-b2;
 	}
 #endif
@@ -5923,8 +5981,8 @@ namespace giac {
       if (has_evalf(a,a1,1,contextptr) && (a.type!=a1.type || a!=a1)){
 #ifdef HAVE_LIBMPFR
 	if (a.type==_REAL){
-	  gen a2=accurate_evalf(a,mpfr_get_prec(b._REALptr->inf));
-	  if (a2.is_approx())
+	  gen a2=accurate_evalf_value(a,mpfr_get_prec(b._REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(a2))
 	    return a2-b;
 	}
 #endif
@@ -7050,10 +7108,27 @@ namespace giac {
     if (c.type==_INT_ || is_integer(c))
       return 1;
     gen cv=evalf_double(c,1,contextptr);
-    if (cv.type!=_DOUBLE_ || cv._DOUBLE_val==std::floor(cv._DOUBLE_val))
+    // a c whose double is complex (two double parts) goes on to the test on
+    // im(b*ln(a)) as a real c that is not an integer does ((1904^asin(pi))^(i/2) was 1904^(i/2*asin(pi))); a c with
+    // no numeric value keeps the rule.
+    if (cv.type==_DOUBLE_){
+      if (cv._DOUBLE_val==std::floor(cv._DOUBLE_val))
+        return 1;
+    }
+    else if (cv.type!=_CPLX || cv._CPLXptr->type!=_DOUBLE_ || (cv._CPLXptr+1)->type!=_DOUBLE_)
       return 1;
     gen av=evalf_double(a,1,contextptr),bv=evalf_double(b,1,contextptr);
-    if (bv.type!=_DOUBLE_)
+    // a b whose double is complex (two double parts) is decided as a real one, on
+    // im(b*ln(a)) = im(b)*ln|a|+re(b)*arg(a); a real a >= 0 keeps the rule only for a real b ((1904^asin(pi))^(57/5)
+    // was 1904^(57/5*asin(pi)), whose im(b*ln(a)) is -13.68).
+    double bd,bi;
+    if (bv.type==_DOUBLE_){
+      bd=bv._DOUBLE_val; bi=0;
+    }
+    else if (bv.type==_CPLX && bv._CPLXptr->type==_DOUBLE_ && (bv._CPLXptr+1)->type==_DOUBLE_){
+      bd=bv._CPLXptr->_DOUBLE_val; bi=(bv._CPLXptr+1)->_DOUBLE_val;
+    }
+    else
       return 1;
     double re,im;
     if (av.type==_DOUBLE_){
@@ -7062,15 +7137,27 @@ namespace giac {
     else if (av.type==_CPLX && av._CPLXptr->type==_DOUBLE_ && (av._CPLXptr+1)->type==_DOUBLE_){
       re=av._CPLXptr->_DOUBLE_val; im=(av._CPLXptr+1)->_DOUBLE_val;
     }
-    else
+    else {
+      // (a^n)^(p/n) with an odd n and an a with no numeric value is a^p only where a >= 0 is
+      // proven (an assumed x>=0, x^2+1, exp(x)): for a negative real a the principal value is |a|^p*e^(i*p*pi/n), so
+      // (x^3)^(1/3) = x claimed the real root ((-1/8)^(1/3) is 0.25+0.433*i, not -0.5). Elsewhere the power stays.
+      if (b.type==_INT_ && b.val%2!=0 && b.val!=1 && b.val!=-1){
+        gen bc=b*c;
+        if (bc.type>_IDNT)
+          bc=normal(bc,contextptr);
+        if (is_integer(bc))
+          return is_greater(a,0,contextptr)?1:0;
+      }
       return 1;
-    double bd=bv._DOUBLE_val;
-    if (im==0 && (re>=0 || (bd==std::floor(bd) && std::fmod(bd,2.0)==0)))
+    }
+    if (im==0 && bi==0 && (re>=0 || (bd==std::floor(bd) && std::fmod(bd,2.0)==0)))
       return 1;
     double t=bd*std::atan2(im,re); // im(b*ln(a))
+    if (bi!=0) // an ln|a| that is not finite (a's double 0 or past the range) gives no finite t: the power stays
+      t+=bi*std::log(std::hypot(re,im));
     if (!(std::abs(t)<M_PI*(1-1e-9)))
       return 0;
-    return im==0?1:2;
+    return im==0 && bi==0?1:2;
   }
 
   // (e^a)^b is e^(a*b) only when b is an integer or im(a) lies in (-pi,pi]; the rule took
@@ -7409,7 +7496,15 @@ namespace giac {
 	if (exponent.type!=_INT_ || !res.is_symb_of_sommet(at_exp))
 	  return res;
       }
-      if (u==at_inv && base._SYMBptr->feuille.type==_SYMB && (base._SYMBptr->feuille._SYMBptr->sommet==at_exp ||base._SYMBptr->feuille._SYMBptr->sommet==at_pow)) 
+      // (1/f)^c = 1/f^c for f = exp(a) or b^n fails where f is a negative real and c is no
+      // integer (it gives the conjugate of the principal value): sqrt(1/(pi-4)^3) became 1/sqrt((pi-4)^3), -1.257*i
+      // (right +1.257*i), and sqrt(1/(pi-4)^3)*sqrt((pi-4)^3) was 1 (right -1). The rule now runs for an integer c,
+      // an f with no numeric value (a free name: Giac's real-variable form, sqrt(1/x^3) as before) or an f whose sign
+      // Giac proves 1 (as sqrt(1/f) and ln(1/f) ask in usual.cc); elsewhere the power stays as typed and its
+      // evalf is the principal value.
+      gen invf;
+      if (u==at_inv && base._SYMBptr->feuille.type==_SYMB && (base._SYMBptr->feuille._SYMBptr->sommet==at_exp ||base._SYMBptr->feuille._SYMBptr->sommet==at_pow)
+          && (is_integer(exponent) || !has_evalf(base._SYMBptr->feuille,invf,1,contextptr) || is_one(sign(base._SYMBptr->feuille,contextptr))))
 	return inv(pow(base._SYMBptr->feuille,exponent,contextptr),contextptr);
       int powpow=(u==at_pow && !has_i(base))?pow_of_pow_branch(base._SYMBptr->feuille[0],base._SYMBptr->feuille[1],exponent,contextptr):0;
       if (powpow){ // was u==at_pow && !has_i(base)
@@ -7567,6 +7662,12 @@ namespace giac {
 	  return base;
 	if (is_minus_one(d))
 	  return unsigned_inf;
+	// an exponent whose sign is neither 1 nor -1 gave undef, but 0^x is 0 when re(x) > 0:
+	// 0^(1+i) = 0, 0^exp(sqrt(sin(4))) = 0 (real part cos(0.8699)); a real part that is 0 or negative (0^i, 0^exp(2*sqrt(sin(4))),
+	// real part -0.168) keeps undef. Giac's exact re(x) decides; an x with a free name keeps undef
+	gen ef;
+	if (exponent.type!=_VECT && has_evalf(exponent,ef,1,contextptr) && is_one(sign(re(exponent,contextptr),contextptr)))
+	  return base;
 #else
 	bool b=has_evalf(exponent,d,1,contextptr);
 	if (b && is_positive(exponent,contextptr)) 
@@ -7777,7 +7878,7 @@ namespace giac {
 	    b2=convert_interval(b,mpfi_get_prec(ptr->infsup),contextptr);
 	  else
 #endif	  
-	    b2=accurate_evalf(b,mpfr_get_prec(a._REALptr->inf));
+	    b2=accurate_evalf_value(b,mpfr_get_prec(a._REALptr->inf),contextptr);
 	  if (b2.is_approx())
 	    return (*a._REALptr)*b2;
 	}
@@ -7788,7 +7889,7 @@ namespace giac {
 	    b2=convert_interval(b,mpfi_get_prec(ptr->infsup),contextptr);
 	  else
 #endif	  
-	    b2=accurate_evalf(b,mpfr_get_prec(a._CPLXptr->_REALptr->inf));
+	    b2=accurate_evalf_value(b,mpfr_get_prec(a._CPLXptr->_REALptr->inf),contextptr);
 	  if (b2.is_approx())
 	    return a*b2;
 	}
@@ -7807,7 +7908,7 @@ namespace giac {
 	    a2=convert_interval(a,mpfi_get_prec(ptr->infsup),contextptr);
 	  else
 #endif	  
-	    a2=accurate_evalf(a,mpfr_get_prec(b._REALptr->inf));
+	    a2=accurate_evalf_value(a,mpfr_get_prec(b._REALptr->inf),contextptr);
 	  if (a2.is_approx())
 	    return a2*b;
 	}
@@ -7818,7 +7919,7 @@ namespace giac {
 	    a2=convert_interval(a,mpfi_get_prec(ptr->infsup),contextptr);
 	  else
 #endif	  
-	    a2=accurate_evalf(a,mpfr_get_prec(b._CPLXptr->_REALptr->inf));
+	    a2=accurate_evalf_value(a,mpfr_get_prec(b._CPLXptr->_REALptr->inf),contextptr);
 	  if (a2.is_approx())
 	    return a2*b;
 	}
@@ -8732,13 +8833,13 @@ namespace giac {
 	if (has_evalf(b,b1,1,contextptr) && (b.type!=b1.type || b!=b1)){
 #ifdef HAVE_LIBMPFR
 	if (a.type==_REAL){
-	  gen b2=accurate_evalf(b,mpfr_get_prec(a._REALptr->inf));
-	  if (b2.is_approx())
+	  gen b2=accurate_evalf_value(b,mpfr_get_prec(a._REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(b2))
 	    return rdiv(a,b2,contextptr);
 	}
 	if (a.type==_CPLX && a._CPLXptr->type==_REAL){
-	  gen b2=accurate_evalf(b,mpfr_get_prec(a._CPLXptr->_REALptr->inf));
-	  if (b2.is_approx())
+	  gen b2=accurate_evalf_value(b,mpfr_get_prec(a._CPLXptr->_REALptr->inf),contextptr);
+	  if (accurate_evalf_is_number(b2))
 	    return rdiv(a,b2,contextptr);
 	}
 #endif
@@ -8750,13 +8851,13 @@ namespace giac {
 	if (has_evalf(a,a1,1,contextptr) && (a.type!=a1.type || a!=a1)){
 #ifdef HAVE_LIBMPFR
 	  if (b.type==_REAL){
-	    gen a2=accurate_evalf(a,mpfr_get_prec(b._REALptr->inf));
-	    if (a2.is_approx())
+	    gen a2=accurate_evalf_value(a,mpfr_get_prec(b._REALptr->inf),contextptr);
+	    if (accurate_evalf_is_number(a2))
 	      return rdiv(a2,b,contextptr);
 	  }
 	  if (b.type==_CPLX && b._CPLXptr->type==_REAL){
-	    gen a2=accurate_evalf(a,mpfr_get_prec(b._CPLXptr->_REALptr->inf));
-	    if (a2.is_approx())
+	    gen a2=accurate_evalf_value(a,mpfr_get_prec(b._CPLXptr->_REALptr->inf),contextptr);
+	    if (accurate_evalf_is_number(a2))
 	      return rdiv(a2,b,contextptr);
 	  }
 #endif
@@ -9478,12 +9579,34 @@ namespace giac {
     if (is_equal(a))
       return apply_to_equal(a,sign,contextptr);
     if (complex_mode(contextptr)==0 && !has_i(a)){
-      if (a.is_symb_of_sommet(at_exp))
-	return 1;
+      if (a.is_symb_of_sommet(at_exp)){
+	// exp(z) was taken as positive for any z with no literal i, right for a real-assumed name
+	// (sign(exp(x)) = 1) but not for a constant with a non-real value: sign(exp(sqrt(sin(4)))) was 1 (sin 4 < 0, so
+	// exp(z) = exp(i*sqrt(-sin(4))), its own sign), and 0^x, which asks sign(x), gave 0^exp(2*sqrt(sin(4))) = 0 (real part
+	// -0.168). A z with a numeric value now gives exp(i*im(z)), 1 when Giac's exact im(z) is 0
+	gen z=a._SYMBptr->feuille,zf;
+	if (!has_evalf(z,zf,1,contextptr))
+	  return 1;
+	return exp(cst_i*im(z,contextptr),contextptr);
+      }
       if (a.is_symb_of_sommet(at_pow)){
 	gen f=a._SYMBptr->feuille[1];
-	if (f.type==_FRAC && f._FRACptr->den.type==_INT_ && f._FRACptr->den.val %2==0)
-	  return 1;
+	if (f.type==_FRAC && f._FRACptr->den.type==_INT_ && f._FRACptr->den.val %2==0){
+	  // a root with an even denominator was taken as non-negative without its radicand's sign,
+	  // right for a real-assumed name (sign(sqrt(x)) = 1) but not for a constant: sign(sqrt(sin(4))) was 1 (sin 4 < 0, so
+	  // sqrt(sin(4)) = 0.8699...*i and its sign is i), and 0^x, which asks sign(x), gave 0^sqrt(sin(4)) = 0 (no value, as
+	  // 0^i). A radicand b with a numeric value now asks sign(b): 1 keeps 1, -1 gives exp(i*pi*f) (the principal power,
+	  // b^f = |b|^f*exp(i*pi*f)), anything else leaves sign unevaluated
+	  gen b=a._SYMBptr->feuille[0],bf;
+	  if (!has_evalf(b,bf,1,contextptr))
+	    return 1;
+	  gen s=sign(b,contextptr);
+	  if (is_one(s))
+	    return 1;
+	  if (is_minus_one(s))
+	    return exp(cst_i*cst_pi*f,contextptr);
+	  return new_ref_symbolic(symbolic(at_sign,a));
+	}
       }
     }
     if (a.is_symb_of_sommet(at_neg) && !is_inf(a))

@@ -1634,6 +1634,30 @@ namespace giac {
 	  return quotesubst(res,tmp,v[1],contextptr);
 	}
 	v=quote_eval(v,makevecteur(v[1]),contextptr);
+	// a real number bound that is not whole is rounded inwards, the whole k from ceil(a) to
+	// floor(b), as intg.cc's _sum does (sum(k,k,3/2,3) = 5). The polynomial route below interpolated it through Gamma:
+	// product(k,k,1,5/2) was 15*sqrt(pi)/8 (1*2 = 2), product(k,k,3/2,3) 12*sqrt(pi)/pi (2*3 = 6), product(k,k,1,1/2)
+	// sqrt(pi)/2 (the empty product 1). A float bound gives a float, as sum's numeval (product(k,k,1,2.5) = 2.0); a free
+	// or complex bound stays as it was (product(k,k,1,n) = n!)
+	bool rounded=false,numeval=false;
+	for (int j=2;j<4;++j){
+	  if (is_integer(v[j]) || is_inf(v[j]) || is_undef(v[j]))
+	    continue;
+	  gen f=evalf_double(v[j],1,contextptr);
+	  if (f.type!=_DOUBLE_ || my_isinf(f._DOUBLE_val) || my_isnan(f._DOUBLE_val) || (v[j].type!=_FRAC && f._DOUBLE_val==std::floor(f._DOUBLE_val)))
+	    continue;
+	  gen w=j==2?_ceil(v[j],contextptr):_floor(v[j],contextptr);
+	  if (!is_integer(w))
+	    continue;
+	  if (v[j].type!=_FRAC)
+	    numeval=true;
+	  v[j]=w;
+	  rounded=true;
+	}
+	if (rounded){
+	  gen res=_product(gen(v,_SEQ__VECT),contextptr);
+	  return numeval?evalf(res,1,contextptr):res;
+	}
 	gen n=v[1];
 	vecteur lv(1,n);
 	lvar(v[0],lv);

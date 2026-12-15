@@ -131,6 +131,8 @@ namespace giac {
   matrice ascsort(const matrice & m,bool column=true);
   // nonreal is set (and an empty matrix returned) when an element's evalf is no real float
   matrice ascsort(const matrice & m,bool column,bool & nonreal);
+  // sorts a list by value (an exact element kept as it is); false when an element's evalf is no real float or +-inf
+  bool ascsort_list(vecteur & v,GIAC_CONTEXT);
 
   vecteur hermite(int n);
   gen _divergence(const gen &,GIAC_CONTEXT);  

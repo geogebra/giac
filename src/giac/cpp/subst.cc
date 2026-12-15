@@ -2429,7 +2429,9 @@ namespace giac {
 	if (!vbasevar.empty() && vexp.type==_FRAC && vexp._FRACptr->num==1 && vexp._FRACptr->den.type==_INT_){
 	  for (int j=0;j<vbasevar.size();++j){
 	    gen var=vbasevar[j],a,b;
-	    if (var.type==_IDNT && is_linear_wrt(vbase,var,a,b,contextptr) && !is_zero(a=ratnormal(a,contextptr))){
+	    // pi is an identifier too, but no variable: substituting pi^den for it (pi for sqrt(pi)) and evaluating made
+	    // cos(sqrt(pi)) the constant cos(pi) = -1 (and exp(i*sqrt(pi)) -1, tan(sqrt(pi)) 0); its root stays as it is
+	    if (var.type==_IDNT && var!=cst_pi && is_linear_wrt(vbase,var,a,b,contextptr) && !is_zero(a=ratnormal(a,contextptr))){
 	      // vbase=(a*var+b)^1/vexp.den
 	      // replace a*var+b by t^vexp.den, hence var=(t^vexp.den-b)/a
 	      gen e2;

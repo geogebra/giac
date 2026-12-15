@@ -4896,18 +4896,20 @@ namespace giac {
     return true;
   }
 
+  // an entry counts as zero only when it is an exact zero (is_exactly_zero), never within is_zero's absolute
+  // epsilon (1e-12 at any Digits): a float matrix of tiny entries is as dense as any other.
   double matrix_density(const matrice & a){
     int z=0,c=0;
     const_iterateur it=a.begin(),itend=a.end();
     for (;it!=itend;++it){
       if (it->type!=_VECT){
-	if (is_zero(*it)) ++z;
+	if (is_exactly_zero(*it)) ++z;
 	++c;
 	continue;
       }
       const_iterateur jt=it->_VECTptr->begin(),jtend=it->_VECTptr->end();
       for (;jt!=jtend;++jt){
-	if (is_zero(*jt)) ++z;
+	if (is_exactly_zero(*jt)) ++z;
 	++c;
       }
     }
@@ -5012,10 +5014,12 @@ namespace giac {
 	      itbb[i]=itb->_VECTptr->begin();
 	    for (;it!=itend;++it){
 	      const gen & acur=*it;
-	      if (is_zero(acur,context0)){
+	      // skip exact zeros only; is_zero's absolute epsilon (1e-12 at any Digits) skipped every float entry
+	      // below it, so a left factor of tiny floats gave the zero matrix (approx([[10^-13,0],[0,10^-13]])*[[1,2],[3,4]])
+	      if (is_exactly_zero(acur)){
 		int p=1;
 		++it;
-		for (; (it!=itend) && is_zero(*it,context0);++it,++p){
+		for (; (it!=itend) && is_exactly_zero(*it);++it,++p){
 		}
 		if (it==itend)
 		  break;
@@ -5111,6 +5115,194 @@ namespace giac {
       return a;
   }
 
+  // an MPFR sum t1+t2 at or below the rounding of its terms, 2^(12-prec) of the larger one, is a
+  // cancellation, an exact 0 as trim makes it for doubles: the cancelled pivot of a singular float matrix stayed a
+  // pivot of 1e-40 at Digits 40 (rank(evalf([[1,2,3],[4,5,6],[7,8,9]])) = 0, rref the identity, ker []). Only a sum
+  // whose parts are MPFR (a real, or a complex of reals) is tested; every other sum is returned as it is.
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+  static bool lc_real_exp(const gen & g,long & e,bool & any){
+    if (g.type==_REAL){
+      if (!mpfr_number_p(g._REALptr->inf))
+	return false;
+      if (!mpfr_zero_p(g._REALptr->inf)){
+	long ge=mpfr_get_exp(g._REALptr->inf);
+	if (!any || ge>e) e=ge;
+	any=true;
+      }
+      return true;
+    }
+    if (g.type==_CPLX)
+      return lc_real_exp(*g._CPLXptr,e,any) && lc_real_exp(*(g._CPLXptr+1),e,any);
+    return is_exactly_zero(g);
+  }
+  static bool lc_part_cancelled(const gen & p,long e){
+    if (p.type!=_REAL)
+      return is_exactly_zero(p);
+    if (mpfr_zero_p(p._REALptr->inf))
+      return true;
+    return mpfr_get_exp(p._REALptr->inf)<=e-long(mpfr_get_prec(p._REALptr->inf))+12;
+  }
+#endif
+  // the pivot decisions of a float row reduction that the rounding made: a sum lc_sum takes for 0 that was
+  // not exactly 0, and a pivot kept below the rounding of its column's largest entry before elimination (rref_reduce).
+  // _rank and _det print a warning when theirs made one, which the host reads (the rank of e^M, whose small directions
+  // need 1400 digits, was 1 at any Digits we run, with nothing to say so).
+  static unsigned float_pivot_rounded=0;
+  unsigned float_pivot_rounding_count(){ return float_pivot_rounded; }
+  void float_pivot_rounding_warn(unsigned before,GIAC_CONTEXT){
+    if (float_pivot_rounded!=before)
+      *logptr(contextptr) << "Warning: a pivot of this float matrix was decided within the rounding of its entries" << '\n';
+  }
+  // the pivots of a float row reduction lost to the rounding: one kept within the rounding of its column
+  // (float_pivot_check), or a column left without a pivot once the rounding made a 0 in the reduction (rref_reduce).
+  // minv and _linsolve say "Not invertible" when theirs lost one: the inverse of a matrix singular but for its rounding
+  // was noise of 1e27 to 1e37 (inv(approx(A)^2), A = [[10!,3,0],[5,pi,0.001],[10!+5,3+pi,0.001]], row 3 = row 1 + row 2)
+  static unsigned float_pivot_lost=0;
+  unsigned float_pivot_lost_count(){ return float_pivot_lost; }
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+  // the largest exponent of the MPFR parts of g (any: one was nonzero) and their largest precision
+  static void fp_scale(const gen & g,long & e,bool & any,long & prec){
+    if (g.type==_REAL){
+      if (!mpfr_number_p(g._REALptr->inf))
+	return;
+      long p=long(mpfr_get_prec(g._REALptr->inf));
+      if (p>prec) prec=p;
+      if (!mpfr_zero_p(g._REALptr->inf)){
+	long ge=mpfr_get_exp(g._REALptr->inf);
+	if (!any || ge>e) e=ge;
+	any=true;
+      }
+      return;
+    }
+    if (g.type==_CPLX){
+      fp_scale(*g._CPLXptr,e,any,prec);
+      fp_scale(*(g._CPLXptr+1),e,any,prec);
+    }
+  }
+#endif
+  // no MPFR entry in a column: the smallest long (LONG_MIN, without <climits> that some calculator toolchains lack)
+  static const long float_col_noexp=-(long)((~0UL)>>1)-1;
+  // the scale of each column j in [c,cmax) of M's rows [l,lmax) (its largest MPFR exponent; float_col_noexp when it has none),
+  // and the largest MPFR precision of them (0: no MPFR entry)
+  static long float_col_scale(const std_matrix<gen> & M,int l,int lmax,int c,int cmax,std::vector<long> & colexp){
+    colexp.assign(cmax>0?cmax:0,float_col_noexp);
+    long prec=0;
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+    for (int j=c;j<cmax;++j){
+      long e=0; bool any=false;
+      for (int i=l;i<lmax && i<int(M.size());++i){
+	if (j<int(M[i].size()))
+	  fp_scale(M[i][j],e,any,prec);
+      }
+      if (any) colexp[j]=e;
+    }
+#endif
+    return prec;
+  }
+  // a pivot of column j kept below the rounding of the column's largest entry: u = pivot/prev (prev the Bareiss divisor,
+  // 1 for Gauss-Jordan) at most 2^(12-prec) of it, the window lc_sum takes a cancelled sum in
+  static void float_pivot_check(const gen & pivot,const gen & prev,int j,const std::vector<long> & colexp){
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+    if (j<0 || j>=int(colexp.size()) || colexp[j]==float_col_noexp)
+      return;
+    long pe=0,pp=0; bool pany=false;
+    fp_scale(pivot,pe,pany,pp);
+    if (!pany || pp==0)
+      return;
+    long be=0,bp=0; bool bany=false;
+    fp_scale(prev,be,bany,bp);
+    if (bany)
+      pe-=be;
+    else if (!is_one(prev))
+      return;
+    if (pe<=colexp[j]-pp+12){
+      ++float_pivot_rounded;
+      ++float_pivot_lost;
+    }
+#endif
+  }
+  // the scale mrref divides a float row by, its largest entry, as the power of 2 at or below it when that is
+  // an MPFR value: an exact division, so the rows of a float matrix of integers stay exact and their cancellations exactly
+  // 0 (the row [1,2,3] divided by 3 left rank(approx([[1,2,3],[4,5,6],[7,8,9]]))'s cancelled pivot to the rounding)
+  static gen float_row_scale(const gen & m){
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+    if (m.type==_REAL && mpfr_number_p(m._REALptr->inf) && !mpfr_zero_p(m._REALptr->inf)){
+      mpfr_t t;
+      mpfr_init2(t,mpfr_get_prec(m._REALptr->inf));
+      mpfr_set_ui_2exp(t,1,mpfr_get_exp(m._REALptr->inf)-1,MPFR_RNDN);
+      real_object r(t);
+      mpfr_clear(t);
+      return r;
+    }
+#endif
+    return m;
+  }
+  static gen lc_sum(const gen & t1,const gen & t2){
+    gen s=t1+t2;
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+    if (s.type!=_REAL && !(s.type==_CPLX && (s._CPLXptr->type==_REAL || (s._CPLXptr+1)->type==_REAL)))
+      return s;
+    long e=0; bool any=false;
+    if (!lc_real_exp(t1,e,any) || !lc_real_exp(t2,e,any) || !any)
+      return s;
+    if (s.type==_REAL ? lc_part_cancelled(s,e) : (lc_part_cancelled(*s._CPLXptr,e) && lc_part_cancelled(*(s._CPLXptr+1),e))){
+      if (!is_exactly_zero(s))
+	++float_pivot_rounded; // the rounding decided this 0
+      return 0;
+    }
+#endif
+    return s;
+  }
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+  // the significant bits of an MPFR real or an integer (its mantissa without trailing zeros); -1 for any other
+  static long lc_sigbits(const gen & g){
+    if (g.type==_INT_){
+      unsigned long v=g.val<0?-(unsigned long)(long)g.val:(unsigned long)g.val;
+      long n=0;
+      while (v && !(v&1)) v>>=1;
+      while (v){ ++n; v>>=1; }
+      return n;
+    }
+    if (g.type!=_REAL || !mpfr_number_p(g._REALptr->inf))
+      return -1;
+    if (mpfr_zero_p(g._REALptr->inf))
+      return 0;
+    mpz_t m; mpz_init(m);
+    mpfr_get_z_2exp(m,g._REALptr->inf);
+    long n=long(mpz_sizeinbase(m,2))-long(mpz_scan1(m,0));
+    mpz_clear(m);
+    return n;
+  }
+  // c*x was computed exactly (its result t holds every bit of the product)
+  static bool lc_exact_product(const gen & c,const gen & x,const gen & t){
+    if (t.type!=_REAL)
+      return t.type==_INT_ || t.type==_ZINT;
+    long a=lc_sigbits(c),b=lc_sigbits(x);
+    return a>=0 && b>=0 && a+b<=long(mpfr_get_prec(t._REALptr->inf));
+  }
+#endif
+  // c1*x1+c2*x2 by lc_sum; a sum that is exactly 0 because two rounded products rounded alike is a decision
+  // the rounding made too (an entry of e^M at Digits 80), unless it is the pivot column's c1 = x2, c2 = -x1, which the
+  // elimination makes 0 by construction
+  static gen lc_sum4(const gen & c1,const gen & x1,const gen & c2,const gen & x2){
+    gen t1=c1*x1,t2=c2*x2;
+    gen s=lc_sum(t1,t2);
+#if defined HAVE_LIBMPFR && !defined BF2GMP_H
+    if (is_exactly_zero(s) && t1.type==_REAL && !mpfr_zero_p(t1._REALptr->inf)
+	&& !(is_exactly_zero(c1-x2) && is_exactly_zero(c2+x1))
+	&& !(lc_exact_product(c1,x1,t1) && lc_exact_product(c2,x2,t2)))
+      ++float_pivot_rounded;
+#endif
+    return s;
+  }
+  // an entry of a reduced float matrix is zero: an MPFR one when it is an exact zero (the row operations
+  // make a cancellation exactly 0), any other one by is_zero as before (|x| <= epsilon, 1e-12 at any Digits)
+  static bool reduced_is_zero(const gen & g,GIAC_CONTEXT){
+    if (g.type==_REAL || (g.type==_CPLX && (g._CPLXptr->type==_REAL || (g._CPLXptr+1)->type==_REAL)))
+      return is_exactly_zero(g);
+    return is_zero(g,contextptr);
+  }
+
   gen exact_div(const gen & a,const gen & b){
     if (a.type==_POLY && b.type==_POLY){
 #if 1
@@ -5154,7 +5346,7 @@ namespace giac {
     if (it1==jt1){
       if (is_one(c)){
 	for (;jt1!=it1end;++jt1,++it2){
-	  *jt1=trim(c1*(*jt1)+c2*(*it2),c1,eps);
+	  *jt1=trim(lc_sum4(c1,*jt1,c2,*it2),c1,eps);
 	}
       }
       else {
@@ -5181,7 +5373,7 @@ namespace giac {
 	    *jt1=exact_div(tmp,c);
 	    continue;
 	  }
-	  *jt1=trim(exact_div(c1*(*jt1)+c2*(*it2),c),c1,eps);
+	  *jt1=trim(exact_div(lc_sum4(c1,*jt1,c2,*it2),c),c1,eps);
 	}
       }
       return;
@@ -5190,11 +5382,11 @@ namespace giac {
     v.reserve(it1end-it1);
     if (is_one(c)){
       for (;it1!=it1end;++it1,++it2)
-	v.push_back(trim(c1*(*it1)+c2*(*it2),c1,eps));
+	v.push_back(trim(lc_sum4(c1,*it1,c2,*it2),c1,eps));
     }
     else {
       for (;it1!=it1end;++it1,++it2)
-	v.push_back(trim(exact_div(c1*(*it1)+c2*(*it2),c),c1,eps));
+	v.push_back(trim(exact_div(lc_sum4(c1,*it1,c2,*it2),c),c1,eps));
     }
   }
 
@@ -7081,6 +7273,10 @@ namespace giac {
     int pivotline,pivotcol;
     matrice res;
     int status=2;
+    // each column's scale before elimination, for float_pivot_check; the precision of the float entries
+    std::vector<long> colexp;
+    long fprec=num_mat?float_col_scale(M,l,lmax,c,cmax,colexp):0;
+    unsigned rounded0=float_pivot_rounded; // the rounding's zeros of this reduction
     for (;(l<lmax) && (c<cmax);){
 #ifdef TIMEOUT
       control_c();
@@ -7138,6 +7334,8 @@ namespace giac {
       if (!is_exactly_zero(pivot)
 	  //!is_zero(pivot,contextptr)
 	  ){
+	if (num_mat)
+	  float_pivot_check(pivot,algorithm!=RREF_GAUSS_JORDAN?bareiss:gen(1),pivotcol,colexp);
 	if (step_rref){
 	  std_matrix_gen2matrice(M,res);
 	  gen pivot1=pivot;
@@ -7250,8 +7448,13 @@ namespace giac {
       }
       else { // if pivot is 0 increment either the line or the col
 	status=3;
+	if (num_mat && float_pivot_rounded!=rounded0)
+	  ++float_pivot_lost; // no pivot left in this column, after the rounding made a 0
 	if (rref_or_det_or_lu==1){
-	  det=0;
+	  // a float matrix's det is a float 0 at its precision, as the last pivot's cancellation gives
+	  // (det(approx([[1,1],[1,1]]))); the exact 0 read as exact: det(exp(approx([[9.81,2,10!],[pi,7,pi],[0.3,pi,2.5]])))
+	  // was the integer 0 at any Digits (right e^19.31), a column taken for 0 within the rounding
+	  det=num_mat?(fprec>0?accurate_evalf(gen(0),int(fprec)):gen(0.0)):gen(0);
 	  return 1;
 	}
 	if (l>=dont_swap_below)
@@ -7307,7 +7510,9 @@ namespace giac {
         vector<int> p2; complement(p1,s,p2);
         extract(a,p2,a2);
         det=mdet(a1,contextptr);
-        if (is_zero(det))
+        // only an exact 0 ends here; is_zero takes a float det of 1e-12 or less for 0, so the first
+        // block's det was returned alone: det(evalf([[2*10^-13,0],[0,3*10^-13]])) was 2e-13 (right 6e-26)
+        if (is_exactly_zero(det))
           return 1;
         gen d2=mdet(a2,contextptr);
         det=det*d2;
@@ -7566,9 +7771,11 @@ namespace giac {
       iterateur it=res.begin(),itend=res.end();
       for (;it!=itend;++it){
 	if (num_mat){ // divide each line by max coeff in abs value
-	  lcm_deno=linfnorm(*it,contextptr);
+	  lcm_deno=float_row_scale(linfnorm(*it,contextptr));
 	  detnum=lcm_deno*detnum;
-	  multvecteur(inv(lcm_deno,contextptr),*it->_VECTptr,*it->_VECTptr);
+	  // a zero line stays as it is (1/0 made it undef: rank(evalf([[0,0],[0,1]])) was 2 at Digits 40)
+	  if (!is_exactly_zero(lcm_deno))
+	    multvecteur(inv(lcm_deno,contextptr),*it->_VECTptr,*it->_VECTptr);
 	}
 	else { // non num mat
 	  lcm_deno=common_deno(*it->_VECTptr);
@@ -7829,6 +8036,10 @@ namespace giac {
     pivots.reserve(cmax-c);
     bool fullreductionafter=rref_or_det_or_lu==0 && dont_swap_below==0 && cmax-c>=lmax-linit && step_infolevel(contextptr)==0 && fullreduction && algorithm!=RREF_GAUSS_JORDAN;
     gen detnumsave=detnum;
+    // the columns' scale before elimination, for the last pivot of the Cramer branch below
+    std::vector<long> colexp;
+    if (num_mat && fullreductionafter)
+      float_col_scale(M,l,lmax,c,cmax,colexp);
     int status=rref_reduce(M,pivots,permutation,det,detnum,algorithm,l,lmax,c,cmax,dont_swap_below,rref_or_det_or_lu,(fullreductionafter?0:fullreduction),eps,step_rref,lv,convert_internal,num_mat,contextptr);
     if (status!=2 && status!=3)
       return status;
@@ -7848,6 +8059,8 @@ namespace giac {
 	vecteur & Mlast=M[lmax-1];
 	int shift=c-linit;
 	gen d=Mlast[shift+lmax-1];
+	if (num_mat && lmax-1>linit) // rref_reduce stopped before this pivot
+	  float_pivot_check(d,algorithm!=RREF_GAUSS_JORDAN?M[lmax-2][shift+lmax-2]:gen(1),shift+lmax-1,colexp);
 	for (l=lmax-2;l>=linit;--l){
 	  vecteur Mlcopy(M[l]);
 	  vecteur & Ml=M[l];
@@ -9702,6 +9915,20 @@ namespace giac {
     }
     bool noswap=true;
     double epspivot=(eps<1e-13)?1e-13:eps;
+    // the first pivot test is absolute (1e-13 at least), so a matrix whose entries are all near 1e-13 had
+    // no pivot (inv(evalf([[10^-13,2*10^-13],[3*10^-13,4*10^-13]])) at Digits 12 was [[infinity,0],[0,infinity]]): below
+    // a scale of 1 (the largest |entry| to reduce) the test scales with it; a larger matrix keeps the test as it was
+    {
+      double scale=0;
+      for (int i=l;i<lmax;++i){
+	for (int j=c;j<cmax && j<int(N[i].size());++j){
+	  double t=absdouble(N[i][j]);
+	  if (t>scale) scale=t;
+	}
+      }
+      if (scale>0 && scale<1)
+	epspivot *= scale;
+    }
     doublerref_temp_t * tmpptr=workptr;
 #ifndef GIAC_HAS_STO_38 
     bool blocktest=lmax-l>=2*mmult_double_blocksize && cmax-c>=2*mmult_double_blocksize;
@@ -11179,6 +11406,13 @@ namespace giac {
       it=v.begin();
       vmax=inv(vmax,contextptr);
       for (;it!=itend;++it){
+	// an MPFR entry is the pivot unless it is an exact zero (a pivot below 1e-12 of the row's largest
+	// entry was skipped: ker and linsolve of evalf([[10^-13,2*10^-13],[3*10^-13,4*10^-13]]) at Digits 40)
+	if (it->type==_REAL || (it->type==_CPLX && (it->_CPLXptr->type==_REAL || (it->_CPLXptr+1)->type==_REAL))){
+	  if (!is_exactly_zero(*it))
+	    return *it;
+	  continue;
+	}
 	if (!is_zero(*it*vmax,contextptr))
 	  //if (!is_exactly_zero(*it))
 	  return *it;
@@ -12001,7 +12235,9 @@ namespace giac {
       for (int j=0;j<s;++j){
         if (connected[j])
           continue;
-        if (is_zero(ai[j]) && is_zero((*a[j]._VECTptr)[i]))
+        // a block is split off only at exact zeros: is_zero of a float is |x| <= 1e-12 at any Digits, so
+        // evalf([[10^-13,2*10^-13],[3*10^-13,4*10^-13]]) was two 1x1 blocks (det 1e-13, inv the inverse diagonal)
+        if (is_exactly_zero(ai[j]) && is_exactly_zero((*a[j]._VECTptr)[i]))
           continue;
         connected[j]=1;
       }
@@ -12131,10 +12367,16 @@ namespace giac {
     int s=int(a.size());
     gen det;
     vecteur pivots;
+    unsigned lost=float_pivot_lost;
     int ok=mrref(arref,res,pivots,det,0,s,0,2*s,
 		 /* fullreduction */2*256,0,convert_internal,algorithm,0,
 		 contextptr);
     if (!ok)
+      return false;
+    // a float matrix whose reduction lost a pivot to the rounding has no inverse at this precision; the
+    // double path (ok 2) inverts its LU factors whatever its pivots, so a pivot it took for 0 (det 0) gave undef and
+    // infinity entries (inv(evalf([[3e-13,0],[9.81e-13,0]])) at Digits 12 was [[undef,undef],[infinity,infinity]])
+    if (float_pivot_lost!=lost || (ok==2 && det.type==_DOUBLE_ && det._DOUBLE_val==0))
       return false;
     if (debug_infolevel)
       CERR << CLOCK()*1e-6 << " remove identity" << '\n';
@@ -12292,10 +12534,12 @@ namespace giac {
     matrice res;
     gen determinant;
     int s=int(a.size());
+    unsigned rounded=float_pivot_rounding_count();
     if (!mrref(a,res,pivots,determinant,0,s,0,s,
 	  /* fullreduction */0,0,convert_internal,algorithm,-1/* det */,
 	       contextptr))
       return gendimerr(contextptr);
+    float_pivot_rounding_warn(rounded,contextptr);
     return determinant;
   }
   static const char _det_s []="det";
@@ -15204,7 +15448,20 @@ namespace giac {
 	  ans=francis_schur(H,0,dim,P,SOLVER_MAX_ITERATE,dim*eps,false,true,true,true,contextptr);
 	std_matrix_gen2matrice_destroy(P,p);
 	std_matrix_gen2matrice_destroy(H,d);
-	return ans && schur_eigenvectors(p,d,eps,contextptr);
+	ans = ans && schur_eigenvectors(p,d,eps,contextptr);
+	if (eigenvalues_only && !jordan){
+	  // eigenvals asks the eigenvalues alone; d holds the triangular (complex) Schur matrix,
+	  // diagonalised by schur_eigenvectors, so take its diagonal, as the double branch above does (schur_eigenvalues):
+	  // eigenvals(evalf([[1,2],[3,4]])) at Digits 40 returned the rows [5.37...,0],[0,-0.372...]
+	  vecteur res; res.reserve(d.size());
+	  for (int i=0;i<int(d.size());++i){
+	    if (d[i].type!=_VECT || int(d[i]._VECTptr->size())<=i)
+	      return false;
+	    res.push_back((*d[i]._VECTptr)[i]);
+	  }
+	  d=res;
+	}
+	return ans;
       }
     } // end if (numeric_matrix)
     int taille=int(m.size());
@@ -15827,7 +16084,7 @@ namespace giac {
     matrice::const_iterator it=res.begin(),itend=res.end();
     int i;
     for (i=0;(i<c) && (it!=itend);++i){
-      if (it->_VECTptr->empty() || is_zero(((*(it->_VECTptr))[i]),contextptr)){
+      if (it->_VECTptr->empty() || reduced_is_zero(((*(it->_VECTptr))[i]),contextptr)){
 	newres.push_back(vecteur(c,zero));
       }
       else {
@@ -15845,7 +16102,7 @@ namespace giac {
     itend=restran.end();
     bool modular=!pivots.empty() && pivots.front().type==_MOD;
     for (int i=0;it!=itend;++it,++i){
-      if (is_zero((*(it->_VECTptr))[i],contextptr)){
+      if (reduced_is_zero((*(it->_VECTptr))[i],contextptr)){
 	(*(it->_VECTptr))[i]=modular?makemod(-1,*(pivots.front()._MODptr+1)):-1;
 	v.push_back(*it);
       }

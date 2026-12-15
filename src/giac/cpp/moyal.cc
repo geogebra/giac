@@ -1123,6 +1123,320 @@ namespace giac {
 #endif
     return n;
   }
+  // x as an exact rational in r: an integer or a fraction as it is, a double or an MPFR float as
+  // the binary fraction it holds (exactly, so 0.5 is 1/2 and a float t keeps its own digits); false for anything else (a
+  // name, a complex, an irrational exact value, nan, an infinity: pas_bracket brackets an irrational value).
+  static bool pas_rational_of(const gen & x,gen & r){
+    if (pas_exact_rational(x)){
+      r=x;
+      return true;
+    }
+    if (x.type==_DOUBLE_){
+      double d=x._DOUBLE_val;
+      if (!(d==d) || !(d-d==0))
+	return false;
+      if (d==0){
+	r=0;
+	return true;
+      }
+      int e;
+      double m=std::frexp(d,&e); // d = m*2^e, 1/2 <= |m| < 1, so m*2^53 is an integer
+      gen M=gen(longlong(std::ldexp(m,53)));
+      e-=53;
+      r=e>=0?M*pow(gen(2),e):M/pow(gen(2),-e);
+      return true;
+    }
+#ifdef HAVE_LIBMPFR
+    if (x.type==_REAL){
+      if (!mpfr_number_p(x._REALptr->inf))
+	return false;
+      if (mpfr_zero_p(x._REALptr->inf)){
+	r=0;
+	return true;
+      }
+      mpz_t z;
+      mpz_init(z);
+      long e=long(mpfr_get_z_2exp(z,x._REALptr->inf)); // x = z*2^e exactly
+      gen Z(z);
+      mpz_clear(z);
+      if (e>1000000 || e<-1000000)
+	return false;
+      r=e>=0?Z*pow(gen(2),int(e)):Z/pow(gen(2),int(-e));
+      return true;
+    }
+#endif
+    return false;
+  }
+  static const int PAS_DISCRETE_ICDF_STEPS=100000;
+  // The precision rounds of a search: from its first precision, doubled up to 7 times (11264 bits for a t below 1/2).
+  static const int PAS_DISCRETE_ICDF_ROUNDS=8;
+  // The numerator and denominator of a rational from pas_rational_of.
+  static void pas_num_den(const gen & q,gen & a,gen & b){
+    if (q.type==_FRAC){
+      a=q._FRACptr->num;
+      b=q._FRACptr->den;
+    }
+    else {
+      a=q;
+      b=1;
+    }
+  }
+#ifdef HAVE_LIBMPFR
+  gen _evalf(const gen & a,int ndigits,GIAC_CONTEXT); // usual.cc: a at ndigits digits
+  int bits2digits(int n); // prog.cc
+  static void pas_set_z(mpz_t z,const gen & x){
+    if (x.type==_ZINT)
+      mpz_set(z,*x._ZINTptr);
+    else
+      mpz_set_si(z,x.val);
+  }
+  // The rational r rounded into m in the direction rnd (correctly rounded, mpfr_set_q).
+  static void pas_round_q(const gen & r,mpfr_t m,mpfr_rnd_t rnd){
+    gen a,b;
+    pas_num_den(r,a,b);
+    mpq_t q;
+    mpq_init(q);
+    pas_set_z(mpq_numref(q),a);
+    pas_set_z(mpq_denref(q),b);
+    mpq_canonicalize(q);
+    mpfr_set_q(m,q,rnd);
+    mpq_clear(q);
+  }
+  // lo <= x <= hi at prec bits. A rational (pas_rational_of: a float is the binary fraction
+  // it holds) is rounded down and up. Any other x is evaluated by Giac's MPFR at two precisions, about prec+33 and
+  // 2*prec+66 bits: when the two values agree to prec bits, the bracket is the second one widened by their difference
+  // and by 2^-prec of its size (docs/04 2.4: digits two precisions agree on), else -1 (no bracket at this precision;
+  // a value 0 at both is -1 too, never taken as 0). 0 when x has no real value (a name, a complex): Giac's own path.
+  static int pas_bracket(const gen & x,mpfr_t lo,mpfr_t hi,long prec,GIAC_CONTEXT){
+    mpfr_set_prec(lo,prec);
+    mpfr_set_prec(hi,prec);
+    gen r;
+    if (pas_rational_of(x,r)){
+      pas_round_q(r,lo,MPFR_RNDD);
+      pas_round_q(r,hi,MPFR_RNDU);
+      return 1;
+    }
+    if (x.type==_DOUBLE_ || x.type==_REAL)
+      return 0; // nan or an infinity
+    int D=bits2digits(int(prec))+10;
+    gen x1=_evalf(x,D,contextptr),x2=_evalf(x,2*D,contextptr),r1,r2;
+    if (x1.type!=_REAL || x2.type!=_REAL)
+      return 0;
+    if (!pas_rational_of(x1,r1) || !pas_rational_of(x2,r2) || is_zero(r2))
+      return -1;
+    gen d=abs(r1-r2,contextptr),s=abs(r2,contextptr)/pow(gen(2),int(prec));
+    if (is_strictly_greater(d,s,contextptr))
+      return -1;
+    pas_round_q(r2-d-s,lo,MPFR_RNDD);
+    pas_round_q(r2+d+s,hi,MPFR_RNDU);
+    return 1;
+  }
+  // The first precision of a search: 88 bits (64 and the 17 of 100000 steps, with room), and for t above 1/2 the bits of
+  // 1-t too, since P(K <= k) near 1 is compared with t on its distance to 1 (1-10^-20 needs 67 more). 1-t is bracketed
+  // itself (exactly for a rational t: 1-10^-10000 is 1 at 128 bits); 128 more when it has no bracket.
+  static long pas_first_prec(const gen & t0,GIAC_CONTEXT){
+    mpfr_t lo,hi;
+    mpfr_init2(lo,128);
+    mpfr_init2(hi,128);
+    long e=0;
+    gen T;
+    if (pas_bracket(t0,lo,hi,128,contextptr)==1 && mpfr_cmp_d(lo,0.5)>0){
+      e=128;
+      if (pas_bracket(pas_rational_of(t0,T)?gen(1)-T:gen(1)-t0,lo,hi,128,contextptr)==1 && mpfr_sgn(lo)>0)
+	e=-long(mpfr_get_exp(lo));
+    }
+    mpfr_clear(lo);
+    mpfr_clear(hi);
+    return 88+(e>0?e:0);
+  }
+  // The walks' outcome at one k: 1 when P(K <= k) >= t (its lower bound is at least t's upper one), -1 when P(K <= k) < t,
+  // 0 when the bounds overlap (undecided at this precision).
+  static int pas_decide(mpfr_t slo,mpfr_t shi,mpfr_t tlo,mpfr_t thi){
+    if (mpfr_cmp(slo,thi)>=0)
+      return 1;
+    if (mpfr_cmp(shi,tlo)<0)
+      return -1;
+    return 0;
+  }
+  // the least k with P(K <= k) >= t for K ~ B(n,p), walked up from k = 0 with the cdf between
+  // two MPFR bounds at prec bits. B holds the brackets of p, q = 1-p and t (lo, hi each). The terms W_j = C(n,j)*p^j*q^(n-j)
+  // are W_0 = q^n and W_{j+1} = W_j*(n-j)*p/((j+1)*q): the lower bound takes p's lower bound, q's lower one in q^n and its
+  // upper one in the quotient, every operation rounded down; the upper bound the other way round, rounded up. So the
+  // bounds hold whatever the rounding. k = n has P = 1. Returns 1 with k when decided, 0 with the k it stopped at when
+  // undecided, -1 past PAS_DISCRETE_ICDF_STEPS steps, -2 interrupted (control_c on every step: a caller's budget and clock).
+  static int pas_binomial_walk(int n,mpfr_t * B,long prec,int & k){
+    mpfr_t wl,wh,sl,sh;
+    mpfr_inits2(prec,wl,wh,sl,sh,(mpfr_ptr)0);
+    mpfr_pow_ui(wl,B[2],(unsigned long)n,MPFR_RNDD);
+    mpfr_pow_ui(wh,B[3],(unsigned long)n,MPFR_RNDU);
+    mpfr_set_ui(sl,0,MPFR_RNDN);
+    mpfr_set_ui(sh,0,MPFR_RNDN);
+    int r=0;
+    for (k=0;;++k){
+      if (k>=PAS_DISCRETE_ICDF_STEPS){
+	r=-1;
+	break;
+      }
+      control_c();
+      if (interrupted){
+	r=-2;
+	break;
+      }
+      if (k==n){
+	mpfr_set_ui(sl,1,MPFR_RNDN);
+	mpfr_set_ui(sh,1,MPFR_RNDN);
+      }
+      else {
+	mpfr_add(sl,sl,wl,MPFR_RNDD);
+	mpfr_add(sh,sh,wh,MPFR_RNDU);
+      }
+      int d=pas_decide(sl,sh,B[4],B[5]);
+      if (d>=0 || k==n){
+	r=d>0?1:0;
+	break;
+      }
+      mpfr_mul_ui(wl,wl,(unsigned long)(n-k),MPFR_RNDD);
+      mpfr_mul(wl,wl,B[0],MPFR_RNDD);
+      mpfr_div_ui(wl,wl,(unsigned long)(k+1),MPFR_RNDD);
+      mpfr_div(wl,wl,B[3],MPFR_RNDD);
+      mpfr_mul_ui(wh,wh,(unsigned long)(n-k),MPFR_RNDU);
+      mpfr_mul(wh,wh,B[1],MPFR_RNDU);
+      mpfr_div_ui(wh,wh,(unsigned long)(k+1),MPFR_RNDU);
+      mpfr_div(wh,wh,B[2],MPFR_RNDU);
+    }
+    mpfr_clears(wl,wh,sl,sh,(mpfr_ptr)0);
+    return r;
+  }
+  // P(K <= k) >= t in integers, for p = a/b and t = c/d rationals with 0 < p < 1: with W_j = C(n,j)*a^j*(b-a)^(n-j),
+  // P(K <= k) = S_k/b^n, so it is d*S_k >= c*b^n, or d*U_k <= (d-c)*b^n on the upper tail U_k = W_{k+1}+...+W_n, summed
+  // from the nearer end (W_{j+1} = W_j*(n-j)*a/((j+1)*(b-a)) divides exactly). Decides a t equal to a cdf value, which no
+  // bounds separate (binomial_icdf(1001,1/2,1/2) = 500, P(K <= 500) = 1/2). 1 true, 0 false, -2 interrupted.
+  static int pas_binomial_exact_ge(int n,int k,const gen & P,const gen & T,GIAC_CONTEXT){
+    gen a,b,c,d;
+    pas_num_den(P,a,b);
+    pas_num_den(T,c,d);
+    gen ba=b-a,bn=pow(b,n),W,S=0;
+    if (k+1<=n-k){
+      W=pow(ba,n);
+      for (int j=0;j<=k;++j){
+	control_c();
+	if (interrupted)
+	  return -2;
+	S=S+W;
+	if (j<k)
+	  W=iquo(W*gen(n-j)*a,gen(j+1)*ba);
+      }
+      return is_strictly_greater(c*bn,d*S,contextptr)?0:1;
+    }
+    W=pow(a,n);
+    for (int j=n;j>k;--j){
+      control_c();
+      if (interrupted)
+	return -2;
+      S=S+W;
+      if (j-1>k)
+	W=iquo(W*gen(j)*ba,gen(n-j+1)*a);
+    }
+    return is_strictly_greater(d*S,(d-c)*bn,contextptr)?0:1;
+  }
+#endif
+
+  // binomial_icdf(n,p,t), the least k with P(K <= k) >= t, decided with bounds when n is an
+  // integer and p and t have real values. Giac's path compared a double t with a long double sum started from a normal
+  // approximation, so the tails were wrong (binomial_icdf(1000,1/2,10^-30) was 365, right 321; t = 1-10^-20 is 1.0 as a
+  // double and gave 1000, right 645) and a t near 10^-15 looped with no control_c for 22 s. Here p, 1-p and t are
+  // bracketed (pas_bracket: exactly for rationals and floats, at two precisions for exp(-50) or 1/sqrt(2)) and the walk
+  // (pas_binomial_walk) runs at the first precision (pas_first_prec), doubled while a k stays undecided. A t equal to a
+  // cdf value is decided by pas_binomial_exact_ge when p and t are rationals (from the third round on); past the last
+  // round, or the step cap, the input is refused, never guessed. t = 0 gives 0, t = 1 gives n (0 when p = 0), p = 1
+  // gives n. Returns false (Giac's own path) when an argument has no real value, n is no integer, or p or t is outside [0,1].
+  static bool pas_binomial_icdf(const gen & n0,const gen & p0,const gen & t0,gen & res,GIAC_CONTEXT){
+#ifdef HAVE_LIBMPFR
+    gen N,P,T;
+    if (!pas_rational_of(n0,N) || N.type!=_INT_ || N.val<0)
+      return false;
+    int n=N.val;
+    bool pe=pas_rational_of(p0,P),te=pas_rational_of(t0,T);
+    gen q0=pe?gen(1)-P:gen(1)-p0;
+    mpfr_t B[6];
+    for (int i=0;i<6;++i)
+      mpfr_init2(B[i],64);
+    long prec=pas_first_prec(t0,contextptr);
+    int st=2,checked=-1,k=0; // st: 0 Giac's path, 1 res set, 2 undecided
+    for (int round=0;round<PAS_DISCRETE_ICDF_ROUNDS && st==2;++round,prec*=2){
+      int s=pas_bracket(p0,B[0],B[1],prec,contextptr);
+      if (s==1)
+	s=pas_bracket(q0,B[2],B[3],prec,contextptr);
+      if (s==1)
+	s=pas_bracket(t0,B[4],B[5],prec,contextptr);
+      if (s==0 || mpfr_sgn(B[1])<0 || mpfr_sgn(B[3])<0 || mpfr_sgn(B[5])<0 || mpfr_cmp_ui(B[4],1)>0){
+	st=0; // no real value, or p or t outside [0,1]
+	break;
+      }
+      if (s<0 || mpfr_sgn(B[0])<0 || mpfr_sgn(B[2])<0 || mpfr_sgn(B[4])<0 || mpfr_cmp_ui(B[5],1)>0)
+	continue; // not yet known to be inside
+      if (mpfr_zero_p(B[5])){ // t = 0
+	res=0;
+	st=1;
+	break;
+      }
+      if (te && is_one(T)){ // P(K <= k) = 1 first at k = n when p > 0, at k = 0 when p = 0
+	if (!mpfr_zero_p(B[1]) && mpfr_zero_p(B[0]))
+	  continue;
+	res=mpfr_zero_p(B[1])?0:n;
+	st=1;
+	break;
+      }
+      if (mpfr_zero_p(B[3])){ // p = 1: all the mass at n, and t > 0
+	if (mpfr_zero_p(B[4]))
+	  continue;
+	res=n;
+	st=1;
+	break;
+      }
+      int w=pas_binomial_walk(n,B,prec,k);
+      if (w==1){
+	res=k;
+	st=1;
+      }
+      else if (w==-1){
+	res=gensizeerr(gettext("binomial_icdf: more than 100000 steps"));
+	st=1;
+      }
+      else if (w==-2){
+	res=gensizeerr(gettext("Stopped by user interruption."));
+	st=1;
+      }
+      else if (pe && te && round>=2 && k!=checked && k<n && !is_zero(P) && !is_one(P)){
+	checked=k;
+	int e=pas_binomial_exact_ge(n,k,P,T,contextptr);
+	if (e!=0){
+	  res=e==1?gen(k):gensizeerr(gettext("Stopped by user interruption."));
+	  st=1;
+	}
+      }
+    }
+    for (int i=0;i<6;++i)
+      mpfr_clear(B[i]);
+    if (st==0)
+      return false;
+    if (st==2)
+      res=gensizeerr(gettext("binomial_icdf: P(K <= k) and t too close to decide"));
+    return true;
+#else
+    return false;
+#endif
+  }
+  // the bounded search when it applies, else Giac's path; an error of one bound is the answer
+  static gen pas_binomial_icdf_or(const gen & n,const gen & p,const gen & t,GIAC_CONTEXT){
+    gen r;
+    if (pas_binomial_icdf(n,p,t,r,contextptr))
+      return r;
+    return binomial_icdf(n,p,t,contextptr);
+  }
+  static bool pas_is_error(const gen & g){
+    return g.type==_STRNG && g.subtype==-1;
+  }
   gen _binomial_icdf(const gen & g,GIAC_CONTEXT){
     if (pas_list_x(g)) return pas_map_x(g,_binomial_icdf,contextptr);
     if ( g.type==_STRNG && g.subtype==-1) return  g;
@@ -1131,9 +1445,16 @@ namespace giac {
     vecteur & v=*g._VECTptr;
     int s=int(v.size());
     if (s==3)
-      return binomial_icdf(v[0],v[1],v[2],contextptr);
-    if (s==4)
-      return binomial_icdf(v[0],v[1],v[3],contextptr)-binomial_icdf(v[0],v[1],v[2],contextptr);
+      return pas_binomial_icdf_or(v[0],v[1],v[2],contextptr);
+    if (s==4){
+      gen hi=pas_binomial_icdf_or(v[0],v[1],v[3],contextptr);
+      if (pas_is_error(hi))
+	return hi;
+      gen lo=pas_binomial_icdf_or(v[0],v[1],v[2],contextptr);
+      if (pas_is_error(lo))
+	return lo;
+      return hi-lo;
+    }
     return gensizeerr(contextptr);
   }
   static const char _binomial_icdf_s []="binomial_icdf";
@@ -1396,6 +1717,122 @@ namespace giac {
     return poisson_icdf(m._DOUBLE_val,t._DOUBLE_val,contextptr);
   }
 
+#ifdef HAVE_LIBMPFR
+  // the least k with P(K <= k) >= t for K ~ Poisson(l), walked up from k = 0 as
+  // pas_binomial_walk, B holding the brackets of l and t: W_0 = e^-l (from l's upper bound, rounded down, for the lower
+  // bound) and W_{j+1} = W_j*l/(j+1).
+  static int pas_poisson_walk(mpfr_t * B,long prec,int & k){
+    mpfr_t wl,wh,sl,sh;
+    mpfr_inits2(prec,wl,wh,sl,sh,(mpfr_ptr)0);
+    mpfr_neg(wl,B[1],MPFR_RNDD);
+    mpfr_exp(wl,wl,MPFR_RNDD);
+    mpfr_neg(wh,B[0],MPFR_RNDU);
+    mpfr_exp(wh,wh,MPFR_RNDU);
+    mpfr_set_ui(sl,0,MPFR_RNDN);
+    mpfr_set_ui(sh,0,MPFR_RNDN);
+    int r=0;
+    for (k=0;;++k){
+      if (k>=PAS_DISCRETE_ICDF_STEPS){
+	r=-1;
+	break;
+      }
+      control_c();
+      if (interrupted){
+	r=-2;
+	break;
+      }
+      mpfr_add(sl,sl,wl,MPFR_RNDD);
+      mpfr_add(sh,sh,wh,MPFR_RNDU);
+      int d=pas_decide(sl,sh,B[2],B[3]);
+      if (d>=0){
+	r=d;
+	break;
+      }
+      mpfr_mul(wl,wl,B[0],MPFR_RNDD);
+      mpfr_div_ui(wl,wl,(unsigned long)(k+1),MPFR_RNDD);
+      mpfr_mul(wh,wh,B[1],MPFR_RNDU);
+      mpfr_div_ui(wh,wh,(unsigned long)(k+1),MPFR_RNDU);
+    }
+    mpfr_clears(wl,wh,sl,sh,(mpfr_ptr)0);
+    return r;
+  }
+#endif
+  // poisson_icdf(l,t), the least k with P(K <= k) >= t, decided with bounds as
+  // pas_binomial_icdf when l and t have real values (l < 0 refused: Giac's path answered poisson_icdf(-1,1/2) with 0).
+  // Giac's path compared a double t with a long double sum (poisson_icdf(1000,1-10^-15) was 1257, right 1261; 1-10^-20
+  // is 1.0 as a double and gave +infinity, right 1307). For a rational l > 0, e^l is irrational, so no rational t ties
+  // with a cdf value and a precision decides; past the last round or the step cap: refused. t = 0 or l = 0 gives 0,
+  // t = 1 gives +infinity (l > 0). Returns false (Giac's own path) when an argument has no real value or t is outside [0,1].
+  static bool pas_poisson_icdf(const gen & l0,const gen & t0,gen & res,GIAC_CONTEXT){
+#ifdef HAVE_LIBMPFR
+    gen T;
+    bool te=pas_rational_of(t0,T);
+    mpfr_t B[4];
+    for (int i=0;i<4;++i)
+      mpfr_init2(B[i],64);
+    long prec=pas_first_prec(t0,contextptr);
+    int st=2,k=0;
+    for (int round=0;round<PAS_DISCRETE_ICDF_ROUNDS && st==2;++round,prec*=2){
+      int s=pas_bracket(l0,B[0],B[1],prec,contextptr);
+      if (s==1)
+	s=pas_bracket(t0,B[2],B[3],prec,contextptr);
+      if (s==0 || mpfr_sgn(B[3])<0 || mpfr_cmp_ui(B[2],1)>0){
+	st=0; // no real value, or t outside [0,1]
+	break;
+      }
+      if (s<0 || mpfr_sgn(B[2])<0 || mpfr_cmp_ui(B[3],1)>0)
+	continue;
+      if (mpfr_sgn(B[1])<0){ // no Poisson law has l < 0
+	res=gensizeerr(contextptr);
+	st=1;
+	break;
+      }
+      if (mpfr_sgn(B[0])<0)
+	continue;
+      if (mpfr_zero_p(B[3]) || mpfr_zero_p(B[1])){ // t = 0, or l = 0: all the mass at 0
+	res=0;
+	st=1;
+	break;
+      }
+      if (te && is_one(T)){ // P(K <= k) < 1 for every k
+	if (mpfr_zero_p(B[0]))
+	  continue;
+	res=plus_inf;
+	st=1;
+	break;
+      }
+      int w=pas_poisson_walk(B,prec,k);
+      if (w==1){
+	res=k;
+	st=1;
+      }
+      else if (w==-1){
+	res=gensizeerr(gettext("poisson_icdf: more than 100000 steps"));
+	st=1;
+      }
+      else if (w==-2){
+	res=gensizeerr(gettext("Stopped by user interruption."));
+	st=1;
+      }
+    }
+    for (int i=0;i<4;++i)
+      mpfr_clear(B[i]);
+    if (st==0)
+      return false;
+    if (st==2)
+      res=gensizeerr(gettext("poisson_icdf: P(K <= k) and t too close to decide"));
+    return true;
+#else
+    return false;
+#endif
+  }
+  // the bounded search when it applies, else Giac's path
+  static gen pas_poisson_icdf_or(const gen & l,const gen & t,GIAC_CONTEXT){
+    gen r;
+    if (pas_poisson_icdf(l,t,r,contextptr))
+      return r;
+    return poisson_icdf(l,t,contextptr);
+  }
   gen _poisson_icdf(const gen & g,GIAC_CONTEXT){
     if (pas_list_x(g)) return pas_map_x(g,_poisson_icdf,contextptr);
     if ( g.type==_STRNG && g.subtype==-1) return  g;
@@ -1404,9 +1841,16 @@ namespace giac {
     vecteur & v=*g._VECTptr;
     int s=int(v.size());
     if (s==2)
-      return poisson_icdf(v[0],v[1],contextptr);
-    if (s==3)
-      return poisson_icdf(v[0],v[2],contextptr)-poisson_icdf(v[0],v[1],contextptr);
+      return pas_poisson_icdf_or(v[0],v[1],contextptr);
+    if (s==3){
+      gen hi=pas_poisson_icdf_or(v[0],v[2],contextptr);
+      if (pas_is_error(hi))
+	return hi;
+      gen lo=pas_poisson_icdf_or(v[0],v[1],contextptr);
+      if (pas_is_error(lo))
+	return lo;
+      return hi-lo;
+    }
     return gensizeerr(contextptr);
   }
   static const char _poisson_icdf_s []="poisson_icdf";
@@ -2302,48 +2746,199 @@ namespace giac {
   static define_unary_function_eval (__betad_cdf,&_betad_cdf,_betad_cdf_s);
   define_unary_function_ptr5( at_betad_cdf ,alias_at_betad_cdf,&__betad_cdf,0,true);
 
+  // betad_icdf by a bracketed Newton. Stock Giac called newton from its own start, with random
+  // restarts and no bracket, on the symbolic Beta(a,b,x,1) (incomplete_beta: at most 100 terms), after a cut to 0 or 1
+  // within 1E-13 of an end: betad_icdf(1/2,100,1-10^-13) never returned, betad_icdf(2,3,1-10^-15) was 1, and at Digits 40
+  // betad_icdf(2,3,1-10^-12) was 3.44, outside [0, 1].
+  static const int PAS_BETAD_ICDF_STEPS=2000;
+  // ln B(a,b): C's lgamma, and for a parameter g >= 100 lnGamma(g+s)-lnGamma(g) by Stirling's series (DLMF 5.11.1)
+  // written without the cancellation of two values near g*ln(g) (lgamma(1000) = 5905.2, whose last bit is 9E-13).
+  static double pas_lnbeta(double a,double b){
+    double s=std::min(a,b),g=std::max(a,b);
+    if (g<100)
+      return std::lgamma(a)+std::lgamma(b)-std::lgamma(a+b);
+    double D=(g-0.5)*std::log1p(s/g)+s*std::log(g+s)-s;
+    double u=1/(g+s),v=1/g,u2=u*u,v2=v*v;
+    D+=(u-v)/12-(u*u2-v*v2)/360+(u*u2*u2-v*v2*v2)/1260-(u*u2*u2*u2-v*v2*v2*v2)/1680;
+    return std::lgamma(s)-D;
+  }
+  // The lower tail I_x(a,b) in doubles, x and y = 1-x both given (the smaller one is the exact one), by the continued
+  // fraction of DLMF 8.17.22 (modified Lentz) where it converges fast, x < (a+1)/(a+b+2), else 1 - I_y(b,a): relative
+  // accuracy in the tail it computes. NaN when it does not converge in 100000 terms or is interrupted (control_c every
+  // 64 terms).
+  static double pas_betad_lower(double a,double b,double x,double y,double lnB){
+    if (x<=0)
+      return 0;
+    if (y<=0)
+      return 1;
+    bool flip=x>(a+1)/(a+b+2);
+    if (flip){
+      std::swap(a,b);
+      std::swap(x,y);
+    }
+    const double tiny=1e-300;
+    double c=1,d=1-(a+b)*x/(a+1);
+    if (std::abs(d)<tiny)
+      d=tiny;
+    d=1/d;
+    double h=d;
+    for (int m=1;m<=100000;++m){
+      double m2=2.0*m;
+      double e=m*(b-m)*x/((a-1+m2)*(a+m2));
+      d=1+e*d;
+      if (std::abs(d)<tiny)
+	d=tiny;
+      c=1+e/c;
+      if (std::abs(c)<tiny)
+	c=tiny;
+      d=1/d;
+      h*=d*c;
+      e=-(a+m)*(a+b+m)*x/((a+m2)*(a+1+m2));
+      d=1+e*d;
+      if (std::abs(d)<tiny)
+	d=tiny;
+      c=1+e/c;
+      if (std::abs(c)<tiny)
+	c=tiny;
+      d=1/d;
+      double del=d*c;
+      h*=del;
+      if (std::abs(del-1)<=1e-15){
+	double r=std::exp(a*std::log(x)+b*std::log(y)-lnB)/a*h;
+	return flip?1-r:r;
+      }
+      if ((m&63)==0){
+	control_c();
+	if (ctrl_c || interrupted)
+	  break;
+      }
+    }
+    return std::nan("");
+  }
+  // The root v in (0, 1/2] of I_v(a,b) = p (lower) or 1 - I_v(a,b) = p (not lower), p the smaller tail, by Newton with
+  // the density as its derivative, kept inside a bracket [lo, hi] of [0, 1/2] that every step narrows (the sign of the
+  // residual moves lo or hi to v); a step that leaves the bracket, or that does not halve the step before the last
+  // (rtsafe), is a bisection instead, geometric while hi > 2*lo > 0 (a root can be 1E-300). The lower tail starts from its
+  // leading term, I_v ~ v^a/(a*B(a,b)). Newton's error after a step is of the order of the step squared, so a step below
+  // 1e-12*v ends it (the cdf's rounding, about 1e-15*|a*ln(v)| of it, keeps a smaller test from being met), as does a
+  // bracket within 4 units of v's last bit. 0 found, 1 the root is below the double range (it rounds to 0), -1 past
+  // PAS_BETAD_ICDF_STEPS steps, -2 interrupted (control_c on every step: a caller's step budget and clock), -3 the cdf has no
+  // value at a step.
+  static int pas_betad_root(double a,double b,double p,bool lower,double lnB,double & v){
+    double lo=0,hi=.5,dx=1,dxold=1;
+    v=.25;
+    if (lower){
+      double ls=(std::log(a*p)+lnB)/a;
+      if (ls<-708)
+	return 1;
+      if (ls<std::log(.5))
+	v=std::exp(ls);
+    }
+    for (int k=0;k<PAS_BETAD_ICDF_STEPS;++k){
+      control_c();
+      if (ctrl_c || interrupted)
+	return -2;
+      double y=1-v;
+      double I=lower?pas_betad_lower(a,b,v,y,lnB):pas_betad_lower(b,a,y,v,lnB);
+      if (ctrl_c || interrupted)
+	return -2;
+      if (!(I==I))
+	return -3;
+      double f=lower?I-p:p-I;
+      if (f==0)
+	return 0;
+      if (f<0)
+	lo=v;
+      else
+	hi=v;
+      if (hi-lo<=8.9e-16*hi){
+	v=lo+(hi-lo)/2;
+	return 0;
+      }
+      double d=std::exp((a-1)*std::log(v)+(b-1)*std::log(y)-lnB);
+      double nv=v-f/d;
+      dxold=dx;
+      if (nv==nv && std::abs(nv-v)<=1e-12*v){
+	v=std::min(std::max(nv,lo),hi); // a root at the bracket's end (1/2, for a = b at t = 1/2) is that end
+	return 0;
+      }
+      if (nv>lo && nv<hi && 2*std::abs(nv-v)<=std::abs(dxold)){
+	dx=nv-v;
+	v=nv;
+	continue;
+      }
+      nv=(lo>0 && hi>2*lo)?std::sqrt(lo*hi):(lo>0?lo+(hi-lo)/2:hi/2);
+      dx=nv-v;
+      v=nv;
+    }
+    return -1;
+  }
+  // x as the double nearest its value, read through MPFR for an integer, a fraction or an MPFR float: Giac's own double
+  // gen keeps fewer bits in this build (a = 1/10 came 3.5E-15 off, and betad_icdf(1/10,1,10^-20) = p^(1/a) = 1E-200
+  // was 1.7E-12 off: |ln x| times it); evalf_double for the rest (a typed double, a symbolic value). False when no real.
+  static bool pas_full_double(const gen & g,double & d,GIAC_CONTEXT){
+#ifdef HAVE_LIBMPFR
+    gen r=g;
+    if (r.type==_INT_ || r.type==_ZINT || r.type==_FRAC)
+      r=accurate_evalf(r,64);
+    if (r.type==_REAL){
+      d=mpfr_get_d(r._REALptr->inf,MPFR_RNDN);
+      return d==d;
+    }
+#endif
+    gen e=evalf_double(g,1,contextptr);
+    if (e.type!=_DOUBLE_)
+      return false;
+    d=e._DOUBLE_val;
+    return true;
+  }
   gen betad_icdf(const gen &alpha_orig,const gen & beta_orig,const gen & t_orig,GIAC_CONTEXT){
-    if (is_zero(t_orig)|| is_one(t_orig))
+    // an exact 0 only (is_zero took a float t below 1e-12 for 0 and returned t itself:
+    // betad_icdf(2,3,1e-13) = 1e-13, right 1.29099455985E-7).
+    if (is_exactly_zero(t_orig)|| is_one(t_orig))
       return t_orig;
     gen t=evalf_double(t_orig,1,contextptr);
     gen alpha=evalf_double(alpha_orig,1,contextptr);
     gen beta=evalf_double(beta_orig,1,contextptr);
     if (alpha.type!=_DOUBLE_ || beta.type!=_DOUBLE_ || t.type!=_DOUBLE_ || alpha._DOUBLE_val<=0 || beta._DOUBLE_val<=0 || t._DOUBLE_val<0 || t._DOUBLE_val>1)
       return gensizeerr(contextptr); // symbolic(at_betad_icdf,makesequence(alpha_orig,beta_orig,t_orig));
-    double y=t._DOUBLE_val;
-    if (y<=1e-13){
+    // 1-t from t itself (exact for a rational, an MPFR difference for a float, normal for a
+    // symbolic t such as 1-exp(-50)), not from t's double: 1-10^-15 as a double is 1-1.11E-15. The target is the smaller
+    // tail, the unknown the one of x and 1-x below 1/2 (x when t is at most the cdf at 1/2): betad_icdf(1/10,1000,7/10) =
+    // 1.74E-5 lost digits as 1-z. No cut at 1E-13 (stock: 0 or 1 within 1E-13 of an end).
+    gen q0=1-t_orig;
+    if (q0.type==_SYMB)
+      q0=normal(q0,contextptr);
+    double a=alpha._DOUBLE_val,b=beta._DOUBLE_val,P=t._DOUBLE_val,Q=0,v=0;
+    if (!pas_full_double(q0,Q,contextptr) || Q<0 || Q>1)
+      return gensizeerr(contextptr);
+    pas_full_double(alpha_orig,a,contextptr);
+    pas_full_double(beta_orig,b,contextptr);
+    pas_full_double(t_orig,P,contextptr);
+    double lnB=pas_lnbeta(a,b);
+    bool small=P<=Q,left=true;
+    int st=1;
+    if (small?P>0:Q>0){
+      left=small?P<=pas_betad_lower(a,b,.5,.5,lnB):Q>=pas_betad_lower(b,a,.5,.5,lnB);
+      st=left?pas_betad_root(a,b,small?P:Q,small,lnB,v):pas_betad_root(b,a,small?P:Q,!small,lnB,v);
+    }
+    else
+      left=small;
+    if (st==1){
+      if (!left){
+	*logptr(contextptr) << "Overflow to 1" << "\n";
+	return 1;
+      }
       *logptr(contextptr) << "Underflow to 0" << "\n";
       return 0;
     }
-    if (y>=1-1e-13){
-      *logptr(contextptr) << "Overflow to 1" << "\n";
-      return 1;
-    }
-    // Initial guess
-    double x0=.5;
-    double prefactor=.5;
-    if (alpha._DOUBLE_val>1){
-      if (beta._DOUBLE_val>1){
-	x0=(alpha._DOUBLE_val-1)/(alpha._DOUBLE_val+beta._DOUBLE_val-2);
-	prefactor=1.;
-      }
-      else
-	return 1-betad_icdf(beta,alpha,1-y,contextptr);
-    }
-    else {
-      gen tmp;
-      if (beta._DOUBLE_val<1 && y>.5)
-	return 1-betad_icdf(beta,alpha,1-y,contextptr);
-      double Y=y*Beta(alpha,beta,contextptr)._DOUBLE_val;
-      tmp=exp(ln(alpha*gen(Y),contextptr)/alpha,contextptr);
-      tmp=tmp*(1+tmp*gen(beta._DOUBLE_val-1)/(alpha._DOUBLE_val+1));
-      if (tmp.type==_DOUBLE_ && tmp._DOUBLE_val>0)
-	x0=tmp._DOUBLE_val;
-      if (x0<1e-4)
-	return x0;
-    }
-    identificateur x(" x");
-    return newton(symbolic(at_Beta,makesequence(alpha,beta,x,1))-y,x,x0,NEWTON_DEFAULT_ITERATION,1e-5,1e-12,true,1,0,1,0,prefactor,contextptr);
+    if (st==-1)
+      return gensizeerr(gettext("betad_icdf: no root found in 2000 steps"));
+    if (st==-2)
+      return gensizeerr(gettext("Stopped by user interruption."));
+    if (st==-3)
+      return gensizeerr(gettext("betad_icdf: the cdf has no value at a step"));
+    return gen(left?v:1-v);
   }
   gen _betad_icdf(const gen & g,GIAC_CONTEXT){
     if (pas_list_x(g)) return pas_map_x(g,_betad_icdf,contextptr);
@@ -4546,6 +5141,77 @@ namespace giac {
   }
 
 #ifdef HAVE_LIBMPFR
+  // W0 and W-1 of a real MPFR z near the branch point -1/e, where w*exp(w)-z and 1+e*z cancel.
+  // Giac's guess is the double LambertW, which returns -1 when 2*(1+e*z) is below 1e-13; Halley's step below divides
+  // by w+1 = 0 and gives w back, so LambertW(-exp(-1)+10^-20) was -1 at every precision (and from 1e-11 to 1e-13 the
+  // loop never stopped). Here 1+e*z is computed with one rounding (mpfr_fma, e at a precision raised by the bits the
+  // sum cancels), its root p = sqrt(2*(1+e*z)) (p < 0 on branch -1; i*sqrt(-2*(1+e*z)) below -1/e, the conjugate
+  // on branch -1) starts the series -1+p-p^2/3+11/72*p^3-..., and Halley's iteration runs at that raised precision.
+  static gen lambertw_real(long v,int prec){
+    return accurate_evalf(gen(int(v)),prec);
+  }
+  // the binary exponent of |g| (of its larger part), LONG_MIN for 0
+  static long lambertw_exp(const gen & g){
+    if (g.type==_REAL)
+      return mpfr_zero_p(g._REALptr->inf)?LONG_MIN:long(mpfr_get_exp(g._REALptr->inf));
+    if (g.type==_CPLX)
+      return giacmax(lambertw_exp(*g._CPLXptr),lambertw_exp(*(g._CPLXptr+1)));
+    return LONG_MAX;
+  }
+  static bool lambertw_branch_point(const gen & z,int n,int nbits,gen & res){
+    if (z.type!=_REAL || (n!=0 && n!=-1))
+      return false;
+    double zd=mpfr_get_d(z._REALptr->inf,MPFR_RNDN);
+    if (!(std::abs(M_E*zd+1)<0.0625)) // |p| < 0.36, the series' region (the double branch takes 2*|1+e*z| < 0.1)
+      return false;
+    int cap=4*nbits+256,prec=nbits+64;
+    mpfr_t one,e,d;
+    mpfr_init2(one,2); mpfr_set_ui(one,1,MPFR_RNDN);
+    mpfr_init2(e,prec); mpfr_init2(d,prec);
+    for (;;){
+      mpfr_set_prec(e,prec); mpfr_set_prec(d,prec);
+      mpfr_exp(e,one,MPFR_RNDN);
+      mpfr_fma(d,e,z._REALptr->inf,one,MPFR_RNDN); // e*z+1, one rounding: its error is e's, below 2^-prec
+      long lost=mpfr_zero_p(d)?prec:-long(mpfr_get_exp(d)); // |1+e*z| < 2^-lost
+      if (prec>=nbits+lost+64 || prec>=cap)
+	break;
+      prec=int(giacmin(long(nbits)+lost+64,long(cap)));
+    }
+    bool zero=mpfr_zero_p(d);
+    int sgn=mpfr_sgn(d);
+    mpfr_abs(d,d,MPFR_RNDN);
+    mpfr_mul_2ui(d,d,1,MPFR_RNDN);
+    mpfr_sqrt(d,d,MPFR_RNDN);
+    gen s=real_object(d); // sqrt(2*|1+e*z|)
+    mpfr_clear(one); mpfr_clear(e); mpfr_clear(d);
+    if (zero){ // 1+e*z below 2^-cap: W = -1 to far more than nbits bits
+      res=lambertw_real(-1,nbits);
+      return true;
+    }
+    if (n==-1)
+      s=-s;
+    gen p=sgn>0?s:gen(lambertw_real(0,prec),s);
+    gen one_=lambertw_real(1,prec),two=lambertw_real(2,prec);
+    // W(p) = -1+p-p^2/3+11/72*p^3-43/540*p^4+769/17280*p^5+O(p^6)
+    gen w=p*(lambertw_real(769,prec)/lambertw_real(17280,prec));
+    w=p*(w-lambertw_real(43,prec)/lambertw_real(540,prec));
+    w=p*(w+lambertw_real(11,prec)/lambertw_real(72,prec));
+    w=p*(w-one_/lambertw_real(3,prec));
+    w=p*(w+one_)-one_;
+    gen Z=accurate_evalf(z,prec);
+    for (int count=0;count<200;++count){
+      // wnext=w-(w*exp(w)-z)/(exp(w)*(w+1)-(w+2)*(w*exp(w)-z)/(2*w+2)), as below
+      gen expw(exp(w,context0)),wexpwz(w*expw-Z),w1(w+one_);
+      gen wnext(w-wexpwz/(w1*expw-(w+two)*wexpwz/w1/two));
+      long step=lambertw_exp(wnext-w);
+      w=wnext;
+      if (step<-long(nbits)-16)
+	break;
+    }
+    res=accurate_evalf(w,nbits);
+    return true;
+  }
+
   gen LambertW(const gen & Z,int n){
     gen z(Z);
     if (z==0) return z;
@@ -4554,6 +5220,9 @@ namespace giac {
       nbits=mpfr_get_prec(z._REALptr->inf);
     if (z.type==_CPLX && z._CPLXptr->type==_REAL)
       nbits=mpfr_get_prec(z._CPLXptr->_REALptr->inf);
+    gen near;
+    if (nbits>45 && lambertw_branch_point(z,n,nbits,near))
+      return near;
     // initial guess
     gen w=evalf_double(z,1,context0);
     if (w.type==_DOUBLE_){

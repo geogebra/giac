@@ -428,6 +428,10 @@ namespace giac {
     if (c.type==_FLOAT_)
       c=get_int(c._FLOAT_val);
     if (!has_evalf(a,aa,1,contextptr)){
+      // the real root of v^k, k a multiple of the odd c, is v^(k/c); pow no longer folds
+      // (v^k)^(1/c) for a v not proven >= 0 (the principal root), which surd(x^3,3) took for x
+      if (c.type==_INT_ && c==b && c.val%2 && a.is_symb_of_sommet(at_pow) && a._SYMBptr->feuille[1].type==_INT_ && a._SYMBptr->feuille[1].val % c.val==0)
+	return pow(a._SYMBptr->feuille[0],a._SYMBptr->feuille[1].val/c.val,contextptr);
       if (c.type==_INT_ && c==b && (c.val %2 ==0 || (a.is_symb_of_sommet(at_pow) && a._SYMBptr->feuille[1].type==_INT_ && a._SYMBptr->feuille[1].val % c.val==0)) )
 	return pow(a,inv(c,contextptr),contextptr);	
       return symbolic(at_NTHROOT,gen(makevecteur(b,a),_SEQ__VECT));
@@ -2677,12 +2681,87 @@ namespace giac {
 
   // intmode bit 0 is used for sqrt int control, bit 1 control step/step info
   // bit 2 = 1 to avoid Risch call
+  // B^c with B = a^n, an odd n (not 1 or -1) that c's denominator divides, an a with no numeric
+  // value and a >= 0 not proven (pow keeps it unfolded in gen.cc)
+  static bool odd_root_of_free_power(const gen & B,const gen & c,GIAC_CONTEXT){
+    if (!B.is_symb_of_sommet(at_pow) || B._SYMBptr->feuille.type!=_VECT || B._SYMBptr->feuille._VECTptr->size()!=2)
+      return false;
+    const gen & a=B._SYMBptr->feuille._VECTptr->front();
+    const gen & n=B._SYMBptr->feuille._VECTptr->back();
+    if (n.type!=_INT_ || n.val%2==0 || n.val==1 || n.val==-1)
+      return false;
+    if (c.type!=_FRAC || c._FRACptr->den.type!=_INT_ || c._FRACptr->den.val==0 || n.val%c._FRACptr->den.val)
+      return false;
+    gen av=evalf_double(a,1,contextptr);
+    if (av.type==_DOUBLE_ || av.type==_CPLX)
+      return false;
+    return !is_greater(a,0,contextptr);
+  }
+
+  // true when a constant of kin sits inside a function other than +, *, an integer power, exp,
+  // sin, cos, tan, sinh, cosh, tanh (ln, abs, sign, sqrt, atan, ...): the integrator takes a free name for real
+  // (int(1/(k*x+2),x) = ln(abs(k*x+2))/k), right for K = 1 (a > 0), wrong for its complex unit root (a < 0)
+  static bool odd_root_k_in_branch(const gen & g,const vecteur & kin,GIAC_CONTEXT){
+    if (g.type==_VECT){
+      for (const_iterateur it=g._VECTptr->begin();it!=g._VECTptr->end();++it){
+        if (odd_root_k_in_branch(*it,kin,contextptr))
+          return true;
+      }
+      return false;
+    }
+    if (g.type!=_SYMB)
+      return false;
+    const unary_function_ptr & s=g._SYMBptr->sommet;
+    const gen & f=g._SYMBptr->feuille;
+    if (s==at_plus || s==at_prod || s==at_neg || s==at_inv || s==at_exp || s==at_sin || s==at_cos || s==at_tan || s==at_sinh || s==at_cosh || s==at_tanh)
+      return odd_root_k_in_branch(f,kin,contextptr);
+    if (s==at_pow && f.type==_VECT && f._VECTptr->size()==2 && f._VECTptr->back().type==_INT_)
+      return odd_root_k_in_branch(f._VECTptr->front(),kin,contextptr);
+    for (size_t i=0;i<kin.size();++i){
+      if (!is_constant_wrt(g,kin[i],contextptr))
+        return true;
+    }
+    return false;
+  }
+
   gen integrate_id_rem(const gen & e_orig,const gen & gen_x,gen & remains_to_integrate,GIAC_CONTEXT,int intmode){
 #ifdef LOGINT
     *logptr(contextptr) << gettext("integrate id_rem ") << e_orig << '\n';
 #endif
     remains_to_integrate=0;
     gen e(e_orig);
+    // P = (a^n)^c, an odd root of a free power that pow keeps (in gen.cc), is
+    // K*a^(n*c) with K = P/a^(n*c) constant on each side of a = 0 (1 for a > 0, its unit root for a < 0). The integrator
+    // folded P to a^(n*c) in places (int((x^3)^(1/3),x) = x^2/2, the antiderivative of x); now each P is K_i*a^(n*c)
+    // with a fresh constant K_i, and K_i is P/a^(n*c) in the result: int((x^3)^(1/3),x) = (x^3)^(1/3)*x/2.
+    {
+      vecteur lp(lop(e,at_pow)),pin,pout,kin,kout;
+      for (size_t i=0;i<lp.size();++i){
+        const gen & pf=lp[i]._SYMBptr->feuille;
+        if (pf.type!=_VECT || pf._VECTptr->size()!=2 || is_constant_wrt(lp[i],gen_x,contextptr))
+          continue;
+        const gen & B=pf._VECTptr->front();
+        if (!odd_root_of_free_power(B,pf._VECTptr->back(),contextptr))
+          continue;
+        gen a=B._SYMBptr->feuille._VECTptr->front(),m=B._SYMBptr->feuille._VECTptr->back()*pf._VECTptr->back();
+        gen K=identificateur(" n_odd_k"+print_INT_(int(kin.size())));
+        pin.push_back(lp[i]);
+        pout.push_back(K*pow(a,m,contextptr));
+        kin.push_back(K);
+        kout.push_back(lp[i]*symbolic(at_pow,makesequence(a,-m)));
+      }
+      if (!pin.empty()){
+        gen rem2,res2=integrate_id_rem(subst(e,pin,pout,false,contextptr),gen_x,rem2,contextptr,intmode);
+        // K inside ln, abs, sign or another branch: the antiderivative is right only for a > 0; left unevaluated
+        // (int(1/((x^3)^(1/3)+2),x,-1,0) was x*ln|(x^3)^(1/3)+2|/(x^3)^(1/3) from -1 to 0, not the principal value)
+        if (odd_root_k_in_branch(res2,kin,contextptr)){
+          remains_to_integrate=e_orig;
+          return 0;
+        }
+        remains_to_integrate=subst(rem2,kin,kout,false,contextptr);
+        return ratnormal(subst(res2,kin,kout,false,contextptr),contextptr);
+      }
+    }
     // Additional check: atan/asin in degree/grad
     if (angle_mode(contextptr)){
       if (has_op(e,*at_asin)|| has_op(e,*at_atan) || has_op(e,*at_acos))
@@ -3121,6 +3200,8 @@ namespace giac {
 	    // let f=x, gen_x=(B*x-b)/(-A*x+a)
 	    e=subst(e,makevecteur(gen_x,f),makevecteur((B*gen_x-b)/(-A*gen_x+a),gen_x),false,contextptr)*(-A*b+B*a)/pow(gen_x*A-a,2);
 	    e=linear_integrate_nostep(e,gen_x,tmprem,intmode,contextptr);
+	    // tmprem is an integrand in t=f(x); back in x it needs dt=f'(x)*dx, as the
+	    // f(u)*u' branch below has it (int(tan(1/x),x) left integrate(-tan(1/x)/((1/x)^2),x), not tan(1/x))
 	    remains_to_integrate=remains_to_integrate+complex_subst(tmprem,gen_x,f,contextptr)*df;
 	    return complex_subst(e,gen_x,f,contextptr);
 	    
