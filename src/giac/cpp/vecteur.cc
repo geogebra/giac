@@ -12270,22 +12270,33 @@ namespace giac {
   void block_rebuild(const matrice & res1,const vector<int> & p1,const matrice & res2,const vector<int> & p2,matrice & res){
     int s=p1.size()+p2.size();
     // build res from res1, res2, p1 and p2
-    res.clear(); res.reserve(s);
+    res.clear();
+    if (int(res1.size())!=int(p1.size()) || int(res2.size())!=int(p2.size()))
+      return;
+    res.reserve(s);
     int pos1=0,pos2=0;
     for (int i=0;i<s;++i){
-      if (pos1<p1.size() && i==p1[pos1]){
+      if (pos1<int(p1.size()) && i==p1[pos1]){
+        if (res1[pos1].type!=_VECT || int(res1[pos1]._VECTptr->size())<int(p1.size())){
+          res.clear();
+          return;
+        }
         vecteur cur(s);
         const vecteur & res1pos=*res1[pos1]._VECTptr;
-        for (int j=0;j<p1.size();++j){
+        for (int j=0;j<int(p1.size());++j){
           cur[p1[j]]=res1pos[j];
         }
         res.push_back(cur);
         ++pos1;
       }
       else {
+        if (pos2>=int(p2.size()) || res2[pos2].type!=_VECT || int(res2[pos2]._VECTptr->size())<int(p2.size())){
+          res.clear();
+          return;
+        }
         vecteur cur(s);
         const vecteur & res2pos=*res2[pos2]._VECTptr;
-        for (int j=0;j<p2.size();++j){
+        for (int j=0;j<int(p2.size());++j){
           cur[p2[j]]=res2pos[j];
         }
         res.push_back(cur);
@@ -13763,7 +13774,7 @@ namespace giac {
   void hessenberg_schur(std_matrix<gen> & H,std_matrix<gen> & P,int maxiter,double eps,GIAC_CONTEXT){
     int n_orig=int(H.size()),n=n_orig,nitershift0=0;
     bool real=true,is_double=true; 
-    for (int i=0;real && i<n;i++){
+    for (int i=0;i<n;i++){
       vecteur &Hi=H[i];
       for (int j=0;j<n;j++){
 	gen Hij=Hi[j];
@@ -13778,7 +13789,7 @@ namespace giac {
 	  else
 	    is_double=false;
 	}
-	if (!is_zero(im(Hij,contextptr))){
+	if (real && !is_zero(im(Hij,contextptr))){
 	  real=false;
 	  if (!is_double)
 	    break;
@@ -13788,26 +13799,27 @@ namespace giac {
     if (is_double){
       if (real){
 	matrix_double H1,P1;
-	std_matrix_gen2std_matrix_giac_double(H,H1,true);
-	std_matrix_gen2std_matrix_giac_double(P,P1,true);
-	francis_schur(H1,0,n_orig,P1,maxiter,eps,false,true);
-	std_matrix_giac_double2std_matrix_gen(P1,P);
-	std_matrix_giac_double2std_matrix_gen(H1,H);
+	if (std_matrix_gen2std_matrix_giac_double(H,H1,true) &&
+	    std_matrix_gen2std_matrix_giac_double(P,P1,true)){
+	  francis_schur(H1,0,n_orig,P1,maxiter,eps,false,true);
+	  std_matrix_giac_double2std_matrix_gen(P1,P);
+	  std_matrix_giac_double2std_matrix_gen(H1,H);
+	  return;
+	}
       }
       else {
 	matrix_complex_double H1,P1;
-	std_matrix_gen2std_matrix_complex_double(H,H1,true);
-	std_matrix_gen2std_matrix_complex_double(P,P1,true);
-	francis_schur(H1,0,n_orig,P1,maxiter,eps,false,true);
-	std_matrix_complex_double2std_matrix_gen(P1,P);
-	std_matrix_complex_double2std_matrix_gen(H1,H);
+	if (std_matrix_gen2std_matrix_complex_double(H,H1,true) &&
+	    std_matrix_gen2std_matrix_complex_double(P,P1,true)){
+	  francis_schur(H1,0,n_orig,P1,maxiter,eps,false,true);
+	  std_matrix_complex_double2std_matrix_gen(P1,P);
+	  std_matrix_complex_double2std_matrix_gen(H1,H);
+	  return;
+	}
       }
-      return;
     }
-    else {
-      if (francis_schur(H,0,n_orig,P,maxiter,std::sqrt(double(n_orig))*eps,false,!real,true,true,contextptr)){
-	return ;
-      }
+    if (francis_schur(H,0,n_orig,P,maxiter,std::sqrt(double(n_orig))*eps,false,!real,true,true,contextptr)){
+      return ;
     }
     hessenberg_ortho(H,P,contextptr); // insure
     // make 0 below subdiagonal
@@ -15191,8 +15203,15 @@ namespace giac {
       if (!egv(a1,P1,D1,contextptr,jordan,rational_jordan_form,eigenvalues_only) ||
           !egv(a2,P2,D2,contextptr,jordan,rational_jordan_form,eigenvalues_only) )
         return false;
-      if (jordan)
+      if (int(D1.size())!=int(p1.size()) || int(D2.size())!=int(p2.size()))
+        return false;
+      if (!eigenvalues_only && (int(P1.size())!=int(p1.size()) || int(P2.size())!=int(p2.size())))
+        return false;
+      if (jordan){
         block_rebuild(D1,p1,D2,p2,d);
+        if (d.empty())
+          return false;
+      }
       else {
         int s=p1.size()+p2.size();
         d.clear(); d.reserve(s);
@@ -15208,8 +15227,11 @@ namespace giac {
           }
         }
       }
-      if (!eigenvalues_only)
+      if (!eigenvalues_only){
         block_rebuild(P1,p1,P2,p2,p);
+        if (p.empty())
+          return false;
+      }
       return true;
     }
     if (has_num_coeff(m)){
@@ -15811,6 +15833,8 @@ namespace giac {
       if (jordan)
 	d=mtran(d);
     }
+    if (int(d.size())!=taille || (!eigenvalues_only && int(p.size())!=taille))
+      return false;
     return true;
   }
   matrice megv(const matrice & e,GIAC_CONTEXT){

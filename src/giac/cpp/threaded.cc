@@ -2401,10 +2401,16 @@ mpz_class smod(const mpz_class & a,int reduce){
       if (!dim2gcdvptr)
 	return 0;
       gcdsmallmodpoly(*dim2palphaptr,*dim2qalphaptr,modulo,(*dim2gcdvptr)[vpos],(compute_cof && dim2pcofactorvptr)?&(*dim2pcofactorvptr)[vpos]:0,(compute_cof && compute_qcofactor && dim2qcofactorvptr)?&(*dim2qcofactorvptr)[vpos]:0);
+      if ((*dim2gcdvptr)[vpos].empty())
+        return 0;
       mulmod((*dim2gcdvptr)[vpos],smod(hornermod(Delta,alpha1,modulo)*longlong(invmod((*dim2gcdvptr)[vpos].front(),modulo)),modulo),modulo);
       if (compute_cof && dim2pcofactorvptr){
+        if ((*dim2pcofactorvptr)[vpos].empty())
+          return 0;
 	mulmod((*dim2pcofactorvptr)[vpos],smod(hornermod(lcoeffp,alpha1,modulo)*longlong(invmod((*dim2pcofactorvptr)[vpos].front(),modulo)),modulo),modulo);
 	if (compute_qcofactor && dim2qcofactorvptr){
+          if ((*dim2qcofactorvptr)[vpos].empty())
+            return 0;
 	  mulmod((*dim2qcofactorvptr)[vpos],smod(hornermod(lcoeffq,alpha1,modulo)*longlong(invmod((*dim2qcofactorvptr)[vpos].front(),modulo)),modulo),modulo);
 	}
       }
@@ -2429,12 +2435,23 @@ mpz_class smod(const mpz_class & a,int reduce){
 	  return 0;
 	}
       }
+      if (g.empty()){
+        return 0;
+      }
       smallmult(smod(hornermod(Delta,alpha1,modulo)*longlong(invmod(g.front().g,modulo)),modulo),g,g,modulo);
       if (compute_cof){
 	// adjust gp lcoeff
+        if (gp.empty()){
+          g.clear();
+          return 0;
+        }
 	smallmult(smod(hornermod(lcoeffp,alpha1,modulo)*longlong(invmod(gp.front().g,modulo)),modulo),gp,gp,modulo);
 	if (compute_qcofactor){
 	  // adjust gq cofactor
+          if (gq.empty()){
+            g.clear();
+            return 0;
+          }
 	  smallmult(smod(hornermod(lcoeffq,alpha1,modulo)*longlong(invmod(gq.front().g,modulo)),modulo),gq,gq,modulo);
 	}
       }
@@ -2609,7 +2626,8 @@ mpz_class smod(const mpz_class & a,int reduce){
     }
     const vector< T_unsigned<int,hashgcd_U> > & p=*p_ptr;
     const vector< T_unsigned<int,hashgcd_U> > & q=*q_ptr;
-    mod_gcd(pcont,qcont,modulo,dcont,pcofactor,qcofactor,vars_truncated,compute_pcofactor,compute_qcofactor,nthreads); // don't use pv and qv here!
+    if (!mod_gcd(pcont,qcont,modulo,dcont,pcofactor,qcofactor,vars_truncated,compute_pcofactor,compute_qcofactor,nthreads)) // don't use pv and qv here!
+      return false;
     // multiply pcofactor and qcofactor by the initial contents dep. on xn
     if (debug_infolevel>20-dim)
       CERR << "gcdmod content end " << "dim " << dim << " " << CLOCK() << '\n';
@@ -2649,10 +2667,14 @@ mpz_class smod(const mpz_class & a,int reduce){
 	d=dcont;
 	if (compute_pcofactor){
 	  smallmult(pcofactor,p,pcofactor,modulo,0);
+	  if (pcofactor.empty())
+	    return false;
 	  smallmult(smod(longlong(p_orig.front().g)*invmod(pcofactor.front().g,modulo),modulo),pcofactor,pcofactor,modulo);
 	}
 	if (compute_qcofactor){
 	  smallmult(qcofactor,q,qcofactor,modulo,0);
+	  if (qcofactor.empty())
+	    return false;
 	  smallmult(smod(longlong(q_orig.front().g)*invmod(qcofactor.front().g,modulo),modulo),qcofactor,qcofactor,modulo);
 	}
 	if (pqswap)
@@ -2856,13 +2878,19 @@ mpz_class smod(const mpz_class & a,int reduce){
 	      d.swap(pD);
 	    else
 	      smallmult(pD,dcont,d,modulo,0);
+	    if (d.empty())
+	      return false;
 	    smallmult(invmod(d.front().g,modulo),d,d,modulo);
 	    if (compute_pcofactor){
 	      smallmult(pcofactor,pquo,pcofactor,modulo,0);
+	      if (pcofactor.empty())
+		return false;
 	      smallmult(smod(longlong(p_orig.front().g)*invmod(pcofactor.front().g,modulo),modulo),pcofactor,pcofactor,modulo);
 	    }
 	    if (compute_qcofactor){
 	      smallmult(qcofactor,qquo,qcofactor,modulo,0);
+	      if (qcofactor.empty())
+		return false;
 	      smallmult(smod(longlong(q_orig.front().g)*invmod(qcofactor.front().g,modulo),modulo),qcofactor,qcofactor,modulo);
 	    }
 	    if (debug_infolevel>20-dim)
@@ -3209,13 +3237,19 @@ mpz_class smod(const mpz_class & a,int reduce){
 		      d.swap(trygcd);
 		    else
 		      smallmult(trygcd,dcont,d,modulo,0);
+		    if (d.empty())
+		      return false;
 		    smallmult(invmod(d.front().g,modulo),d,d,modulo);
 		    if (compute_pcofactor){
 		      smallmult(pcofactor,pquo,pcofactor,modulo,0);
-		    smallmult(smod(longlong(p_orig.front().g)*invmod(pcofactor.front().g,modulo),modulo),pcofactor,pcofactor);
+		      if (pcofactor.empty())
+			return false;
+		      smallmult(smod(longlong(p_orig.front().g)*invmod(pcofactor.front().g,modulo),modulo),pcofactor,pcofactor);
 		    }
 		    if (compute_qcofactor){
 		      smallmult(qcofactor,qquo,qcofactor,modulo,0);
+		      if (qcofactor.empty())
+			return false;
 		      smallmult(smod(longlong(q_orig.front().g)*invmod(qcofactor.front().g,modulo),modulo),qcofactor,qcofactor);
 		    }
 		    if (debug_infolevel>20-dim)
@@ -5337,7 +5371,8 @@ mpz_class smod(const mpz_class & a,int reduce){
       return 0;
     if (!pp_mod(q,&pmin,modulo,vars,qcont,nthreads))
       return 0;
-    mod_gcd_ext(pcont,qcont,vars_truncated,pmin,modulo,dcont,pcofactor,qcofactor,false,false,nthreads); // don't use pv and qv here!
+    if (!mod_gcd_ext(pcont,qcont,vars_truncated,pmin,modulo,dcont,pcofactor,qcofactor,false,false,nthreads)) // don't use pv and qv here!
+      return false;
     // multiply pcofactor and qcofactor by the initial contents dep. on xn
     if (debug_infolevel>20-dim)
       CERR << "gcdmod content end " << "dim " << dim << " " << CLOCK() << '\n';
@@ -5369,12 +5404,16 @@ mpz_class smod(const mpz_class & a,int reduce){
 	d=dcont;
 	if (compute_pcofactor){
 	  smallmult(p,pcofactor,pcofactor,pminmodulo,0);
+	  if (pcofactor.empty())
+	    return false;
 	  vector<int> tmp(invmod(pcofactor.front().g,pminmodulo));
 	  mulext(tmp,p_orig.front().g,pmin,modulo);
 	  smallmult(tmp,pcofactor,pcofactor,pminmodulo);
 	}
 	if (compute_qcofactor){
 	  smallmult(q,qcofactor,qcofactor,pminmodulo,0);
+	  if (qcofactor.empty())
+	    return false;
 	  vector<int> tmp(invmod(qcofactor.front().g,pminmodulo));
 	  mulext(tmp,q_orig.front().g,pmin,modulo);
 	  smallmult(tmp,qcofactor,qcofactor,pminmodulo);
@@ -5565,15 +5604,21 @@ mpz_class smod(const mpz_class & a,int reduce){
 	if (hashdivrem(p,pD,pquo,tmprem,vars,pminmodulo,0,true)==1 && tmprem.empty()){
 	  if (hashdivrem(q,pD,qquo,tmprem,vars,pminmodulo,0,true)==1 && tmprem.empty()){
 	    smallmult(pD,dcont,d,pminmodulo,0);
+	    if (d.empty())
+	      return false;
 	    smallmult(invmod(d.front().g,pminmodulo),d,d,pminmodulo);
 	    if (compute_pcofactor){
 	      smallmult(pcofactor,pquo,pcofactor,pminmodulo,0);
+	      if (pcofactor.empty())
+		return false;
 	      vector<int> tmp(invmod(pcofactor.front().g,pminmodulo));
 	      mulext(tmp,p_orig.front().g,pmin,modulo);
 	      smallmult(tmp,pcofactor,pcofactor,pminmodulo);
 	    }
 	    if (compute_qcofactor){
 	      smallmult(qcofactor,qquo,qcofactor,pminmodulo,0);
+	      if (qcofactor.empty())
+		return false;
 	      vector<int> tmp(invmod(qcofactor.front().g,pminmodulo));
 	      mulext(tmp,q_orig.front().g,pmin,modulo);
 	      smallmult(tmp,qcofactor,qcofactor,pminmodulo);
@@ -5652,6 +5697,8 @@ mpz_class smod(const mpz_class & a,int reduce){
 	    smallmult(d,dcont,d,pminmodulo,0);
 	    if (compute_pcofactor){
 	      smallmult(dp,pcofactor,pcofactor,pminmodulo,0);
+	      if (pcofactor.empty())
+		return false;
 	      vector<int> tmp(invmod(pcofactor.front().g,pminmodulo));
 	      mulext(tmp,p_orig.front().g,pmin,modulo);
 	      smallmult(tmp,pcofactor,pcofactor,pminmodulo);
@@ -5660,6 +5707,8 @@ mpz_class smod(const mpz_class & a,int reduce){
 	      interpolate(alphav,qcofactorv,dq,var2,modulo);
 	      pp_mod_last(dq,&pmin,modulo,varxn,var2,tmpcont);
 	      smallmult(dq,qcofactor,qcofactor,pminmodulo,0);
+	      if (qcofactor.empty())
+		return false;
 	      vector<int> tmp(invmod(qcofactor.front().g,pminmodulo));
 	      mulext(tmp,q_orig.front().g,pmin,modulo);
 	      smallmult(tmp,qcofactor,qcofactor,pminmodulo);

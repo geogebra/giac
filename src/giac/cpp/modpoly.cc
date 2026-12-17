@@ -1256,9 +1256,9 @@ namespace giac {
     modpoly::const_iterator ita_begin=ita0,ita=ita0,itb=itb0;
     for ( ; ita!=ita_end; ++ita ){
       modpoly::const_iterator ita_cur=ita,itb_cur=itb;
-      int res=0;
+      longlong res=0;
       for (;itb_cur!=itb_end;--ita_cur,++itb_cur) {
-	res += ita_cur->val * itb_cur->val ;
+	res += longlong(ita_cur->val) * itb_cur->val ;
 	if (ita_cur==ita_begin)
 	  break;
       }
@@ -1270,10 +1270,10 @@ namespace giac {
     --ita;
     ++itb;
     for ( ; itb!=itb_end;++itb){
-      int res= 0;
+      longlong res= 0;
       modpoly::const_iterator ita_cur=ita,itb_cur=itb;
       for (;;) {
-	res += ita_cur->val * itb_cur->val ;
+	res += longlong(ita_cur->val) * itb_cur->val ;
 	if (ita_cur==ita_begin)
 	  break;
 	--ita_cur;
@@ -6641,6 +6641,9 @@ namespace giac {
       // ur*a+vr*b=r
       // a <- b, b <- r, ua <- ub and ub<- ur
       for (;;){
+	control_c();
+	if (ctrl_c || interrupted)
+	  return false;
 	int n=int(b.size())-1;
 	if (n<m){ // degree(b) is small enough
 #ifdef HGCD_DIV
@@ -6724,6 +6727,9 @@ namespace giac {
 
   // assumes degree(q)>degree(rem)
   static bool halfgcdmodpoly(modpoly &q,modpoly & rem,environment * env,modpoly & a,modpoly & RA,modpoly &RB,modpoly &RC,modpoly &RD,modpoly &b0,modpoly & b1,modpoly & tmp1,modpoly & tmp2){
+    control_c();
+    if (ctrl_c || interrupted)
+      return false;
     if (rem.size()<HGCD)
       return gcdmodpoly(q,rem,env,a);
     // now gcd(q,rem) with q.size()>rem.size()
@@ -6745,7 +6751,8 @@ namespace giac {
 	mulmodpoly(a,invenv(a.front(),env),env,a);
 	return true;
       }
-      DivRem(b0,b1,env,tmp1,rem);
+      if (!DivRem(b0,b1,env,tmp1,rem))
+        return false;
       if (rem.empty()){
 	a=b1;
 	mulmodpoly(a,invenv(a.front(),env),env,a);
@@ -8082,6 +8089,8 @@ namespace giac {
   }
 
   bool gcd_modular_algo(const modpoly &p,const modpoly &q,modpoly &d,modpoly * p_simp,modpoly * q_simp){
+    if (p.empty() || q.empty())
+      return false;
     gen tmp;
     int pt=coefftype(p,tmp),qt=coefftype(q,tmp);
     //if (pt!=0 || qt!=0) return false;
@@ -8091,6 +8100,8 @@ namespace giac {
     // changed 2025 April 22 for factor(√(-5*(√(92*x^2-12*x+45)*abs(x)+(-2*√5)*x^2+(-3*√5)*x)/√5/36));
     // get content of p and q, so that p and q are primitive
     gen pcont=lgcd(p),qcont=lgcd(q);
+    if (is_zero(pcont) || is_zero(qcont))
+      return false;
     if (1 && (pcont!=1 || qcont!=1)){
       bool res=gcd_modular_algo(p/pcont,q/qcont,d,p_simp,q_simp);
       if (!res) return res;
@@ -8102,12 +8113,18 @@ namespace giac {
         *q_simp=(qcont/g)*(*q_simp);
       return res;
     }
+    int maxdeg=giacmax(p.size(),q.size())-1;
+    if (maxdeg<=0){
+      d=makevecteur(1);
+      if (p_simp) *p_simp=p;
+      if (q_simp) *q_simp=q;
+      return true;
+    }
     gen gcdfirstcoeff(gcd(p.front(),q.front(),context0));
     int gcddeg= giacmin(int(p.size()),int(q.size()))-1;
     environment env;
     env.modulo=p1+1; env.moduloon=true;
     env.complexe=!vect_is_real(p,context0) || !vect_is_real(q,context0);
-    int maxdeg=giacmax(p.size(),q.size())-1;
     int maxp=std::sqrt(p1p2/4./maxdeg);
     gen productmodulo(1);
     modpoly currentgcd,Q,R;
@@ -10088,7 +10105,7 @@ namespace giac {
     int probamax=RAND_MAX;
     if (eps>0)
       probamax=1+int(-std::log(eps)/30/std::log(2.0));
-    int maxp=std::sqrt(p1p2/4./maxdeg);int niter=1;
+    int maxp=std::sqrt(p1p2/4./giacmax(1,maxdeg));int niter=1;
     if (debug_infolevel>1)
       CERR << CLOCK()*1e-6 << " resultant modular algo max #primes " << h/30 << "\n";
     for (;h>sizeinbase2(pim) && proba<probamax;++niter){
@@ -12927,6 +12944,17 @@ namespace giac {
       A[1]=submod(f0,f1,p);
       return;
     }
+    if (n==4){
+      int w1=W[step],w1surp=W[3*step];
+      int f0=A[0],f1=A[1],f2=A[2],f3=A[3],
+	f01=precond_mulmodp(f1-f3+p,w1,w1surp,p),
+	f02p=addmod(f0,f2,p),f02m=submod(f0,f2,p),f13=addmod(f1,f3,p);
+      A[0]=addmod(f02p,f13,p);
+      A[1]=addmod(f02m,f01,p);
+      A[2]=submod(f02p,f13,p);
+      A[3]=submod(f02m,f01,p);
+      return;
+    }
     int n2s=n/2*step;
     // group by decreasing size
     int Wstack_[MAX_INTSTACK];
@@ -15515,7 +15543,7 @@ namespace giac {
   bool giac_gcd_modular_algo1(polynome &p,polynome &q,polynome &d){
     environment env,envtmp;
     dense_POLY1 pp(modularize(p,0,&env)),qq(modularize(q,0,&env));
-    if (is_undef(pp) || is_undef(qq))
+    if (pp.empty() || qq.empty() || is_undef(pp) || is_undef(qq))
       return false;
     // COUT << "modular gcd 1 " << pp << " " << qq << '\n';
     gen gcdfirstcoeff(gcd(pp.front(),qq.front(),context0));

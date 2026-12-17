@@ -376,9 +376,9 @@ namespace giac {
     c1.resize(n1);
     int b=array_start(contextptr);
     for (int j=0;j<n1;j++){
-      int tmp=c[j].val-b;
-      if (tmp<0) 
+      if (c[j].type!=_INT_ || c[j].val<b)
 	return false;
+      int tmp=c[j].val-b;
       c1[j]=tmp;
     }   
     vector<int> c2(c1);
@@ -405,6 +405,8 @@ namespace giac {
     //transforme c en la permu p et renvoie p
     int n1;
     n1=int(c.size());
+    if (!n1)
+      return vector<int>(0);
     //vector<int> c1(n1);
     int n;
     n=c[0];
@@ -607,6 +609,8 @@ namespace giac {
     //transforme une liste de cycles en la permutation produit
     int n;
     n=int(c.size());
+    if (!n)
+      return vector<int>(0);
     vector<int> pk;
     vector<int> p;
     vector<int> ck;
@@ -642,6 +646,8 @@ namespace giac {
   vector< vector<int> > permu2cycles(const vector<int> & p) {
     //transforme la permutation p en une liste de cycles (p= produit de ces cycles)
     int l=int(p.size());
+    if (!l)
+      return vector< vector<int> >(0);
     int n=0;
     int deb;
     vector<int> p1(l);
@@ -859,7 +865,10 @@ namespace giac {
 
   gen _hadamard(const gen & args,GIAC_CONTEXT){
     if ( args.type==_STRNG && args.subtype==-1) return  args;
-    if (ckmatrix(args) || args[0][0].type!=_VECT){
+    if (args.type!=_VECT)
+      return gentypeerr(contextptr);
+    const vecteur & av = *args._VECTptr;
+    if (args.subtype!=_SEQ__VECT && ckmatrix(args) && (av.empty() || av[0]._VECTptr->empty() || (*av[0]._VECTptr)[0].type!=_VECT)){
       // Hadamard bound on det(args)
       matrice & m=*args._VECTptr;
       if (has_num_coeff(m)){

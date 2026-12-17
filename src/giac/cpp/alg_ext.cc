@@ -1409,6 +1409,8 @@ namespace giac {
       *logptr(contextptr) << "rootof([1,0,1]) was converted to i" << '\n';
       return cst_i;
     }
+    if (e._VECTptr->empty())
+      return gensizeerr(gettext("rootof"));
     if (e._VECTptr->size()==2 && e._VECTptr->front().type!=_VECT){
       vecteur v=lidnt(e);
       if (v.empty())
@@ -1428,11 +1430,15 @@ namespace giac {
     // should call factor before returning unevaluated rootof
     if (e.type==_VECT && e._VECTptr->size()==2 && e._VECTptr->back().type==_VECT){
       const vecteur & v=*e._VECTptr->back()._VECTptr;
-      if (!v.empty() && v[0]==1 && is_integer_vecteur(v))
+      if (v.empty())
+	return gensizeerr("rootof minimal polynomial must not be empty");
+      if (v[0]==1 && is_integer_vecteur(v))
         return symbolic(at_rootof,e);
       vecteur v2=v;
       gen g(1);
       lcmdeno(v2,g,contextptr);
+      if (v2.empty())
+	return gensizeerr("rootof minimal polynomial must not be empty");
       if (is_minus_one(v2[0]))
 	v2=-v2;
       if (!is_one(v2[0]))

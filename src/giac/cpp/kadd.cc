@@ -1,4 +1,6 @@
+#ifndef KHICAS_CONFIG_H // (native KhiCAS built by giac: config.h.khicas force-included)
 #include "config.h"
+#endif
 #include "giacPCH.h"
 #if defined KHICAS || defined SDL_KHICAS
 #include "kdisplay.h"

@@ -615,6 +615,28 @@ namespace giac {
     return 0.0;
   }
 #endif
+#if !defined NO_STDEXCEPT && !defined HAVE_NO_SYS_TIMES_H && defined HAVE_SYS_TIME_H
+  // (KHICAS with exceptions, the native application: realtime used by _fork_timeout, global.cc)
+  static double khicas_get_realtime(){
+    struct timeval t;
+    gettimeofday(&t, NULL);
+    t.tv_sec -= (2021 - 1970)*24*365*3600;
+    return ((double)t.tv_usec + ((double)t.tv_sec*1e6)) ;
+  }
+  static const double khicas_realtime_init(khicas_get_realtime());
+  double realtime(){
+    return (khicas_get_realtime()-khicas_realtime_init)*1e-6;
+  }
+  cpureal_t clock_realtime(){
+    cpureal_t ans={CLOCK()*1e-6,realtime()};
+    return ans;
+  }
+#else
+  cpureal_t clock_realtime(){ // (KHICAS: the debug messages of gbasis, solve.cc and cocoa.cc)
+    cpureal_t ans={0,0};
+    return ans;
+  }
+#endif
 #else // KHICAS
 
 
@@ -2478,6 +2500,7 @@ namespace giac {
 #include <ao/ao.h>
   typedef unsigned short aou16;
   typedef unsigned int aou32;
+  gen _readwav(const gen & g,GIAC_CONTEXT); // (KHICAS: signalprocessing.h not included)
   gen _playsnd(const gen & args,GIAC_CONTEXT){
     if (args.type==_STRNG){
       if (args.subtype==-1) return  args;

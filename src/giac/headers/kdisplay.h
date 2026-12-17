@@ -1,7 +1,9 @@
 // -*- mode:C++ ; compile-command: "g++ -I.. -g -c Equation.cc" -*-
 #ifndef _KDISPLAY_H
 #define _KDISPLAY_H
+#ifndef KHICAS_CONFIG_H // (native KhiCAS built by giac: config.h.khicas force-included)
 #include "config.h"
+#endif
 #include "giacPCH.h"
 extern "C" void copy_to_xcas_clipboard(const char * s);
 extern "C" const char * get_xcas_clipboard();

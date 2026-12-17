@@ -1,4 +1,7 @@
 #include "k_csdk.h"
+#ifdef SDL // (the handwriting of the simulators: not on the calculators, HP Prime G1)
+#include "k_hw.h"
+#endif
 #include <string.h>
 // implementation of the minimal C SDK for KhiCAS
 extern const unsigned char VGA_Ascii_5x8[];
@@ -65,51 +68,149 @@ void setup_crash_signals(void) {
   signal(SIGABRT, crash_handler);
   signal(SIGTERM, crash_handler);
   signal(SIGINT,  crash_handler);
+#ifdef SIGHUP // (not on Windows: MinGW, ucrt64)
   signal(SIGHUP,  crash_handler);
+#endif
 }
 
 int prime_statusarea=18;
+#ifndef TARGET_ARM
+int sdk_lcd_height=VIR_LCD_PIX_H; // LCD_HEIGHT_PX: 240, more when the virtual keyboard is hidden
+int sdk_lcd_width=VIR_LCD_PIX_W; // LCD_WIDTH_PX: 320 or more (sdk_set_width, --width)
+#endif
 int sdl_pushed=false;
 SDL_Surface* screen=0;
 SDL_Surface* buffer=0;
 unsigned * fb_screen=0;
 int sdl_scale = 1;
+#include <string.h> // sdk_args
+#include <stdlib.h>
+int sdk_hires_text=1; // the native window: the text drawn at its resolution (0: --pixel)
+static int sdl_scale_wanted=0; // sdk_set_scale, the option --scale of sdk_args (native window)
+void sdk_set_scale(int s){
+  if (s>=1 && s<=8) sdl_scale_wanted=s;
+}
+static int lcd_h_wanted=0; // the height of the screen (sdk_set_height, --height)
+void sdk_set_height(int h){
+  if (h>=216 && h<=4096) lcd_h_wanted=h;
+}
+void sdk_set_width(int w){
+#ifndef TARGET_ARM
+  if (w>=VIR_LCD_PIX_W && w<=4096) sdk_lcd_width=w;
+#else
+  (void)w;
+#endif
+}
+// the options of the SDK in the command line: -s N, --scale N or --scale=N, the size of a pixel of
+// the calculator in pixels of the native window (default 2, Windows: 1); -w N, --width N, --width=N: the width
+// of the screen (320 or more); -h N, --height N, --height=N: the height of the screen with the
+// keyboard shown (216 or more); the native app's defaults: -w 680 -h 310
+void sdk_args(int argc,char ** argv){
+#if !defined __EMSCRIPTEN__ && !defined TARGET_ARM
+  sdk_set_width(680); // (the native app: a PC's window, as -w 680 -h 310)
+  sdk_set_height(310);
+#endif
+  for (int i=1;i<argc;++i){
+    const char * a=argv[i];
+    if (!strncmp(a,"--scale=",8))
+      sdk_set_scale(atoi(a+8));
+    else if ((!strcmp(a,"-s") || !strcmp(a,"--scale")) && i+1<argc)
+      sdk_set_scale(atoi(argv[++i]));
+    else if (!strncmp(a,"--width=",8))
+      sdk_set_width(atoi(a+8));
+    else if ((!strcmp(a,"-w") || !strcmp(a,"--width")) && i+1<argc)
+      sdk_set_width(atoi(argv[++i]));
+    else if (!strncmp(a,"--height=",9))
+      sdk_set_height(atoi(a+9));
+    else if ((!strcmp(a,"-h") || !strcmp(a,"--height")) && i+1<argc)
+      sdk_set_height(atoi(argv[++i]));
+    else if (!strcmp(a,"--pixel")) // the text as the calculator's pixels, enlarged
+      sdk_hires_text=0;
+  }
+}
 SDL_Cursor *sdl_cursor=0;
+#ifdef SDL2
+#ifdef TARGET_ARM
+#error "SDL2: host and Emscripten only (the HP Prime G2 uses SDL 1.2)"
+#endif
+// SDL2: a window, its renderer and a texture of the size of buffer (the 320x240 screen and the
+// virtual keyboard), scaled to the window by the renderer
+static SDL_Window * sdl2_window=0;
+static SDL_Renderer * sdl2_renderer=0;
+static SDL_Texture * sdl2_texture=0;
+static void sdl2_hires(void); // (HIRES_TEXT: screen, larger than buffer, made from it)
+#ifndef __EMSCRIPTEN__
+static int sdl2_resize(int W,int H); // the window resized (a window manager): the screen made again
+#endif
+static void sdl2_present(){
+  if (!sdl2_texture || !buffer) return;
+  if (screen && screen!=buffer){ // the screen enlarged, its text drawn at that resolution
+    sdl2_hires();
+    SDL_UpdateTexture(sdl2_texture,NULL,screen->pixels,screen->pitch);
+  }
+  else
+    SDL_UpdateTexture(sdl2_texture,NULL,buffer->pixels,buffer->pitch);
+  SDL_RenderClear(sdl2_renderer);
+  SDL_RenderCopy(sdl2_renderer,sdl2_texture,NULL,NULL);
+  SDL_RenderPresent(sdl2_renderer);
+}
+#define SDL_GetVideoSurface() (buffer)
+#define SDL_EnableKeyRepeat(delay,interval) ((void)0) // SDL2 repeats the keys itself
+#endif
 
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
+// the calculator's screen (LCD_WIDTH_PX x LCD_HEIGHT_PX, the pixels of buffer, those os_get_pixel
+// reads) as a PNG; (a blit to a 24 bit surface made a shifted, striped picture in the browser: 4
+// bytes read 3 at a time)
 int save_screen_png(SDL_Surface *buffer, const char *filename) {
   if (!buffer) return -1;
-  
-  /* 1. Surface temporaire RGB24 de 320x240 */
+  if (!buffer->pixels || buffer->format->BytesPerPixel!=4){ // (another depth: a blit to 24 bits)
 #if SDL_BYTEORDER == SDL_BIG_ENDIAN
-  SDL_Surface *rgb = SDL_CreateRGBSurface(SDL_SWSURFACE, LCD_WIDTH_PX, LCD_HEIGHT_PX, 24, 0xff0000, 0x00ff00, 0x0000ff, 0);
+    SDL_Surface *rgb = SDL_CreateRGBSurface(SDL_SWSURFACE, LCD_WIDTH_PX, LCD_HEIGHT_PX, 24, 0xff0000, 0x00ff00, 0x0000ff, 0);
 #else
-  SDL_Surface *rgb = SDL_CreateRGBSurface(SDL_SWSURFACE, LCD_WIDTH_PX, LCD_HEIGHT_PX, 24, 0x0000ff, 0x00ff00, 0xff0000, 0);
+    SDL_Surface *rgb = SDL_CreateRGBSurface(SDL_SWSURFACE, LCD_WIDTH_PX, LCD_HEIGHT_PX, 24, 0x0000ff, 0x00ff00, 0xff0000, 0);
 #endif
+    if (!rgb) return -1;
+    SDL_Rect src_rect = { 0, 0, LCD_WIDTH_PX, LCD_HEIGHT_PX };
+    SDL_BlitSurface(buffer, &src_rect, rgb, NULL);
+    int ok = stbi_write_png(filename, LCD_WIDTH_PX, LCD_HEIGHT_PX, 3, rgb->pixels, rgb->pitch);
+    SDL_FreeSurface(rgb);
+    return ok ? 0 : -1;
+  }
+  int w=LCD_WIDTH_PX,h=LCD_HEIGHT_PX;
+  if (w>buffer->w) w=buffer->w;
+  if (h>buffer->h) h=buffer->h;
+  unsigned char *rgb=(unsigned char *)malloc(3*w*h);
   if (!rgb) return -1;
-  
-  /* 2. Copie des 240 premières lignes de l'écran */
-  SDL_Rect src_rect = { 0, 0, LCD_WIDTH_PX, LCD_HEIGHT_PX };
-  SDL_BlitSurface(buffer, &src_rect, rgb, NULL);
-  
-  /* 3. Encodage PN<G */
-  // if (SDL_MUSTLOCK(rgb)) SDL_LockSurface(rgb);
-  int ok = stbi_write_png(filename, LCD_WIDTH_PX, LCD_HEIGHT_PX, 3, rgb->pixels, rgb->pitch);
-  // if (SDL_MUSTLOCK(rgb)) SDL_UnlockSurface(rgb);
-  
-  SDL_FreeSurface(rgb);
+  const uint32_t *pixels=(const uint32_t *)buffer->pixels;
+  const int stride=buffer->pitch/4;
+  unsigned char *o=rgb;
+  for (int y=0;y<h;++y){
+    for (int x=0;x<w;++x){
+      Uint8 r8,g8,b8; // (the surface's format: in the browser, red in the low byte)
+      SDL_GetRGB(pixels[y*stride+x],buffer->format,&r8,&g8,&b8);
+      *o++=r8;
+      *o++=g8;
+      *o++=b8;
+    }
+  }
+  int ok = stbi_write_png(filename, w, h, 3, rgb, 3*w);
+  free(rgb);
   return ok ? 0 : -1;
 }
 
 
 void set_pixel_nock(unsigned x,unsigned y,int c){
   //  printf("MUSTLOCK=%d\n", SDL_MUSTLOCK(buffer));
-  fb_screen[x + y * VIR_LCD_PIX_W] = c;
+  fb_screen[x + y * LCD_WIDTH_PX] = c; // the frame buffer: LCD_WIDTH_PX pixels per row
 }
 
+#if defined SDL && !defined TARGET_ARM
+static void hires_note(int x0,int y0,char ch,int fg,int bg,int fs); // (HIRES_TEXT, below)
+#endif
 // same without checking boundaries
 void putchar_nock(int x0, int y0, char ch, int fg, int bg, int fontSize) {
   int font_w;
@@ -152,6 +253,9 @@ void putchar_nock(int x0, int y0, char ch, int fg, int bg, int fontSize) {
     y++;
     pCh++;
   }
+#if defined SDL && !defined TARGET_ARM
+  hires_note(x0,y0,ch,fg,bg,fontSize); // (the keyboard's legends too)
+#endif
 }
 
 int c_rgb565to888(int fg);
@@ -195,6 +299,7 @@ int offset_draw_string(int offset_x,int offset_y,int x0, int y0, const char *s, 
 }
 
 // Virtual keyboard
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers" // vkey.code is only used by VK_DIRECT keys
 #if !defined __APPLE__ // def __EMSCRIPTEN__
 int compact_keyboard=0;
 #else
@@ -210,7 +315,7 @@ int png_y_offset=135;
 static const vkey g2_keypad_top[] = {
     /* --- Gauche Col 1 (2 touches) --- */
     /* x,   y,  w,  h, keycode,     main,   shift,   alpha, bg */
-    {   6,   1, W_STD, H_SM, SDLK_LALT,     "Apps",  "Info",  "",    SDK_BLACK },
+    {   6,   1, W_STD, H_SM, VK_DIRECT,     "Apps",  "Info",  "",    SDK_BLACK, {KEY_CTRL_APPS,0,0} }, // was SDLK_LALT (=ALPHA)
     {   6,  33, W_STD, H_SM, SDLK_LMETA,    "Home",  "Mode",  "",    SDK_BLACK },
 
     /* --- Gauche Col 2 (3 touches) --- */
@@ -231,7 +336,7 @@ static const vkey g2_keypad_top[] = {
 
     /* --- Droite Col 4 (2 touches) --- */
     { 270,   1, W_STD, H_SM, SDLK_ESCAPE, "Esc",   "Clear", "",    SDK_BLACK },
-    { 270,  33, W_STD, H_SM, SDLK_LCTRL,  "CAS",   "Settings","",  SDK_BLACK }
+    { 270,  33, W_STD, H_SM, VK_DIRECT,  "CAS",   "Settings","",  SDK_BLACK, {KEY_CTRL_CAS,KEY_CTRL_F11,0} } // was SDLK_LCTRL (=ALPHA on SDL 1.2)
 };
 
 #define W1 46   /* Touche standard 6-colonnes */
@@ -259,8 +364,8 @@ static const vkey g2_keypad_bottom[] = {
 
     /* ================= RANGÉE 3 (y=106) ================= */
     {   4,106, W1, H_BOT, SDLK_l,        "x^2",     "sqrt",   "L",   SDK_WHITE },
-    {  56,106, W1, H_BOT, SDLK_m,        "+-",      "|x|",    "M",   SDK_WHITE },
-    { 108,106, W1, H_BOT, SDLK_n,        "()",      "''",     "N",   SDK_WHITE },
+    {  56,106, W1, H_BOT, SDLK_m,        "(",       "|",      "M",   SDK_WHITE },
+    { 108,106, W1, H_BOT, SDLK_n,        ")",       "'",      "N",   SDK_WHITE },
     { 160,106, W1, H_BOT, SDLK_o,        ",",       "Eval",   "O",   SDK_WHITE },
     { 212,106, W_ENT, H_BOT,SDLK_RETURN, "Enter",   "approx", "",    SDK_WHITE },
 
@@ -275,8 +380,8 @@ static const vkey g2_keypad_bottom[] = {
     {   4,148, W1, H_BOT, SDLK_LALT,     "ALPHA",   "",       "",    SDK_WHITE },
     {  56,148, W2, H_BOT, SDLK_u,        "4",       "Mtrx",   "U",   SDK_WHITE },
     { 108,148, W2, H_BOT, SDLK_v,        "5",       "[]",     "V",   SDK_WHITE },
-    { 160,148, W2, H_BOT, SDLK_w,        "6",       "<>",     "W",   SDK_WHITE },
-    { 212,148, W1, H_BOT, SDLK_x,        "*",       "angl",   "X",   SDK_WHITE },
+    { 160,148, W2, H_BOT, SDLK_w,        "6",       "<",      "W",   SDK_WHITE },
+    { 212,148, W1, H_BOT, SDLK_x,        "*",       ">",      "X",   SDK_WHITE },
 
     /* ================= RANGÉE 6 (y=169) ================= */
     {   4,169, W1, H_BOT, SDLK_LSHIFT,   "Shift",   "",       "",    SDK_WHITE },
@@ -301,7 +406,7 @@ static const vkey g2_keypad_bottom[] = {
 static const vkey portrait_g2_keypad_top[] = {
     /* --- Gauche Col 1 (2 touches) --- */
     /* x,    y,  w,  h, keycode,     main,   shift,   alpha, bg */
-    {   6,   6, W_STD_PORTRAIT, H_SM_PORTRAIT, SDLK_LALT,     "Apps",  "Info",  "",    SDK_BLACK },
+    {   6,   6, W_STD_PORTRAIT, H_SM_PORTRAIT, VK_DIRECT,     "Apps",  "Info",  "",    SDK_BLACK, {KEY_CTRL_APPS,0,0} },
     {   6,  55, W_STD_PORTRAIT, H_SM_PORTRAIT, SDLK_LMETA,    "Home",  "Mode",  "",    SDK_BLACK }, /* y: 6 + 30 + 19 (espacement ajusté) */
 
     /* --- Gauche Col 2 (3 touches plus petites) --- */
@@ -322,7 +427,7 @@ static const vkey portrait_g2_keypad_top[] = {
 
     /* --- Droite Col 4 (2 touches) --- */
     { 270,   6, W_STD_PORTRAIT, H_SM_PORTRAIT, SDLK_ESCAPE,   "Esc",   "Clear", "",    SDK_BLACK },
-    { 270,  55, W_STD_PORTRAIT, H_SM_PORTRAIT, SDLK_LCTRL,    "CAS",   "Settings","",  SDK_BLACK }
+    { 270,  55, W_STD_PORTRAIT, H_SM_PORTRAIT, VK_DIRECT,    "CAS",   "Settings","",  SDK_BLACK, {KEY_CTRL_CAS,KEY_CTRL_F11,0} }
 };
 
 #define W1_PORTRAIT    46    /* Touche standard 6-colonnes */
@@ -350,8 +455,8 @@ static const vkey portrait_g2_keypad_bottom[] = {
 
     /* ================= RANGÉE 3 (y=163) ================= */
     {   4, 163, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_l,        "x^2",     "sqrt",   "L",   SDK_WHITE }, /* 132 + 30 + 1 */
-    {  56, 163, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_m,        "+-",      "|x|",    "M",   SDK_WHITE },
-    { 108, 163, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_n,        "()",      "''",     "N",   SDK_WHITE },
+    {  56, 163, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_m,        "(",       "|",      "M",   SDK_WHITE },
+    { 108, 163, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_n,        ")",       "'",      "N",   SDK_WHITE },
     { 160, 163, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_o,        ",",       "Eval",   "O",   SDK_WHITE },
     { 212, 163, W_ENT_PORTRAIT, H_BOT_PORTRAIT, SDLK_RETURN, "Enter",   "approx", "",    SDK_WHITE },
 
@@ -366,8 +471,8 @@ static const vkey portrait_g2_keypad_bottom[] = {
     {   4, 225, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_LALT,     "ALPHA",   "",   "",    SDK_WHITE }, /* 194 + 30 + 1 */
     {  56, 225, W2_PORTRAIT, H_BOT_PORTRAIT, SDLK_u,        "4",       "Mtrx",   "U",   SDK_WHITE },
     { 108, 225, W2_PORTRAIT, H_BOT_PORTRAIT, SDLK_v,        "5",       "[]",     "V",   SDK_WHITE },
-    { 160, 225, W2_PORTRAIT, H_BOT_PORTRAIT, SDLK_w,        "6",       "<>",     "W",   SDK_WHITE },
-    { 212, 225, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_x,        "*",       "angl",   "X",   SDK_WHITE },
+    { 160, 225, W2_PORTRAIT, H_BOT_PORTRAIT, SDLK_w,        "6",       "<",      "W",   SDK_WHITE },
+    { 212, 225, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_x,        "*",       ">",      "X",   SDK_WHITE },
 
     /* ================= RANGÉE 6 (y=256) ================= */
     {   4, 256, W1_PORTRAIT, H_BOT_PORTRAIT, SDLK_LSHIFT,   "Shift",   "",       "",    SDK_WHITE }, /* 225 + 30 + 1 */
@@ -386,55 +491,882 @@ static const vkey portrait_g2_keypad_bottom[] = {
 #define NUM_VKEYS_TOP (sizeof(g2_keypad_top) / sizeof(vkey))
 #define NUM_VKEYS_BOTTOM (sizeof(g2_keypad_bottom) / sizeof(vkey))
 
+/* ==========================================================
+   Virtual keyboard layouts: HP Prime (above), Numworks, Casio Graph 90/fx-CG50, TI-83/84 CE
+   Tables are in compact coordinates (keyboard area 320x212),
+   portrait mode (keyboard area 320x320) multiplies y and h by 3/2.
+   The right column x>=264, y>=127 is reserved for the SDK keys QR/Paste/Photo/Kbd.
+   keycode==VK_DIRECT: getkey returns code[0] (normal), code[1] (shift), code[2] (alpha),
+   0 means same as normal, lowercase letters are uppercase if shift+alpha is active.
+   Other keycodes are SDL keycodes translated like the HP Prime keyboard (prime_translate).
+   ========================================================== */
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+// the Photo key, labelled Import: a photo, an image, a PDF (of the device or of the site), a LaTeX
+// file (the web app), an image or a PDF of a folder (the native app)
+#define PHOTO_LABEL "Import"
+
+
+// dark key/light key with direct codes, SDL key
+#define DK(x,y,w,h,m,s,a,c0,c1,c2) { x,y,w,h,VK_DIRECT,m,s,a,SDK_BLACK,{c0,c1,c2} }
+#define LK(x,y,w,h,m,s,a,c0,c1,c2) { x,y,w,h,VK_DIRECT,m,s,a,SDK_WHITE,{c0,c1,c2} }
+#define SK(x,y,w,h,sdl,m,bg) { x,y,w,h,sdl,m,"","",bg,{0,0,0} }
+// key with its own background color (RGB565, white text)
+#define CK(x,y,w,h,m,s,a,c0,c1,c2,col) { x,y,w,h,VK_DIRECT,m,s,a,col,{c0,c1,c2} }
+#define CASIO_BLUE 0x2AD6
+#define TI_CREAM 0xFFBA // TI-83 Premium CE keys
+#define TI_GREY 0xCE59 // TI-83 Premium CE numeric keys
+
+// 6 columns (full width, y<127), 5 columns (x<262)
+#define KC6(i) (4+52*(i))
+#define KC5(i) (4+52*(i))
+#define WK 46
+#define HK 20
+
+static const vkey numworks_keypad[] = {
+  SK(48,2,40,18,SDLK_UP,"^",SDK_BLACK),
+  SK(4,21,40,18,SDLK_LEFT,"<",SDK_BLACK),
+  SK(92,21,40,18,SDLK_RIGHT,">",SDK_BLACK),
+  SK(48,40,40,18,SDLK_DOWN,"v",SDK_BLACK),
+  DK(140,4,48,18,"Home","","",KEY_CTRL_MENU,0,0),
+  DK(140,40,48,18,"On","","",KEY_CTRL_NOP,0,0),
+  DK(206,21,50,20,"OK","","",KEY_CTRL_OK,0,0),
+  DK(262,21,50,20,"Back","","",KEY_CTRL_EXIT,0,0),
+  /* x,y,w,h, main,shift,alpha, code normal,shift,alpha */
+  SK(KC6(0),64,WK,HK,SDLK_LSHIFT,"shift",SDK_WHITE),
+  SK(KC6(1),64,WK,HK,SDLK_LALT,"alpha",SDK_WHITE),
+  LK(KC6(2),64,WK,HK,"x,n,t","cut",":",KEY_CTRL_XTT,KEY_CTRL_CUT,':'),
+  LK(KC6(3),64,WK,HK,"var","copy",";",KEY_CTRL_VARS,KEY_CTRL_CLIP,';'),
+  LK(KC6(4),64,WK,HK,"tools","paste","\"",KEY_CTRL_CATALOG,KEY_CTRL_PASTE,'"'),
+  LK(KC6(5),64,WK,HK,"<--","clear","%",KEY_CTRL_DEL,KEY_CTRL_AC,'%'),
+
+  LK(KC6(0),85,WK,HK,"e^x","[","A",KEY_CHAR_EXPN,'[','a'),
+  LK(KC6(1),85,WK,HK,"ln","]","B",KEY_CHAR_LN,']','b'),
+  LK(KC6(2),85,WK,HK,"log","{","C",KEY_CHAR_LOG,'{','c'),
+  LK(KC6(3),85,WK,HK,"i","}","D",'i','}','d'),
+  LK(KC6(4),85,WK,HK,",","_","E",',','_','e'),
+  LK(KC6(5),85,WK,HK,"x^y","=>","F",KEY_CHAR_POW,KEY_CHAR_STORE,'f'), // (sto: => in KhiCAS)
+
+  LK(KC6(0),106,WK,HK,"sin","asin","G",KEY_CHAR_SIN,KEY_CHAR_ASIN,'g'),
+  LK(KC6(1),106,WK,HK,"cos","acos","H",KEY_CHAR_COS,KEY_CHAR_ACOS,'h'),
+  LK(KC6(2),106,WK,HK,"tan","atan","I",KEY_CHAR_TAN,KEY_CHAR_ATAN,'i'),
+  LK(KC6(3),106,WK,HK,"pi","=","J",KEY_CHAR_PI,'=','j'),
+  LK(KC6(4),106,WK,HK,"sqrt","<","K",KEY_CHAR_ROOT,'<','k'),
+  LK(KC6(5),106,WK,HK,"x^2",">","L",KEY_CHAR_SQUARE,'>','l'),
+
+  LK(KC5(0),127,WK,HK,"7","","M",'7',KEY_CTRL_F7,'m'),
+  LK(KC5(1),127,WK,HK,"8","","N",'8',KEY_CTRL_F8,'n'),
+  LK(KC5(2),127,WK,HK,"9","","O",'9',KEY_CTRL_F9,'o'),
+  LK(KC5(3),127,WK,HK,"(","","P",'(',KEY_CTRL_F13,'p'),
+  LK(KC5(4),127,WK,HK,")","","Q",')',KEY_CTRL_F14,'q'),
+
+  LK(KC5(0),148,WK,HK,"4","","R",'4',KEY_CTRL_F4,'r'), // shift: F4
+  LK(KC5(1),148,WK,HK,"5","","S",'5',KEY_CTRL_F5,'s'), // shift: F5
+  LK(KC5(2),148,WK,HK,"6","","T",'6',KEY_CTRL_F6,'t'), // shift: F6
+  LK(KC5(3),148,WK,HK,"*","","U",'*',KEY_CTRL_INS,'u'),
+  LK(KC5(4),148,WK,HK,"/","","V",'/','%','v'),
+
+  LK(KC5(0),169,WK,HK,"1","","W",'1',KEY_CTRL_F1,'w'), // shift: F1
+  LK(KC5(1),169,WK,HK,"2","","X",'2',KEY_CTRL_F2,'x'), // shift: F2
+  LK(KC5(2),169,WK,HK,"3","","Y",'3',KEY_CTRL_F3,'y'), // shift: F3
+  LK(KC5(3),169,WK,HK,"+","","Z",'+','\t','z'),
+  LK(KC5(4),169,WK,HK,"-","","space",'-',KEY_CTRL_F16,' '),
+
+  LK(KC5(0),190,WK,HK,"0","","?",'0',KEY_CTRL_F10,'?'),
+  LK(KC5(1),190,WK,HK,".","","!",'.',KEY_CTRL_F11,'!'),
+  LK(KC5(2),190,WK,HK,"x10^x","","",KEY_CHAR_EXP,KEY_CTRL_F20,0), // shift: F20 (KhiCAS: poly menu)
+  LK(KC5(3),190,WK,HK,"Ans","","",KEY_CHAR_ANS,0,0),
+  LK(KC5(4),190,WK,HK,"EXE","","",KEY_CTRL_EXE,KEY_CTRL_MENU,0), // shift-EXE: menu
+};
+
+#define HC 20 // Casio numeric block key height (as the others: 9 rows, a smaller keyboard)
+static const vkey casio_keypad[] = {
+  DK(KC6(0),1,WK,18,"F1","","",KEY_CTRL_F1,KEY_CTRL_F7,KEY_CTRL_F13),
+  DK(KC6(1),1,WK,18,"F2","","",KEY_CTRL_F2,KEY_CTRL_F8,KEY_CTRL_F14),
+  DK(KC6(2),1,WK,18,"F3","","",KEY_CTRL_F3,KEY_CTRL_F9,KEY_CTRL_F15),
+  DK(KC6(3),1,WK,18,"F4","","",KEY_CTRL_F4,KEY_CTRL_F10,KEY_CTRL_F16),
+  DK(KC6(4),1,WK,18,"F5","","",KEY_CTRL_F5,KEY_CTRL_F11,KEY_CTRL_F17),
+  DK(KC6(5),1,WK,18,"F6","","",KEY_CTRL_F6,KEY_CTRL_F12,KEY_CTRL_F18),
+
+  SK(KC6(0),22,WK,HK,SDLK_LSHIFT,"SHIFT",SDK_BLACK),
+  DK(KC6(1),22,WK,HK,"OPTN","","",KEY_CTRL_F16,KEY_SHIFT_OPTN,0), // F16: color menu
+  DK(KC6(2),22,WK,HK,"VARS","PRGM","",KEY_CTRL_VARS,KEY_CTRL_PRGM,0),
+  DK(KC6(3),22,WK,HK,"MENU","SETUP","",KEY_CTRL_MENU,KEY_CTRL_SETUP,0),
+  // the arrows: a cross, the arms adjacent (drawn and hit as 4 pentagons, see dpad_find)
+  SK(238,22,46,11,SDLK_UP,"^",SDK_BLACK),
+  SK(210,33,28,19,SDLK_LEFT,"<",SDK_BLACK),
+  SK(284,33,28,19,SDLK_RIGHT,">",SDK_BLACK),
+  SK(238,52,46,11,SDLK_DOWN,"v",SDK_BLACK),
+
+  SK(KC6(0),43,WK,HK,SDLK_LALT,"ALPHA",SDK_BLACK),
+  DK(KC6(1),43,WK,HK,"x^2","sqrt","r",KEY_CHAR_SQUARE,KEY_CHAR_ROOT,'r'),
+  DK(KC6(2),43,WK,HK,"^","xrt","th",KEY_CHAR_POW,KEY_CHAR_POWROOT,KEY_CHAR_THETA),
+  DK(KC6(3),43,WK,HK,"EXIT","QUIT","",KEY_CTRL_EXIT,KEY_CTRL_QUIT,0),
+
+  DK(KC6(0),64,WK,HK,"XthT","t","A",KEY_CTRL_XTT,'t','a'),
+  DK(KC6(1),64,WK,HK,"log","10^x","B",KEY_CHAR_LOG,KEY_CHAR_EXPN10,'b'),
+  DK(KC6(2),64,WK,HK,"ln","e^x","C",KEY_CHAR_LN,KEY_CHAR_EXPN,'c'),
+  DK(KC6(3),64,WK,HK,"sin","asin","D",KEY_CHAR_SIN,KEY_CHAR_ASIN,'d'),
+  DK(KC6(4),64,WK,HK,"cos","acos","E",KEY_CHAR_COS,KEY_CHAR_ACOS,'e'),
+  DK(KC6(5),64,WK,HK,"tan","atan","F",KEY_CHAR_TAN,KEY_CHAR_ATAN,'f'),
+
+  DK(KC6(0),85,WK,HK,"./.","tab","G",KEY_EQW_TEMPLATE,'\t','g'), // expression editor, shift: tab
+  DK(KC6(1),85,WK,HK,"apps","","H",KEY_CTRL_SD,0,'h'), // the Applications menu (as the hardware port)
+  DK(KC6(2),85,WK,HK,"(","cbrt","I",'(',KEY_CHAR_CUBEROOT,'i'),
+  DK(KC6(3),85,WK,HK,")","x^-1","J",')',KEY_CHAR_RECIP,'j'),
+  DK(KC6(4),85,WK,HK,",",";","K",',',';','k'),
+  DK(KC6(5),85,WK,HK,"=>",":=","L",KEY_CHAR_STORE,KEY_AFFECT,'l'), // (sto: => in KhiCAS)
+
+  LK(KC5(0),106,WK,HC,"7","CAPT","M",'7',KEY_CTRL_CAPTURE,'m'),
+  LK(KC5(1),106,WK,HC,"8","CLIP","N",'8',KEY_CTRL_CLIP,'n'),
+  LK(KC5(2),106,WK,HC,"9","PASTE","O",'9',KEY_CTRL_PASTE,'o'),
+  CK(KC5(3),106,WK,HC,"DEL","INS","UNDO",KEY_CTRL_DEL,KEY_CTRL_INS,KEY_CTRL_UNDO,CASIO_BLUE),
+  CK(KC5(4),106,WK,HC,"AC/ON","","",KEY_CTRL_AC,0,0,CASIO_BLUE),
+
+  LK(KC5(0),127,WK,HC,"4","CATLG","P",'4',KEY_CTRL_CATALOG,'p'),
+  LK(KC5(1),127,WK,HC,"5","FRMT","Q",'5',KEY_CTRL_FORMAT,'q'),
+  LK(KC5(2),127,WK,HC,"6","","R",'6',0,'r'),
+  LK(KC5(3),127,WK,HC,"*","{","S",'*','{','s'),
+  LK(KC5(4),127,WK,HC,"/","}","T",'/','}','t'),
+
+  LK(KC5(0),148,WK,HC,"1","List","U",'1',KEY_CTRL_F13,'u'), // F13: list menu
+  LK(KC5(1),148,WK,HC,"2","Mat","V",'2',KEY_CTRL_F7,'v'), // F7: matrix menu
+  LK(KC5(2),148,WK,HC,"3","","W",'3',0,'w'),
+  LK(KC5(3),148,WK,HC,"+","[","X",'+','[','x'),
+  LK(KC5(4),148,WK,HC,"-","]","Y",'-',']','y'),
+
+  LK(KC5(0),169,WK,HC,"0","i","Z",'0','i','z'),
+  LK(KC5(1),169,WK,HC,".","=","space",'.','=',' '),
+  LK(KC5(2),169,WK,HC,"x10^x","pi","\"",KEY_CHAR_EXP,KEY_CHAR_PI,'"'),
+  LK(KC5(3),169,WK,HC,"(-)","Ans","",KEY_CHAR_PMINUS,KEY_CHAR_ANS,0),
+  LK(KC5(4),169,WK,HC,"EXE","CR","",KEY_CTRL_EXE,'\n',0),
+};
+
+#define KC5T(i) (4+63*(i)) // TI F-keys row
+static const vkey ti84_keypad[] = {
+  LK(KC5T(0),1,58,HK,"y=","stplot","",KEY_CTRL_F1,KEY_CTRL_F7,0),
+  LK(KC5T(1),1,58,HK,"window","tblset","",KEY_CTRL_F2,KEY_CTRL_F8,0),
+  LK(KC5T(2),1,58,HK,"zoom","format","",KEY_CTRL_F3,KEY_CTRL_F9,0),
+  LK(KC5T(3),1,58,HK,"trace","calc","",KEY_CTRL_F4,KEY_CTRL_F10,0),
+  LK(KC5T(4),1,58,HK,"graph","table","",KEY_CTRL_F5,KEY_CTRL_F11,0),
+
+  SK(KC5(0),22,WK,HK,SDLK_LSHIFT,"2nd",SDK_BLACK),
+  DK(KC5(1),22,WK,HK,"mode","quit","",KEY_CTRL_SETUP,KEY_CTRL_QUIT,0),
+  DK(KC5(2),22,WK,HK,"del","ins","",KEY_CTRL_DEL,KEY_CTRL_INS,0),
+  SK(KC5(3),32,WK,HK,SDLK_LEFT,"<",SDK_WHITE), // the arrows: 3 columns, left, up and down, right
+  SK(KC5(4),22,WK,HK,SDLK_UP,"^",SDK_WHITE),
+  SK(KC5(4),43,WK,HK,SDLK_DOWN,"v",SDK_WHITE),
+  SK(KC6(5),32,WK,HK,SDLK_RIGHT,">",SDK_WHITE),
+
+  SK(KC5(0),43,WK,HK,SDLK_LALT,"alpha",SDK_BLACK),
+  DK(KC5(1),43,WK,HK,"XTtn","link","",KEY_CTRL_XTT,0,0),
+  DK(KC5(2),43,WK,HK,"stat","list","",KEY_CTRL_OPTN,KEY_CHAR_LIST,0),
+
+  DK(KC5(0),64,WK,HK,"math","test","A",KEY_CTRL_CATALOG,'=','a'),
+  DK(KC5(1),64,WK,HK,"apps","angle","B",KEY_CTRL_APPS,KEY_CHAR_ANGLE,'b'),
+  DK(KC5(2),64,WK,HK,"prgm","draw","C",KEY_CTRL_PRGM,KEY_CTRL_PLOT,'c'),
+  DK(KC5(3),64,WK,HK,"vars","distr","",KEY_CTRL_VARS,0,0),
+  DK(KC5(4),64,WK,HK,"clear","","",KEY_CTRL_AC,0,0),
+
+  DK(KC5(0),85,WK,HK,"x^-1","matrx","D",KEY_CHAR_RECIP,KEY_CHAR_MAT,'d'),
+  DK(KC5(1),85,WK,HK,"sin","asin","E",KEY_CHAR_SIN,KEY_CHAR_ASIN,'e'),
+  DK(KC5(2),85,WK,HK,"cos","acos","F",KEY_CHAR_COS,KEY_CHAR_ACOS,'f'),
+  DK(KC5(3),85,WK,HK,"tan","atan","G",KEY_CHAR_TAN,KEY_CHAR_ATAN,'g'),
+  DK(KC5(4),85,WK,HK,"^","pi","H",KEY_CHAR_POW,KEY_CHAR_PI,'h'),
+
+  DK(KC5(0),106,WK,HK,"x^2","sqrt","I",KEY_CHAR_SQUARE,KEY_CHAR_ROOT,'i'),
+  DK(KC5(1),106,WK,HK,",","EE","J",',',KEY_CHAR_EXP,'j'),
+  DK(KC5(2),106,WK,HK,"(","{","K",'(','{','k'),
+  DK(KC5(3),106,WK,HK,")","}","L",')','}','l'),
+  LK(KC5(4),106,WK,HK,"/","e","M",'/','e','m'),
+
+  DK(KC5(0),127,WK,HK,"log","10^x","N",KEY_CHAR_LOG,KEY_CHAR_EXPN10,'n'),
+  LK(KC5(1),127,WK,HK,"7","u","O",'7','u','o'),
+  LK(KC5(2),127,WK,HK,"8","v","P",'8','v','p'),
+  LK(KC5(3),127,WK,HK,"9","w","Q",'9','w','q'),
+  LK(KC5(4),127,WK,HK,"*","[","R",'*','[','r'),
+
+  DK(KC5(0),148,WK,HK,"ln","e^x","S",KEY_CHAR_LN,KEY_CHAR_EXPN,'s'),
+  LK(KC5(1),148,WK,HK,"4","L4","T",'4',0,'t'),
+  LK(KC5(2),148,WK,HK,"5","L5","U",'5',0,'u'),
+  LK(KC5(3),148,WK,HK,"6","L6","V",'6',0,'v'),
+  LK(KC5(4),148,WK,HK,"-","]","W",'-',']','w'),
+
+  DK(KC5(0),169,WK,HK,"sto->","rcl","X",KEY_CHAR_STORE,0,'x'),
+  LK(KC5(1),169,WK,HK,"1","L1","Y",'1',0,'y'),
+  LK(KC5(2),169,WK,HK,"2","L2","Z",'2',0,'z'),
+  LK(KC5(3),169,WK,HK,"3","L3","th",'3',0,KEY_CHAR_THETA),
+  LK(KC5(4),169,WK,HK,"+","mem","\"",'+',0,'"'),
+
+  DK(KC5(0),190,WK,HK,"on","off","",KEY_CTRL_EXIT,0,0),
+  LK(KC5(1),190,WK,HK,"0","ctlg","space",'0',KEY_CTRL_CATALOG,' '),
+  LK(KC5(2),190,WK,HK,".","i",":",'.','i',':'),
+  LK(KC5(3),190,WK,HK,"(-)","ans","?",KEY_CHAR_PMINUS,KEY_CHAR_ANS,'?'),
+  LK(KC5(4),190,WK,HK,"enter","entry","",KEY_CTRL_EXE,0,0),
+};
+
+// TI-83 Premium CE (codes for the HP Prime build of KhiCAS: math=catalog, matr=matrix menu F7,
+// trig/resol=catalog categories, frac=fraction template)
+static const vkey ti83_keypad[] = {
+  LK(KC5T(0),1,58,HK,"f(x)","gstats","",KEY_CTRL_F1,KEY_CTRL_F7,KEY_CTRL_F13),
+  LK(KC5T(1),1,58,HK,"fenetre","deftab","",KEY_CTRL_F2,KEY_CTRL_F8,KEY_CTRL_F14),
+  LK(KC5T(2),1,58,HK,"zoom","format","",KEY_CTRL_F3,KEY_CTRL_F9,KEY_CTRL_F15),
+  LK(KC5T(3),1,58,HK,"trace","calculs","",KEY_CTRL_F4,KEY_CTRL_F10,KEY_CTRL_F16),
+  LK(KC5T(4),1,58,HK,"graphe","table","",KEY_CTRL_F5,KEY_CTRL_F11,KEY_CTRL_F17),
+
+  SK(KC5(0),22,WK,HK,SDLK_LSHIFT,"2nde",SDK_BLACK),
+  CK(KC5(1),22,WK,HK,"mode","quitter","",KEY_CTRL_SETUP,0,0,TI_CREAM),
+  CK(KC5(2),22,WK,HK,"suppr","inser","",KEY_CTRL_DEL,0,0,TI_CREAM),
+  SK(KC5(3),32,WK,HK,SDLK_LEFT,"<",SDK_WHITE), // the arrows: 3 columns, left, up and down, right
+  SK(KC5(4),22,WK,HK,SDLK_UP,"^",SDK_WHITE),
+  SK(KC5(4),43,WK,HK,SDLK_DOWN,"v",SDK_WHITE),
+  SK(KC6(5),32,WK,HK,SDLK_RIGHT,">",SDK_WHITE),
+
+  SK(KC5(0),43,WK,HK,SDLK_LALT,"alpha",SDK_BLACK),
+  CK(KC5(1),43,WK,HK,"XTtn","lien","",KEY_CTRL_XTT,0,0,TI_CREAM),
+  CK(KC5(2),43,WK,HK,"stats","listes","",KEY_CTRL_OPTN,KEY_CHAR_LIST,0,TI_CREAM),
+
+  CK(KC5(0),64,WK,HK,"math","tests","A",KEY_CTRL_CATALOG,0,'a',TI_CREAM),
+  CK(KC5(1),64,WK,HK,"matr","angle","B",KEY_CTRL_F7,0,'b',TI_CREAM),
+  CK(KC5(2),64,WK,HK,"prgm","dess","C",KEY_CTRL_PRGM,0,'c',TI_CREAM),
+  CK(KC5(3),64,WK,HK,"var","distrib","",KEY_CTRL_VARS,0,0,TI_CREAM),
+  CK(KC5(4),64,WK,HK,"annul","","",KEY_CTRL_EXIT,KEY_CTRL_AC,0,TI_CREAM),
+
+  CK(KC5(0),85,WK,HK,"<>","","D",'\t',0,'d',TI_CREAM), // completion
+  CK(KC5(1),85,WK,HK,"trig","pi","E",KEY_CTRL_TRIG,KEY_CHAR_PI,'e',TI_CREAM),
+  CK(KC5(2),85,WK,HK,"resol","","F",KEY_CTRL_SOLVE,0,'f',TI_CREAM),
+  CK(KC5(3),85,WK,HK,"frac","","G",KEY_EQW_TEMPLATE,0,'g',TI_CREAM),
+  CK(KC5(4),85,WK,HK,"^","","H",KEY_CHAR_POW,0,'h',TI_CREAM),
+
+  CK(KC5(0),106,WK,HK,"x^2","sqrt","I",KEY_CHAR_SQUARE,KEY_CHAR_ROOT,'i',TI_CREAM),
+  CK(KC5(1),106,WK,HK,",","EE","J",',','E','j',TI_CREAM),
+  CK(KC5(2),106,WK,HK,"(","{","K",'(','{','k',TI_CREAM),
+  CK(KC5(3),106,WK,HK,")","}","L",')','}','l',TI_CREAM),
+  LK(KC5(4),106,WK,HK,"/","e","M",'/','e','m'),
+
+  CK(KC5(0),127,WK,HK,"log","10^x","N",KEY_CHAR_LOG,KEY_CHAR_EXPN10,'n',TI_CREAM),
+  CK(KC5(1),127,WK,HK,"7","u","O",'7',0,'o',TI_GREY),
+  CK(KC5(2),127,WK,HK,"8","v","P",'8',0,'p',TI_GREY),
+  CK(KC5(3),127,WK,HK,"9","w","Q",'9',0,'q',TI_GREY),
+  LK(KC5(4),127,WK,HK,"*","[","R",'*','[','r'),
+
+  CK(KC5(0),148,WK,HK,"ln","e^x","S",KEY_CHAR_LN,KEY_CHAR_EXP,'s',TI_CREAM),
+  CK(KC5(1),148,WK,HK,"4","L4","T",'4',0,'t',TI_GREY),
+  CK(KC5(2),148,WK,HK,"5","L5","U",'5',0,'u',TI_GREY),
+  CK(KC5(3),148,WK,HK,"6","L6","V",'6',0,'v',TI_GREY),
+  LK(KC5(4),148,WK,HK,"-","]","W",'-',']','w'),
+
+  CK(KC5(0),169,WK,HK,"sto->","rapp","X",KEY_CHAR_STORE,0,'x',TI_CREAM),
+  CK(KC5(1),169,WK,HK,"1","L1","Y",'1',0,'y',TI_GREY),
+  CK(KC5(2),169,WK,HK,"2","L2","Z",'2',0,'z',TI_GREY),
+  CK(KC5(3),169,WK,HK,"3","L3","th",'3',0,KEY_CHAR_THETA,TI_GREY),
+  LK(KC5(4),169,WK,HK,"+","mem","",'+',0,0),
+
+  CK(KC5(0),190,WK,HK,"on","off","",KEY_CTRL_EXIT,0,0,TI_CREAM),
+  CK(KC5(1),190,WK,HK,"0","cat","space",'0',KEY_CTRL_CATALOG,' ',TI_GREY),
+  CK(KC5(2),190,WK,HK,".","i",":",'.','i',':',TI_GREY),
+  CK(KC5(3),190,WK,HK,"(-)","rep","?",KEY_CHAR_PMINUS,KEY_CHAR_ANS,'?',TI_GREY),
+  LK(KC5(4),190,WK,HK,"entrer","prec","",KEY_CTRL_EXE,0,KEY_SHIFT_ANS),
+};
+
+// SDK keys (right column), compact and portrait coordinates
+// a SDK key with a shift label
+#define SKS(x,y,w,h,sdl,m,s,bg) { x,y,w,h,sdl,m,s,"",bg,{0,0,0} }
+static const vkey sdk_keys[] = {
+  SKS(264,127,WK,HK,VK_PASTE,"Copy","Paste",SDK_BLACK),
+  SKS(264,148,WK,HK,VK_PHOTO,PHOTO_LABEL,"PNG",SDK_BLACK),
+  SKS(264,169,WK,HK,VK_PNG,"QR","Share",SDK_BLACK),
+  SK(264,190,WK,HK,VK_LAYOUT,"Kbd",SDK_BLACK),
+};
+static const vkey portrait_sdk_keys[] = {
+  SKS(264,194,WK,30,VK_PASTE,"Copy","Paste",SDK_BLACK),
+  SKS(264,225,WK,30,VK_PHOTO,PHOTO_LABEL,"PNG",SDK_BLACK),
+  SKS(264,256,WK,30,VK_PNG,"QR","Share",SDK_BLACK),
+  SK(264,287,WK,30,VK_LAYOUT,"Kbd",SDK_BLACK),
+};
+
+typedef struct {
+  const char * name; // shown on the Kbd key
+  const vkey * keys; // 0 for HP (separate top/bottom/portrait tables)
+  int nkeys;
+  int topband; // height of the top band (compact coordinates)
+  int top_rgb,bottom_rgb; // background colors (RGB888)
+  int dark_key,light_key; // key colors (RGB565)
+  int shift_col,shift_col_light; // shift labels on dark/light keys, also shift key color
+  int alpha_col,alpha_col_light; // alpha labels
+  int shift_key_fg,alpha_key_fg; // text color on the shift/alpha keys
+} kbd_layout_t;
+
+static const kbd_layout_t kbd_layouts[KBD_NLAYOUTS] = {
+  { "HP", 0, 0, 64, 0x404040, 0xc0c0c0, 0x7BEF, SDK_WHITE, G2_SHIFT, G2_SHIFT, G2_ALPHA, G2_ALPHA, SDK_WHITE, SDK_WHITE },
+  { "NW", numworks_keypad, sizeof(numworks_keypad)/sizeof(vkey), 62, 0x505050, 0xd8d8d8, 0x6B4D, SDK_WHITE, 0xE400, 0xE400, 0x6B6D, 0x6B6D, SDK_WHITE, SDK_WHITE },
+  { "CG50", casio_keypad, sizeof(casio_keypad)/sizeof(vkey), 64, 0x202020, 0x303030, 0x4A69, 0xEF7D, 0xFDE0, 0x7A00, 0xE145, 0xB800, SDK_BLACK, SDK_WHITE },
+  { "TI84", ti84_keypad, sizeof(ti84_keypad)/sizeof(vkey), 64, 0x202020, 0x282828, 0x39E7, SDK_WHITE, 0x555F, 0x02D9, 0x3E47, 0x0400, SDK_BLACK, SDK_BLACK },
+  { "TI83", ti83_keypad, sizeof(ti83_keypad)/sizeof(vkey), 64, 0xc8c8c8, 0xe0e0e0, 0x39E7, SDK_WHITE, 0x555F, 0x02D9, 0x3E47, 0x0400, SDK_BLACK, SDK_BLACK },
+  { "G90+E", casio_keypad, sizeof(casio_keypad)/sizeof(vkey), 106, 0xf0f0f0, 0xf0f0f0, 0x4A69, 0xEF7D, 0xFDE0, 0x7A00, 0xE145, 0xB800, SDK_BLACK, SDK_WHITE },
+};
+
+static int kbd_layout=KBD_HPPRIME;
+// a label color readable on a key: too dark on a dark key (the dark blue of the HP shift on DEL,
+// EXE): the light blue of the TI
+static int lum565(int c){ return (((c>>11)&31)*2*299+((c>>5)&63)*587+(c&31)*2*114)/1000; } // 0..63
+static int readable_col(int col,int bg){
+  if (lum565(bg)<24 && lum565(col)-lum565(bg)<20) return 0x555F;
+  return col;
+}
+// a label color with too little contrast on its key (the blue EXE of a Casio on a dark key of
+// the alphabetic keyboard): lighter on a dark key, darker on a light one, its hue kept
+static int contrast_col(int col,int bg){
+  const int dark=lum565(bg)<32;
+  for (int t=1;t<=4;++t){
+    int d=lum565(col)-lum565(bg);
+    if (d<0) d=-d;
+    if (d>=20) return col;
+    const int r=(col>>11)&31,g=(col>>5)&63,b=col&31; // a quarter of the way to white (black)
+    col=dark?(((r+(31-r+3)/4)<<11)|((g+(63-g+3)/4)<<5)|(b+(31-b+3)/4)):(((r*3/4)<<11)|((g*3/4)<<5)|(b*3/4));
+  }
+  return dark?SDK_WHITE:SDK_BLACK;
+}
+static int kbd_hidden=0; // virtual keyboard hidden: only the SDK keys row below the screen
+static int kbd_azerty=0; // the alphabetic keyboard (AZERTY) in place of the calculator's (shown)
+// the keyboard chosen in the menu is "Bottom row only" (as a calculator without keyboard): the
+// Kbd key shows in turn that row only, handwriting, the alphabetic keyboard (not the calculator's)
+static int kbd_rowonly=0;
+// the height of the alphabetic keyboard: lower keys than the calculator's, more screen (a wide
+// screen: its keys wide, as low as on a compact keyboard; the calculator's keyboard is split there)
+static int kbd_azerty_small(){ return compact_keyboard || LCD_WIDTH_PX>=480; }
+static int kbd_azerty_h(){ return kbd_azerty_small()?170:256; }
+enum { LONG_PRESS=500 }; // ms: a long press on a key of the handwriting mode, its shifted function
+static int kbd_full_h(){ return compact_keyboard?212:320; } // below the 240 rows of the screen: the keyboard, or more screen
+// a wide screen (480 or more): the keyboard in 2 blocks side by side, each half the width, the
+// rows of the numeric keys at the right (with the SDK keys), the others at the left
+static int kbd_split(){
+#ifndef TARGET_ARM
+  return !kbd_hidden && !kbd_azerty && LCD_WIDTH_PX>=480;
+#else
+  return 0;
+#endif
+}
+static int kbd_split_area=0; // the height of the split keyboard (build_vkeys)
+static void build_vkeys();
+// the shown keyboard: a Casio one has 9 rows (the others 10), the screen is taller
+static int kbd_area_h(){
+#ifndef TARGET_ARM
+  if (kbd_split()){
+    build_vkeys();
+    return kbd_split_area;
+  }
+  if (!kbd_hidden && kbd_azerty)
+    return kbd_azerty_h();
+#endif
+  return kbd_full_h(); // (a Casio: 9 rows, the row of the handwriting mode as a 10th)
+}
+static int win_h_px=0; // the height of the window: the screen and the keyboard (sdk_init)
+static int win_h(){ return win_h_px?win_h_px:VIR_LCD_PIX_H+kbd_full_h(); }
+static int shown_lcd_height(){ return win_h()-kbd_area_h(); }
+static int kbd_row_h(){ return compact_keyboard?22:30; } // SDK keys row (keyboard hidden)
+#ifndef TARGET_ARM
+static int hw_on=0; // the handwriting band is shown when the keyboard is hidden (saved)
+static int hw_band_h(){ return compact_keyboard?96:128; }
+static int hidden_lcd_height(){ return win_h()-kbd_row_h()-(hw_on?hw_band_h():0); }
+static void hw_draw_band(); // below
+#endif
+static int hw_row_y(){ // the SDK keys row: below the handwriting band
+#ifndef TARGET_ARM
+  return hw_on?hw_band_h():0;
+#else
+  return 0;
+#endif
+}
+#define MAX_VKEYS 96
+static vkey cur_vkeys[MAX_VKEYS];
+static int cur_nvkeys=0;
+
+const char * sdk_keyboard_layout_name(int layout){
+  static const char * names[KBD_NLAYOUTS]={"HP Prime","Numworks","Casio fx-CG50 (black)","TI-84 Plus CE","TI-83 Premium CE","Casio Graph 90+E (white)"};
+  if (layout<0 || layout>=KBD_NLAYOUTS) return "";
+  return names[layout];
+}
+
+int sdk_keyboard_layout(void){
+  return kbd_layout;
+}
+
+static void add_vkeys(const vkey * keys,int n,int scale){
+  for (int i=0;i<n && cur_nvkeys<MAX_VKEYS;++i){
+    vkey k=keys[i];
+    if (scale){
+      k.y=k.y*3/2;
+      k.h=k.h*3/2;
+    }
+    cur_vkeys[cur_nvkeys++]=k;
+  }
+}
+
+
+// the row of the handwriting mode (the keyboard hidden; a Casio keyboard: its 10th row): Shift
+// (capitals in the handwriting band), Tab (shift CAS: the toolbox), Copy (shift Paste), Undo
+// (shift PNG), Esc (shift Photo), QR (shift Share), Kbd (the calculator keyboard; shift: the menu
+// of the keyboards, the current one shown as its shift label); at (x0,y), over width, h high
+// (the native app: Import, shift PNG; no Esc, no Tab, CAS only: the PC keyboard has Esc and Tab)
+#if defined __EMSCRIPTEN__ || defined TARGET_ARM
+#define ESC_PHOTO_VKEY SKS(0,0,0,0,VK_ESCPHOTO,"Esc",PHOTO_LABEL,SDK_BLACK)
+#define TAB_CAS_VKEY DK(0,0,0,0,"Tab","CAS","",'\t',KEY_CTRL_CATALOG,0)
+#else
+#define ESC_PHOTO_VKEY SKS(0,0,0,0,VK_PHOTO,PHOTO_LABEL,"PNG",SDK_BLACK)
+#define TAB_CAS_VKEY DK(0,0,0,0,"CAS","","",KEY_CTRL_CATALOG,0,0)
+#endif
+static void add_hw_row(int x0,int y,int width,int h){
+  static const vkey row[7]={SK(0,0,0,0,SDLK_LSHIFT,"Shift",SDK_BLACK),TAB_CAS_VKEY,SKS(0,0,0,0,VK_PASTE,"Copy","Paste",SDK_BLACK),SKS(0,0,0,0,VK_UNDOPNG,"Undo","PNG",SDK_BLACK),ESC_PHOTO_VKEY,SKS(0,0,0,0,VK_QRSHARE,"QR","Share",SDK_BLACK),SK(0,0,0,0,VK_LAYOUT,"Kbd",SDK_BLACK)};
+  const int step=(width-2)/7;
+  for (int i=0;i<7 && cur_nvkeys<MAX_VKEYS;++i){
+    vkey k=row[i];
+    k.x=x0+2+step*i;
+    k.y=y;
+    k.w=step-3;
+    k.h=h;
+    cur_vkeys[cur_nvkeys++]=k;
+  }
+}
+
+// the alphabetic keyboard (AZERTY), compact coordinates: 6 rows of 10 keys, letters and digits
+// light, the others dark; shift: capitals, the symbols of the shift labels (Esc: Tab, Del: Clear,
+// EXE: Menu, Kbd: the menu of the keyboards)
+#define AZX(c) (2+32*(c))
+#define VKC_COPY (-1001) // codes of VK_DIRECT keys: the Copy and Paste actions (shift [ and ])
+#define VKC_PASTE (-1002)
+#define AZY(r) (2+28*(r)) // (6 rows in kbd_azerty_h)
+#define AZH 26
+#define AZ(c,r,m,s,c0,c1) { AZX(c),AZY(r),30,AZH,VK_DIRECT,m,s,"",SDK_WHITE,{c0,c1,0} }
+#define AZD(c,r,m,s,c0,c1) { AZX(c),AZY(r),30,AZH,VK_DIRECT,m,s,"",SDK_BLACK,{c0,c1,0} }
+#define AZL(c,r,l,ch) AZ(c,r,l,"",ch,ch-32) // a letter, shift: its capital
+static const vkey azerty_keypad[] = {
+  AZ(0,0,"1","!",'1','!'),AZ(1,0,"2","@",'2','@'),AZ(2,0,"3","#",'3','#'),AZ(3,0,"4","$",'4','$'),AZ(4,0,"5","%",'5','%'),
+  AZ(5,0,"6","&",'6','&'),AZ(6,0,"7","_",'7','_'),AZ(7,0,"8","|",'8','|'),AZ(8,0,"9","?",'9','?'),AZ(9,0,"0","\"",'0','"'),
+  AZL(0,1,"a",'a'),AZL(1,1,"z",'z'),AZL(2,1,"e",'e'),AZL(3,1,"r",'r'),AZL(4,1,"t",'t'),AZL(5,1,"y",'y'),AZL(6,1,"u",'u'),AZL(7,1,"i",'i'),AZL(8,1,"o",'o'),AZL(9,1,"p",'p'),
+  AZL(0,2,"q",'q'),AZL(1,2,"s",'s'),AZL(2,2,"d",'d'),AZL(3,2,"f",'f'),AZL(4,2,"g",'g'),AZL(5,2,"h",'h'),AZL(6,2,"j",'j'),AZL(7,2,"k",'k'),AZL(8,2,"l",'l'),AZL(9,2,"m",'m'),
+  { AZX(0),AZY(3),30,AZH,SDLK_LSHIFT,"Shift","","",SDK_BLACK,{0,0,0} },
+  AZL(1,3,"w",'w'),AZL(2,3,"x",'x'),AZL(3,3,"c",'c'),AZL(4,3,"v",'v'),AZL(5,3,"b",'b'),AZL(6,3,"n",'n'),
+  AZ(7,3,",","'",',','\''),AZ(8,3,";",":",';',':'),AZD(9,3,"Del","Clear",KEY_CTRL_DEL,KEY_CTRL_AC),
+  AZ(0,4,"+","<",'+','<'),AZ(1,4,"-",">",'-','>'),AZ(2,4,"*","",'*',0),AZ(3,4,"/","\\",'/','\\'),AZ(4,4,"^","~",'^','~'),
+  AZ(5,4,"=",":",'=',':'),AZ(6,4,"(","{",'(','{'),AZ(7,4,")","}",')','}'),AZ(8,4,"[","Copy",'[',VKC_COPY),AZ(9,4,"]","Paste",']',VKC_PASTE),
+  AZD(0,5,"Esc","Tab",KEY_CTRL_EXIT,'\t'),
+  { AZX(1),AZY(5),30,AZH,SDLK_UP,"^","","",SDK_BLACK,{0,0,0} },
+  { AZX(2),AZY(5),30,AZH,SDLK_DOWN,"v","","",SDK_BLACK,{0,0,0} },
+  { AZX(3),AZY(5),30,AZH,SDLK_LEFT,"<","","",SDK_BLACK,{0,0,0} },
+  { AZX(4),AZY(5),30,AZH,SDLK_RIGHT,">","","",SDK_BLACK,{0,0,0} },
+  AZ(5,5,".","",'.',0),
+  // Space, EXE, Kbd: 4/3 of a key each, up to the right end (126 columns)
+  { AZX(6),AZY(5),40,AZH,VK_DIRECT,"","Undo","",SDK_WHITE,{' ',KEY_CTRL_UNDO,0} }, // (the space: no label)
+  { AZX(6)+42,AZY(5),40,AZH,VK_DIRECT,"EXE","Menu","",SDK_BLACK,{KEY_CTRL_EXE,KEY_CTRL_MENU,0} },
+  { AZX(6)+84,AZY(5),40,AZH,VK_LAYOUT,"Kbd","","",SDK_BLACK,{0,0,0} },
+};
+
+static void build_vkeys(){
+  cur_nvkeys=0;
+  if (!kbd_hidden && kbd_azerty){ // the alphabetic keyboard, over the whole width
+    add_vkeys(azerty_keypad,sizeof(azerty_keypad)/sizeof(vkey),!kbd_azerty_small());
+    if (LCD_WIDTH_PX>VIR_LCD_PIX_W)
+      for (int i=0;i<cur_nvkeys;++i){
+        vkey * k=&cur_vkeys[i];
+        const int x1=(k->x+k->w)*LCD_WIDTH_PX/VIR_LCD_PIX_W;
+        k->x=k->x*LCD_WIDTH_PX/VIR_LCD_PIX_W;
+        k->w=x1-k->x;
+      }
+    return;
+  }
+  if (kbd_hidden){ // the SDK keys in a row, with Esc and Tab, over the whole width
+    add_hw_row(0,1+hw_row_y(),LCD_WIDTH_PX,kbd_row_h()-2);
+    return;
+  }
+  const kbd_layout_t * L=&kbd_layouts[kbd_layout];
+  if (kbd_split()){ // 2 blocks: the 4 rows of the digits and of the 4 operations at the right (5
+    // wider columns, the PNG Paste Copy Kbd row under them), the other rows at the left (Casio: 5
+    // rows, the others 6, HP: up to Enter); the rows at the right as high as the left block
+    const int half=LCD_WIDTH_PX/2,rx=half; // (the tables: for a width of VIR_LCD_PIX_W, scaled)
+    const int casio=kbd_layout==KBD_CASIO || kbd_layout==KBD_GRAPH90;
+    const int sc=L->keys && !compact_keyboard; // tables in compact coordinates, scaled
+    const int sy=!L->keys?(compact_keyboard?127:194):(casio?106:127); // the first row at the right (table coordinates)
+    const vkey * tabs[2]={L->keys?L->keys:(compact_keyboard?g2_keypad_top:portrait_g2_keypad_top),L->keys?0:(compact_keyboard?g2_keypad_bottom:portrait_g2_keypad_bottom)};
+    const int ns[2]={L->keys?L->nkeys:(int)NUM_VKEYS_TOP,L->keys?0:(int)NUM_VKEYS_BOTTOM};
+    vkey right[40];
+    int nr=0,hl=0;
+    for (int t=0;t<2;++t){
+      for (int i=0;i<ns[t] && cur_nvkeys<MAX_VKEYS;++i){
+        vkey k=tabs[t][i];
+        if (k.y>=sy){
+          if (nr<40) right[nr++]=k;
+          continue;
+        }
+        if (sc){
+          k.y=k.y*3/2;
+          k.h=k.h*3/2;
+        }
+        const int x1=(k.x+k.w)*half/VIR_LCD_PIX_W; // the left block: half the width
+        k.x=k.x*half/VIR_LCD_PIX_W;
+        k.w=x1-k.x;
+        if (k.y+k.h>hl) hl=k.y+k.h;
+        cur_vkeys[cur_nvkeys++]=k;
+      }
+    }
+    for (int i=1;i<nr;++i){ // by rows, then left to right
+      vkey k=right[i];
+      int j=i;
+      for (;j>0 && (right[j-1].y>k.y || (right[j-1].y==k.y && right[j-1].x>k.x));--j)
+        right[j]=right[j-1];
+      right[j]=k;
+    }
+    int nrows=0;
+    for (int i=0;i<nr;++i)
+      if (!i || right[i].y!=right[i-1].y) ++nrows;
+    const int rowh=hl/(nrows+1); // the rows of the right block, with the SDK keys row
+    const int colw=(half-4)/5;
+    for (int i=0,r=-1,c=0;i<nr && cur_nvkeys<MAX_VKEYS;++i){
+      vkey k=right[i];
+      if (!i || k.y!=right[i-1].y){ ++r; c=0; }
+      k.x=rx+4+colw*c;
+      k.w=colw-4;
+      k.y=1+r*rowh;
+      k.h=rowh-1;
+      cur_vkeys[cur_nvkeys++]=k;
+      ++c;
+    }
+    if (casio) // the row of the handwriting mode (Tab: no such key on a Casio)
+      add_hw_row(rx+2,1+nrows*rowh,half-4,rowh-1);
+    else {
+      const int w4=(half-4)/4;
+      for (int i=0;i<4 && cur_nvkeys<MAX_VKEYS;++i){ // Copy Photo QR Kbd
+        vkey k=(compact_keyboard?sdk_keys:portrait_sdk_keys)[i];
+        k.x=rx+4+w4*i;
+        k.w=w4-4;
+        k.y=1+nrows*rowh;
+        k.h=rowh-1;
+        cur_vkeys[cur_nvkeys++]=k;
+      }
+    }
+    kbd_split_area=(hl>(nrows+1)*rowh?hl:(nrows+1)*rowh)+2;
+    return;
+  }
+  const int casio=kbd_layout==KBD_CASIO || kbd_layout==KBD_GRAPH90;
+  if (!L->keys){
+    add_vkeys(compact_keyboard?g2_keypad_top:portrait_g2_keypad_top,NUM_VKEYS_TOP,0);
+    add_vkeys(compact_keyboard?g2_keypad_bottom:portrait_g2_keypad_bottom,NUM_VKEYS_BOTTOM,0);
+  }
+  else if (casio){ // 9 rows: the numeric block over the whole width (no column of the SDK keys),
+    // the row of the handwriting mode below
+    const int n0=cur_nvkeys;
+    add_vkeys(L->keys,L->nkeys,!compact_keyboard);
+    for (int i=0;i<L->nkeys && n0+i<cur_nvkeys;++i){
+      if (L->keys[i].y<106) // (table coordinates: above the numeric block)
+        continue;
+      vkey * k=&cur_vkeys[n0+i];
+      const int c=(k->x-4)/52; // its column (KC5)
+      k->x=4+62*c;
+      k->w=56;
+    }
+    add_hw_row(0,kbd_full_h()-kbd_row_h()+1,VIR_LCD_PIX_W,kbd_row_h()-2);
+  }
+  else
+    add_vkeys(L->keys,L->nkeys,!compact_keyboard);
+  if (!casio)
+    add_vkeys(compact_keyboard?sdk_keys:portrait_sdk_keys,4,0);
+  if (LCD_WIDTH_PX>VIR_LCD_PIX_W) // a wider screen (less than 480): the keys wider
+    for (int i=0;i<cur_nvkeys;++i){
+      vkey * k=&cur_vkeys[i];
+      const int x1=(k->x+k->w)*LCD_WIDTH_PX/VIR_LCD_PIX_W;
+      k->x=k->x*LCD_WIDTH_PX/VIR_LCD_PIX_W;
+      k->w=x1-k->x;
+    }
+}
+
+// the legends drawn as symbols: pi, theta, sqrt, the n-th root, the cube root, the expression
+// editor (sqrt, a fraction, an integral); 0 if a text
+enum { LG_PI=1, LG_THETA, LG_SQRT, LG_XRT, LG_CBRT, LG_EQW };
+static int legend_glyph(const char * s){
+  if (!s) return 0;
+  if (!strcmp(s,"pi")) return LG_PI;
+  if (!strcmp(s,"th") || !strcmp(s,"theta")) return LG_THETA;
+  if (!strcmp(s,"sqrt")) return LG_SQRT;
+  if (!strcmp(s,"xrt") || !strcmp(s,"^(1/")) return LG_XRT;
+  if (!strcmp(s,"cbrt")) return LG_CBRT;
+  if (!strcmp(s,"./.") || !strcmp(s,"Eqw")) return LG_EQW;
+  return 0;
+}
+// its width in chars
+static int legend_len(const char * s){
+  static const int len[]={0,1,1,2,2,2,3};
+  const int g=legend_glyph(s);
+  return g?len[g]:(int)strlen(s);
+}
+static int legend_cw(int fs){ return fs<=8?5:fs<=12?6:fs<=14?7:8; }
+// a line of t*t dots
+static void legend_line(int x0,int y0,int x1,int y1,int t,int col){
+  int dx=x1>x0?x1-x0:x0-x1,dy=y1>y0?y1-y0:y0-y1,sx=x0<x1?1:-1,sy=y0<y1?1:-1,e=dx-dy;
+  for (int n=0;n<1000;++n){
+    os_fill_rect_nock(x0,y0,t,t,col);
+    if (x0==x1 && y0==y1) break;
+    const int e2=2*e;
+    if (e2>-dy){ e-=dy; x0+=sx; }
+    if (e2<dx){ e+=dx; y0+=sy; }
+  }
+}
+// a radical in the box (x,y,w,h): its tick, its strokes, its bar
+static void legend_root(int x,int y,int w,int h,int t,int col){
+  legend_line(x,y+h*60/100,x+w*14/100,y+h*52/100,t,col);
+  legend_line(x+w*14/100,y+h*52/100,x+w*30/100,y+h*88/100-t+1,t,col);
+  legend_line(x+w*30/100,y+h*88/100-t+1,x+w*50/100,y+h*12/100,t,col);
+  legend_line(x+w*50/100,y+h*12/100,x+w-t,y+h*12/100,t,col);
+}
+// the legend s at (x,y) (font size fs): a symbol, or its text
+static void draw_legend(int ox,int oy,int x,int y,const char * s,int col,int bg,int fs){
+  const int g=legend_glyph(s);
+  if (!g){
+    offset_draw_string(ox,oy,x,y,s,col,bg,fs);
+    return;
+  }
+  const int W=legend_len(s)*legend_cw(fs),H=fs,X=ox+x,Y=oy+y,t=fs>=14?2:1;
+  switch (g){
+  case LG_PI: // a bar, two legs
+    legend_line(X,Y+H*30/100,X+W-t,Y+H*30/100,t,col);
+    legend_line(X+W*30/100,Y+H*30/100,X+W*22/100,Y+H*85/100,t,col);
+    legend_line(X+W*68/100,Y+H*30/100,X+W*68/100,Y+H*80/100,t,col);
+    legend_line(X+W*68/100,Y+H*80/100,X+W*85/100,Y+H*85/100,t,col);
+    break;
+  case LG_THETA: { // an oval, its bar
+    const int cx=X+W/2,cy=Y+H/2,rx=W*40/100>2?W*40/100:2,ry=H*40/100>3?H*40/100:3;
+    static const short sn[32]={0,195,383,556,707,831,924,981,1000,981,924,831,707,556,383,195,0,-195,-383,-556,-707,-831,-924,-981,-1000,-981,-924,-831,-707,-556,-383,-195}; // 1000 sin(2 pi a/32)
+    for (int a=0;a<32;++a){ // (an oval of dots, the next one joined: a line)
+      const int b=(a+1)%32,c=(a+8)%32,d=(b+8)%32; // (cos: sin shifted by a quarter)
+      legend_line(cx+(rx*sn[c])/1000,cy+(ry*sn[a])/1000,cx+(rx*sn[d])/1000,cy+(ry*sn[b])/1000,1,col); // (thin: a small oval)
+    }
+    legend_line(cx-rx+1,cy,cx+rx-1,cy,1,col);
+    break;
+  }
+  case LG_SQRT:
+    legend_root(X,Y,W,H,t,col);
+    break;
+  case LG_XRT: case LG_CBRT: { // the radical, its index (x, 3) above its tick
+    legend_root(X+W*10/100,Y,W*90/100,H,t,col);
+    const int s0=H*30/100>2?H*30/100:2,ix=X,iy=Y+H*10/100; // the index: s0 high
+    if (g==LG_XRT){
+      legend_line(ix,iy,ix+s0,iy+s0,1,col);
+      legend_line(ix,iy+s0,ix+s0,iy,1,col);
+    }
+    else {
+      legend_line(ix,iy,ix+s0,iy,1,col);
+      legend_line(ix+s0,iy,ix+s0,iy+s0,1,col);
+      legend_line(ix+1,iy+s0/2,ix+s0,iy+s0/2,1,col);
+      legend_line(ix,iy+s0,ix+s0,iy+s0,1,col);
+    }
+    break;
+  }
+  case LG_EQW: { // sqrt, a fraction, an integral
+    const int w=W/3;
+    legend_root(X,Y+H*10/100,w-1,H*80/100,1,col);
+    const int fx=X+w+w/4,fw=w/2>2?w/2:2,b=H*16/100>2?H*16/100:2; // the fraction: 2 boxes, a bar
+    os_fill_rect_nock(fx,Y+H*20/100,fw,b,col);
+    os_fill_rect_nock(X+w+1,Y+H/2,w-2,1,col);
+    os_fill_rect_nock(fx,Y+H*80/100-b+1,fw,b,col);
+    const int ix=X+2*w; // the integral
+    legend_line(ix+w*80/100,Y+H*12/100,ix+w*60/100,Y+H*12/100,1,col);
+    legend_line(ix+w*60/100,Y+H*12/100,ix+w*50/100,Y+H*25/100,1,col);
+    legend_line(ix+w*50/100,Y+H*25/100,ix+w*50/100,Y+H*75/100,1,col);
+    legend_line(ix+w*50/100,Y+H*75/100,ix+w*40/100,Y+H*88/100,1,col);
+    legend_line(ix+w*40/100,Y+H*88/100,ix+w*20/100,Y+H*88/100,1,col);
+    break;
+  }
+  }
+}
+
+// an arrow (the arrow keys): its head and its shaft, centered at (cx,cy), r its half length;
+// dir 0 up, 1 down, 2 left, 3 right
+static void draw_arrow(int cx,int cy,int r,int dir,int col){
+  if (r<3) r=3;
+  const int hl=r*3/4+1,sw=r/2>2?r/2:2; // the head: hl long, 2*hl wide; the shaft: sw wide
+  for (int i=0;i<hl;++i){
+    if (dir==0) os_fill_rect_nock(cx-i,cy-r+i,2*i+1,1,col);
+    else if (dir==1) os_fill_rect_nock(cx-i,cy+r-i,2*i+1,1,col);
+    else if (dir==2) os_fill_rect_nock(cx-r+i,cy-i,1,2*i+1,col);
+    else os_fill_rect_nock(cx+r-i,cy-i,1,2*i+1,col);
+  }
+  const int sl=2*r-hl+1; // the shaft
+  if (dir==0) os_fill_rect_nock(cx-sw/2,cy-r+hl,sw,sl,col);
+  else if (dir==1) os_fill_rect_nock(cx-sw/2,cy-r,sw,sl,col);
+  else if (dir==2) os_fill_rect_nock(cx-r+hl,cy-sw/2,sl,sw,col);
+  else os_fill_rect_nock(cx-r,cy-sw/2,sl,sw,col);
+}
+static int arrow_dir(int keycode){
+  return keycode==SDLK_UP?0:keycode==SDLK_DOWN?1:keycode==SDLK_LEFT?2:keycode==SDLK_RIGHT?3:-1;
+}
+
+// the arrow keys as a cross (a D-pad, the Casio keyboards): when their rectangles are the arms of
+// a cross (adjacent), 4 pentagons, each its arm and a triangle up to the center, the diagonals in
+// common (a larger area for each key); d: the indices of up, down, left, right in keys, g: the
+// box of the cross x0,y0,x1,y1, the vertical arm xa,xb, the horizontal arm ya,yb, the center
+static int dpad_find(const vkey * keys,int n,int * d,int * g){
+  d[0]=d[1]=d[2]=d[3]=-1;
+  for (int i=0;i<n;++i){
+    const int a=arrow_dir(keys[i].keycode);
+    if (a>=0 && d[a]<0) d[a]=i;
+  }
+  if (d[0]<0 || d[1]<0 || d[2]<0 || d[3]<0) return 0;
+  const vkey *u=&keys[d[0]],*dn=&keys[d[1]],*l=&keys[d[2]],*r=&keys[d[3]];
+  if (abs(u->x-dn->x)>2 || abs(l->y-r->y)>2 || abs(l->x+l->w-u->x)>2 || abs(u->x+u->w-r->x)>2 || abs(u->y+u->h-l->y)>2 || abs(l->y+l->h-dn->y)>2)
+    return 0; // (separate rectangles)
+  g[0]=l->x; g[1]=u->y; g[2]=r->x+r->w; g[3]=dn->y+dn->h;
+  g[4]=u->x; g[5]=u->x+u->w; g[6]=l->y; g[7]=l->y+l->h;
+  g[8]=(g[0]+g[2])/2; g[9]=(g[1]+g[3])/2;
+  return g[8]>g[4] && g[9]>g[6];
+}
+// the key of (x,y) in the box of the cross: 0 up, 1 down, 2 left, 3 right (the diagonals
+// extended: the corners of the box too); *edge: on a diagonal (the gap between 2 keys)
+static int dpad_dir(const int * g,int x,int y,int * edge){
+  const int dx=x-g[8],dy=y-g[9],ax=g[8]-g[4],ay=g[9]-g[6];
+  const long s=(long)abs(dy)*ax-(long)abs(dx)*ay; // >0: above or below the diagonals
+  if (edge) *edge=16*s*s<9L*(ax*ax+ay*ay); // (less than 3/4 pixel from a diagonal)
+  return s>0?(dy<0?0:1):(dx<0?2:3);
+}
+// (x,y) in the pentagon of the key dir
+static int dpad_in(const int * g,int dir,int x,int y){
+  int edge;
+  if (x<g[0] || x>=g[2] || y<g[1] || y>=g[3] || dpad_dir(g,x,y,&edge)!=dir || edge) return 0;
+  if (dir<2) return (dir==0?y>=g[6]:y<g[7]) || (x>=g[4] && x<g[5]);
+  return (dir==2?x>=g[4]:x<g[5]) || (y>=g[6] && y<g[7]);
+}
+// the pentagon of the key dir (border>=0: its outline in that color), its arrow
+static void dpad_draw(int ox,int oy,const int * g,int dir,int bg,int border,int fg){
+  for (int y=g[1];y<g[3];++y){
+    int x0=g[0],c0=-1;
+    for (int x=g[0];x<=g[2];++x){
+      int c=-1;
+      if (x<g[2] && dpad_in(g,dir,x,y)){
+        c=bg;
+        if (border>=0 && (!dpad_in(g,dir,x-1,y) || !dpad_in(g,dir,x+1,y) || !dpad_in(g,dir,x,y-1) || !dpad_in(g,dir,x,y+1)))
+          c=border;
+      }
+      if (c!=c0){
+        if (c0>=0) os_fill_rect_nock(ox+x0,oy+y,x-x0,1,c0);
+        x0=x; c0=c;
+      }
+    }
+  }
+  int cx=g[8],cy=g[9],r;
+  if (dir<2){ // in the arm, toward the center
+    cy=dir==0?(3*g[1]+2*g[9])/5:(3*g[3]+2*g[9])/5;
+    r=g[5]-g[4]<g[9]-g[1]?g[5]-g[4]:g[9]-g[1];
+  }
+  else {
+    cx=dir==2?(3*g[0]+2*g[8])/5:(3*g[2]+2*g[8])/5;
+    r=g[7]-g[6]<g[8]-g[0]?g[7]-g[6]:g[8]-g[0];
+  }
+  draw_arrow(ox+cx,oy+cy,r/4,dir,fg);
+}
+
 /* Routine de dessin du clavier virtuel 100% intégrée */
 void draw_vkeypad(int offset_x, int offset_y, const vkey *keys, unsigned num_keys) {
+  const kbd_layout_t * L=&kbd_layouts[kbd_layout];
+  int dpd[4],dpg[10];
+  const int dpad=dpad_find(keys,num_keys,dpd,dpg); // the arrows: a cross of pentagons
   for (unsigned i = 0; i < num_keys; ++i) {
     const vkey *k = &keys[i];
-
-    //int kx = offset_x + k->x;
-    //int ky = offset_y + k->y;
-
+    int dark=k->bg==SDK_BLACK;
+    if (kbd_layout==KBD_GRAPH90 && k->keycode>VK_PNG) // Graph 90+E: white keys (not the SDK keys)
+      dark=0;
+    const int colored=k->bg!=SDK_BLACK && k->bg!=SDK_WHITE; // a key with its own color
+    if (colored){ // dark or light according to its luminance
+      const int r=(k->bg>>11)&0x1f,g=(k->bg>>5)&0x3f,b=k->bg&0x1f;
+      dark=(r*8*299+g*4*587+b*8*114)/1000<140;
+    }
     /* 2. Couleur du texte principal opposée au fond de la touche */
-    unsigned short main_fg = (k->bg==SDK_BLACK) ? SDK_WHITE : SDK_BLACK;
-    int bg = (k->bg==SDK_BLACK) ? 0x7BEF :SDK_WHITE;
+    unsigned short main_fg = dark ? SDK_WHITE : SDK_BLACK;
+    int bg = colored ? k->bg : (dark ? L->dark_key : L->light_key);
+    if (kbd_layout==KBD_GRAPH90 && k->keycode==VK_DIRECT && k->code[0]>=KEY_CTRL_F1 && k->code[0]<=KEY_CTRL_F6)
+      bg=0xC618; // silver F1..F6
+    int shift_col = dark ? readable_col(L->shift_col,colored ? k->bg : L->dark_key) : L->shift_col_light;
+    int alpha_col = dark ? L->alpha_col : L->alpha_col_light;
+    if (colored && dark)
+      alpha_col=0xFA8A; // bright red, readable on a dark colored key
+    if (k->keycode==SDLK_LALT){
+      bg = L->alpha_col;
+      main_fg = L->alpha_key_fg;
+    }
+    else if (k->keycode==SDLK_LSHIFT){
+      bg = L->shift_col;
+      main_fg = L->shift_key_fg;
+      if (prime_shift){ // active: the colors swapped
+        main_fg = bg;
+        bg = SDK_WHITE;
+      }
+    }
+    else if ((kbd_layout==KBD_CASIO || kbd_layout==KBD_GRAPH90) && k->keycode==VK_DIRECT && k->code[0]==KEY_CTRL_EXE && !colored)
+      main_fg = CASIO_BLUE; // EXE in blue, as on the calculator
+    main_fg=contrast_col(main_fg,bg); // (the colors of the labels: readable on the key)
+    shift_col=contrast_col(shift_col,bg);
+    alpha_col=contrast_col(alpha_col,bg);
+    if (dpad && arrow_dir(k->keycode)>=0){ // a pentagon (white keys on a white body: a grey border)
+      dpad_draw(offset_x,offset_y,dpg,arrow_dir(k->keycode),bg,kbd_layout==KBD_GRAPH90 && !dark && !colored?0x9CF3:-1,main_fg);
+      continue;
+    }
     os_fill_rect_nock(offset_x+k->x,offset_y+k->y,k->w,k->h,bg);
-    if (strcmp(k->main,"ALPHA")==0){
-      bg = G2_ALPHA;
-      main_fg = SDK_WHITE; 
+    if (kbd_layout==KBD_GRAPH90 && !dark && !colored && k->keycode>VK_PNG){ // white keys on a white body: a grey border
+      os_fill_rect_nock(offset_x+k->x,offset_y+k->y,k->w,1,0x9CF3);
+      os_fill_rect_nock(offset_x+k->x,offset_y+k->y+k->h-1,k->w,1,0x9CF3);
+      os_fill_rect_nock(offset_x+k->x,offset_y+k->y,1,k->h,0x9CF3);
+      os_fill_rect_nock(offset_x+k->x+k->w-1,offset_y+k->y,1,k->h,0x9CF3);
     }
-    else if (strcmp(k->main,"Shift")==0){
-      bg = G2_SHIFT;
-      main_fg = SDK_WHITE; 
+    const char * shift=k->shift;
+    if (k->keycode==VK_LAYOUT){ // shift: the menu of the keyboards; the current one
+      shift=L->name; // (the color of shift: shift Kbd selects the keyboard)
     }
-    /* 3. Sérigraphie Shift (Orange G2) - DESSINÉE DANS LE HAUT DE LA TOUCHE */
-    if (k->shift && k->shift[0]) {
+    /* 3. Sérigraphie Shift - DESSINÉE DANS LE BAS DE LA TOUCHE */
+    if (shift && shift[0]) {
       /* x = coin gauche + 2px, y = coin bas - 8px */
-      if (compact_keyboard)
-	offset_draw_string(offset_x, offset_y, k->x + 2, k->y + k->h-8, k->shift, G2_SHIFT, bg, 8);
-      else
-	offset_draw_string(offset_x, offset_y, k->x + 2, k->y + 17, k->shift, G2_SHIFT, bg, 12);
+      if (kbd_azerty && !kbd_hidden) // the alphabetic keyboard: at the top left
+	draw_legend(offset_x, offset_y, k->x + 2, k->y + 2, shift, shift_col, bg, kbd_azerty_small()?8:12);
+      else if (compact_keyboard)
+	draw_legend(offset_x, offset_y, k->x + 2, k->y + k->h-8, shift, shift_col, bg, 8);
+      else { // a narrow key (a split keyboard on 480 pixels): smaller if it does not fit
+	const int sfs=legend_len(shift)*6>k->w-4-(k->alpha && k->alpha[0]?8:0)?8:12;
+	draw_legend(offset_x, offset_y, k->x + 2, k->y + (sfs==8?19:17), shift, shift_col, bg, sfs);
+      }
     }
-    /* 4. Sérigraphie Alpha (Bleu G2) - DESSINÉE EN HAUT À DROITE DE LA TOUCHE */
+    /* 4. Sérigraphie Alpha - DESSINÉE EN BAS À DROITE DE LA TOUCHE */
     if (k->alpha && k->alpha[0]) {
+      int l=legend_len(k->alpha);
       /* x = coin droit - 10px, y = coin bas -8px */
       if (compact_keyboard)
-	offset_draw_string(offset_x, offset_y, k->x + k->w - 10, k->y + k->h-8, k->alpha, G2_ALPHA, bg, 8);
+	draw_legend(offset_x, offset_y, l==1?k->x + k->w - 10:k->x+k->w-2-5*l, k->y + k->h-8, k->alpha, alpha_col, bg, 8);
       else
-	offset_draw_string(offset_x, offset_y, k->x + k->w - 10, k->y + 16, k->alpha, G2_ALPHA, bg, 14);
+	{
+	  const int afs=l>2?12:14,acw=l>2?6:7; // long alpha labels (UNDO): smaller font
+	  draw_legend(offset_x, offset_y, l==1?k->x + k->w - 10:k->x+k->w-2-acw*l, k->y + (l>2?17:16), k->alpha, alpha_col, bg, afs);
+	}
     }
     /* 5. Sérigraphie Principale - Bas/Centre de la touche */
-    if (k->main && k->main[0]) {
-#if 1
-      int text_width = strlen(k->main) * 7;
-      int tx = k->x + ((k->w - text_width) / 2);
-#else
-      int tx = k->x + (k->w / 4);
-#endif
-      if (compact_keyboard)
-	offset_draw_string(offset_x, offset_y, tx, k->y, k->main, main_fg, bg, 14);
-      else {
-	offset_draw_string(offset_x, offset_y, tx, k->y, k->main, main_fg, bg, 16);	
+    const char * main=k->main;
+    char shifted[2]={0,0};
+    if (kbd_azerty && !kbd_hidden && prime_shift && k->keycode==VK_DIRECT && main && main[0] && !main[1] && k->code[1]>' ' && k->code[1]<127){
+      shifted[0]=(char)k->code[1]; // shift: the capital, the symbol typed
+      main=shifted;
+    }
+    const int adir=arrow_dir(k->keycode);
+    if (adir>=0){ // an arrow key: the arrow drawn (not ^ v < >)
+      const int r=(k->w<k->h?k->w:k->h)/4,sh=shift && shift[0]?4:0;
+      draw_arrow(offset_x+k->x+k->w/2,offset_y+k->y+k->h/2+sh,r,adir,main_fg);
+    }
+    else if (main && main[0]) {
+      int fs=compact_keyboard?14:16,cw=compact_keyboard?7:8;
+      if (kbd_azerty && !kbd_hidden && kbd_azerty_small()){ fs=14; cw=7; } // (its lower keys)
+      if (legend_len(main)*cw>k->w-(kbd_azerty && !kbd_hidden?0:2)){ // a narrow key (a split keyboard on 480 pixels): smaller (the alphabetic keyboard: Space fits)
+        fs=compact_keyboard?8:12;
+        cw=compact_keyboard?5:6;
       }
+      int text_width = legend_len(main) * cw;
+      int tx = k->x + ((k->w - text_width) / 2);
+      int ty = k->y;
+      if (kbd_azerty && !kbd_hidden) ty+=(k->h-fs)/2+(shift && shift[0]?3:0); // (the alphabetic keyboard: higher keys, the label in the middle, lower under a shift label)
+      draw_legend(offset_x, offset_y, tx, ty, main, main_fg, bg, fs);
     }
   }
 }
@@ -443,78 +1375,1877 @@ void draw_g2_keyboard(SDL_Surface *buffer) {
   /* Offset vertical pour placer le clavier sous l'écran de 240px */
   const int offset_x = 0;
   const int offset_y = LCD_HEIGHT_PX;
-  if (compact_keyboard){
-    int dy1=64,dy2=160;
-    SDL_Rect keypad_bg = { offset_x, offset_y, LCD_WIDTH_PX, dy1};  
-    SDL_Rect bottom_bg = { offset_x, offset_y+dy1, LCD_WIDTH_PX, dy2 };
-#ifdef __EMSCRIPTEN__
-    if (SDL_MUSTLOCK(buffer)) SDL_UnlockSurface(buffer); // sécurité si oublié ailleurs
-    SDL_FillRect(buffer, &keypad_bg, SDL_MapRGB(buffer->format, 0x40,0x40,0x40));
-    SDL_FillRect(buffer, &bottom_bg, SDL_MapRGB(buffer->format, 0xc0,0xc0,0xc0));
-    if (SDL_MUSTLOCK(buffer)) SDL_LockSurface(buffer); // sécurité si oublié ailleurs
-#else
-    SDL_FillRect(buffer, &keypad_bg,0x404040);
-    SDL_FillRect(buffer, &bottom_bg,0xc0c0c0);
+  const kbd_layout_t * L=&kbd_layouts[kbd_layout];
+  build_vkeys();
+  if (kbd_hidden){
+#ifndef TARGET_ARM
+    if (hw_on) hw_draw_band();
 #endif
-    draw_vkeypad(offset_x, offset_y, g2_keypad_top, NUM_VKEYS_TOP);
-    draw_vkeypad(offset_x, offset_y, g2_keypad_bottom, NUM_VKEYS_BOTTOM);
-    offset_draw_string(offset_x,offset_y,280,png_y_offset,"PNG",COLOR_WHITE,COLOR_BLACK,16);
-  } else {
-    int dy1=99,dy2=240;
-    SDL_Rect keypad_bg = { offset_x, offset_y, LCD_WIDTH_PX, dy1};  
-    SDL_Rect bottom_bg = { offset_x, offset_y+dy1, LCD_WIDTH_PX, dy2 };
-#ifdef __EMSCRIPTEN__
-    if (SDL_MUSTLOCK(buffer)) SDL_UnlockSurface(buffer); // sécurité si oublié ailleurs
-    SDL_FillRect(buffer, &keypad_bg, SDL_MapRGB(buffer->format, 0x40,0x40,0x40));
-    SDL_FillRect(buffer, &bottom_bg, SDL_MapRGB(buffer->format, 0xc0,0xc0,0xc0));
-    if (SDL_MUSTLOCK(buffer)) SDL_LockSurface(buffer); // sécurité si oublié ailleurs
-#else
-    SDL_FillRect(buffer, &keypad_bg,0x404040);
-    SDL_FillRect(buffer, &bottom_bg,0xc0c0c0);
-#endif
-    draw_vkeypad(offset_x, offset_y, portrait_g2_keypad_top, NUM_VKEYS_TOP);
-    draw_vkeypad(offset_x, offset_y, portrait_g2_keypad_bottom, NUM_VKEYS_BOTTOM);
-    offset_draw_string(offset_x,offset_y,280,png_y_offset*3/2,"PNG",COLOR_WHITE,COLOR_BLACK,16);
+    os_fill_rect_nock(0,offset_y+hw_row_y(),LCD_WIDTH_PX,kbd_row_h(),0x4208);
+    draw_vkeypad(offset_x, offset_y, cur_vkeys, cur_nvkeys);
+    return;
   }
+  int dy1=compact_keyboard?L->topband:(L->keys?L->topband*3/2:99);
+  if (kbd_azerty) dy1=0; // (the alphabetic keyboard: one color)
+  int area=kbd_area_h();
+  if (dy1>area) dy1=area;
+  int dy2=area-dy1;
+  // the top band: over the keyboard, or the left block of a split keyboard
+  SDL_Rect keypad_bg = { offset_x, offset_y, kbd_split()?LCD_WIDTH_PX/2:LCD_WIDTH_PX, dy1};
+  SDL_Rect bottom_bg = { offset_x, offset_y+dy1, LCD_WIDTH_PX, dy2 };
+  if (kbd_split()){ // the bottom color under the right block too
+    bottom_bg.y=offset_y;
+    bottom_bg.h=area;
+  }
+#ifdef __EMSCRIPTEN__
+  if (SDL_MUSTLOCK(buffer)) SDL_UnlockSurface(buffer); // sécurité si oublié ailleurs
+  SDL_FillRect(buffer, &keypad_bg, SDL_MapRGB(buffer->format, (L->top_rgb>>16)&0xff,(L->top_rgb>>8)&0xff,L->top_rgb&0xff));
+  SDL_FillRect(buffer, &bottom_bg, SDL_MapRGB(buffer->format, (L->bottom_rgb>>16)&0xff,(L->bottom_rgb>>8)&0xff,L->bottom_rgb&0xff));
+  if (SDL_MUSTLOCK(buffer)) SDL_LockSurface(buffer); // sécurité si oublié ailleurs
+#else
+  SDL_FillRect(buffer, &keypad_bg,L->top_rgb);
+  SDL_FillRect(buffer, &bottom_bg,L->bottom_rgb);
+#endif
+  draw_vkeypad(offset_x, offset_y, cur_vkeys, cur_nvkeys);
 }
 
-/* Interception des clics et renvoi du code SDL */
-int check_vkeypad_click(int lx, int ly, int offset_x, int offset_y) {
+/* Touche du clavier virtuel sous le point (lx,ly) ou 0 */
+const vkey * find_vkey(int lx, int ly, int offset_x, int offset_y) {
   int kx = lx - offset_x;
   int ky = ly - offset_y;
-  
-  for (unsigned i = 0; i < NUM_VKEYS_TOP; ++i) {
-    const vkey *k = compact_keyboard?&g2_keypad_top[i]:&portrait_g2_keypad_top[i];
+  if (!cur_nvkeys) build_vkeys();
+  int dpd[4],dpg[10];
+  if (dpad_find(cur_vkeys,cur_nvkeys,dpd,dpg) && kx>=dpg[0] && kx<dpg[2] && ky>=dpg[1] && ky<dpg[3])
+    return &cur_vkeys[dpd[dpad_dir(dpg,kx,ky,0)]]; // the arrows: the box of the cross (its corners too)
+  for (int i = 0; i < cur_nvkeys; ++i) {
+    const vkey *k = &cur_vkeys[i];
     if (kx >= k->x && kx < (k->x + k->w) &&
-        ky >= k->y && ky < (k->y + k->h)) {      
-      /* Renvoie le keycode SDL pour passage ultérieur à prime_translate */
-      return k->keycode;
-    }
+        ky >= k->y && ky < (k->y + k->h))
+      return k;
   }
-  for (unsigned i = 0; i < NUM_VKEYS_BOTTOM; ++i) {
-    const vkey *k = compact_keyboard?&g2_keypad_bottom[i]:&portrait_g2_keypad_bottom[i];
-    if (kx >= k->x && kx < (k->x + k->w) &&
-        ky >= k->y && ky < (k->y + k->h)) {      
-      /* Renvoie le keycode SDL pour passage ultérieur à prime_translate */
-      return k->keycode;
-    }
-  }
-  int png_top = compact_keyboard?png_y_offset:png_y_offset*3/2;
-  int png_bottom = compact_keyboard?(png_y_offset+H_STD):(png_y_offset+H_STD)*3/2;
-  if (kx>280 && ky>=png_top && ky<=png_bottom){
-    static int capture=0;
-    ++capture;
-    char filename[128];
-    sprintf(filename,"pic%03d.png",capture);
-    save_screen_png(buffer,filename);
-    sprintf(filename,"pic%03d",capture);
-    offset_draw_string(offset_x,offset_y,270,png_bottom,filename,COLOR_BLACK,COLOR_WHITE,14);
-    sync_screen();
-  }
+  return 0;
+}
+
+/* Code SDL pour iskeydown (touches VK_DIRECT : code[0] converti si possible) */
+int vkeypad_scan_keycode(int lx, int ly, int offset_x, int offset_y) {
+  const vkey * k=find_vkey(lx,ly,offset_x,offset_y);
+  if (!k) return SDLK_UNKNOWN;
+  if (k->keycode>=0) return k->keycode;
+  if (k->keycode!=VK_DIRECT) return SDLK_UNKNOWN;
+  int c=k->code[0];
+  if (c>=32 && c<127) return c;
+  if (c==KEY_CTRL_EXE || c==KEY_CTRL_OK) return SDLK_RETURN;
+  if (c==KEY_CTRL_EXIT) return SDLK_ESCAPE;
+  if (c==KEY_CTRL_DEL) return SDLK_BACKSPACE;
   return SDLK_UNKNOWN;
 }
 
-void inject_key_event(SDLKey keycode, Uint8 type) {
+/* Interception des clics et renvoi du code SDL (ou VK_...) */
+int check_vkeypad_click(int lx, int ly, int offset_x, int offset_y) {
+  const vkey * k=find_vkey(lx,ly,offset_x,offset_y);
+  return k?k->keycode:SDLK_UNKNOWN;
+}
+
+// small message inside the shift label area of an SDK key
+static void sdk_key_message(int keycode,const char * msg){
+  for (int i=0;i<cur_nvkeys;++i){
+    const vkey * k=&cur_vkeys[i];
+    if (k->keycode!=keycode) continue;
+    int bg=kbd_layouts[kbd_layout].dark_key;
+    if (compact_keyboard)
+      offset_draw_string(0,LCD_HEIGHT_PX,k->x+2,k->y+k->h-8,msg,SDK_WHITE,bg,8);
+    else
+      offset_draw_string(0,LCD_HEIGHT_PX,k->x+2,k->y+17,msg,SDK_WHITE,bg,12);
+    sync_screen();
+    return;
+  }
+}
+
+/* ===== Handwriting band (keyboard hidden, option of the Kbd menu) ===== */
+// Below the screen, above the SDK keys row: a pad where a character is written with the finger
+// or the mouse (recognized after a pause, or when a stroke starts right of it), a column with the
+// 3 best candidates (the first one was sent; another one replaces it, and the drawing is learnt
+// as an example of it), keys: DEL, EXE and the arrows (DEL and the arrows repeat when held).
+#ifndef TARGET_ARM
+static int hw_active(){ return kbd_hidden && hw_on; }
+enum { HW_CW=40, HW_KW=HW_CW, HW_DELAY=650 }; // candidates column, key width
+static int hw_pad_w(){ return LCD_WIDTH_PX-HW_CW-2*HW_KW; }
+static hw_ink hw_cur,hw_last; // the character being written, the last one recognized
+static int hw_pen=0,hw_pend=0,hw_lastx,hw_lasty,hw_x0,hw_x1,hw_y0,hw_y1;
+static Uint32 hw_up_time;
+static int hw_cand[HW_NCAND],hw_ncand=0,hw_cell=-1,hw_rep=0; // hw_cell: pressed, hw_rep: repeating
+static Uint32 hw_rep_time;
+static Uint32 hw_cell_time; // when the key of the band was pressed (a long press: shifted)
+static int hw_q[64],hw_qn=0,hw_qpos=0; // keys to return (-1-label: KEY_HW_TEXT, its text)
+int sdk_hw_text_keys=0;
+static const char * hw_text_cur="";
+const char * sdk_hw_text(void){ return hw_text_cur; }
+static void hw_user_save_all();
+
+// band cells: 0..2 candidates, 3 DEL, 4 EXE, 5 left, 6 right, 7 up, 8 down; -1 the pad. The keys
+// in 3 rows of 2: up DEL, left right, down EXE
+static const signed char hw_grid[3][2]={{7,3},{5,6},{8,4}};
+static int hw_cell_at(int x,int y){
+  const int pw=hw_pad_w(),h=hw_band_h();
+  if (x<pw) return -1;
+  if (x<pw+HW_CW) return y*3/h;
+  int j=(x-pw-HW_CW)/HW_KW;
+  return hw_grid[y*3/h][j>1?1:j];
+}
+static void hw_cell_rect(int c,int * x,int * y,int * w,int * h){
+  const int pw=hw_pad_w(),bh=hw_band_h(),y0=LCD_HEIGHT_PX;
+  if (c<3){ *x=pw; *w=HW_CW; *y=y0+c*bh/3; *h=(c+1)*bh/3-c*bh/3; return; }
+  for (int r=0;r<3;++r)
+    for (int j=0;j<2;++j)
+      if (hw_grid[r][j]==c){
+        *x=pw+HW_CW+j*HW_KW; *w=j==1?LCD_WIDTH_PX-*x:HW_KW;
+        *y=y0+r*bh/3; *h=(r+1)*bh/3-r*bh/3;
+      }
+}
+static int hw_repeats(int c){ return c==3 || c>=5; } // DEL, arrows
+static int hw_upper=0; // shift was active when the character was written: a letter in capital
+static const char * hw_disp(int label){
+  const char * s=label==-2?",":label==-3?".":hw_label(label);
+  if (hw_upper && s[0]>='a' && s[0]<='z' && !s[1]){
+    static char up[2];
+    up[0]=s[0]-'a'+'A';
+    up[1]=0;
+    return up;
+  }
+  return s;
+}
+static void hw_draw_cell(int c,int pressed){
+  int x,y,w,h;
+  hw_cell_rect(c,&x,&y,&w,&h);
+  static const char * const keys[]={"DEL","EXE","<",">","^","v"};
+  const char * s=c<3?(c<hw_ncand?hw_disp(hw_cand[c]):""):keys[c-3];
+  int bg=c<3?(c==0 && hw_ncand?0xBEDF:SDK_WHITE):0x4208,fg=c<3?SDK_BLACK:SDK_WHITE;
+  if (pressed) bg=0x02D9;
+  os_fill_rect_nock(x,y,w,h,0x8410);
+  os_fill_rect_nock(x+1,y+1,w-2,h-2,bg);
+  const int fs=14,l=strlen(s);
+  if (c>=5){ // the arrows drawn
+    static const int dirs[4]={2,3,0,1}; // < > ^ v
+    draw_arrow(x+w/2,y+h/2,(w<h?w:h)/4,dirs[c-5],pressed?SDK_WHITE:fg);
+  }
+  else
+    offset_draw_string(0,0,x+(w-7*l)/2,y+(h-fs)/2,s,pressed?SDK_WHITE:fg,bg,fs);
+  const int scol=readable_col(kbd_layouts[kbd_layout].shift_col,bg); // the color of the shift labels (dark keys)
+  if (c==3 && h>=30) // shift DEL: Clear
+    offset_draw_string(0,0,x+3,y+2,"Clear",scol,bg,8);
+  if (c==4 && h>=30) // shift EXE (a long press): Menu
+    offset_draw_string(0,0,x+3,y+2,"Menu",scol,bg,8);
+}
+static void hw_draw_pad(){
+  const int y0=LCD_HEIGHT_PX,h=hw_band_h(),w=hw_pad_w();
+  os_fill_rect_nock(0,y0,w,h,0xF79E);
+  for (int x=4;x<w-4;x+=6) // the baseline, dotted
+    os_fill_rect_nock(x,y0+h*3/4,3,1,0xC618);
+  os_fill_rect_nock(0,y0,w,1,0x8410);
+}
+static void hw_draw_band(){
+  hw_draw_pad();
+  for (int c=0;c<9;++c)
+    hw_draw_cell(c,0);
+}
+// a thick segment of ink, clipped to the pad
+static void hw_ink_line(int xa,int ya,int xb,int yb){
+  const int w=hw_pad_w(),h=hw_band_h(),y0=LCD_HEIGHT_PX;
+  int dx=abs(xb-xa),dy=abs(yb-ya),n=dx>dy?dx:dy;
+  for (int i=0;i<=n;++i){
+    int x=n?xa+(xb-xa)*i/n:xa,y=n?ya+(yb-ya)*i/n:ya;
+    if (x>=1 && x<w-2 && y>=2 && y<h-2)
+      os_fill_rect_nock(x-1,y0+y-1,3,3,0x0010);
+  }
+}
+static void hw_push(int k){
+  if (hw_qn<(int)(sizeof(hw_q)/sizeof(hw_q[0]))) hw_q[hw_qn++]=k;
+}
+// the text or key of a label, pushed; returns the number of DEL that would remove it
+static const char * hw_text(int label){
+  const char * s=hw_disp(label);
+  if (!strcmp(s,"int")) return "integrate(";
+  if (!strcmp(s,"sum")) return "sum(";
+  return s;
+}
+static int hw_output(int label,int push){
+  const char * s=hw_text(label);
+  int key=0;
+  if (!strcmp(s,"sqrt")) key=KEY_CHAR_ROOT;
+  else if (!strcmp(s,"pi")) key=KEY_CHAR_PI;
+  if (key || (sdk_hw_text_keys && s[1])){ // a key, or the text as one key (KEY_HW_TEXT)
+    if (push) hw_push(key?key:-1-label);
+    return 1;
+  }
+  if (push)
+    for (const char * p=s;*p;++p) hw_push((unsigned char)*p);
+  return strlen(s);
+}
+// 'A'..'Z' -> the small letter, 0 otherwise
+static int hw_cap(int label){
+  const char * s=hw_label(label);
+  return s[0]>='A' && s[0]<='Z' && !s[1]?s[0]-'A'+'a':0;
+}
+static int hw_small(int label){
+  const char * s=hw_label(label);
+  return s[0]>='a' && s[0]<='z' && !s[1]?s[0]:0;
+}
+// the HW_NCAND best candidates of hw_cur. Capital and small letters of the same shape (C c, O o...,
+// or near): the small one first, unless shift (hw_upper): then the capitals first
+static int hw_sort_case(int * cand){
+  enum { N=8 };
+  int l[N];
+  float d[N];
+  int n=hw_recognize(&hw_cur,l,d,N);
+  if (hw_upper){ // capitals first, otherwise the order kept
+    int k=0;
+    for (int pass=0;pass<2;++pass){
+      for (int i=0;i<n && k<HW_NCAND;++i){
+        if ((hw_cap(l[i])!=0)==(pass==0))
+          cand[k++]=l[i];
+      }
+    }
+    return k;
+  }
+  for (int i=0;i<n;++i){ // a capital just before its small letter of the same shape: swapped
+    const int c=hw_cap(l[i]);
+    if (!c) continue;
+    int j=0;
+    while (j<n && hw_small(l[j])!=c)
+      ++j;
+    if (j==n && strchr("cosvwxz",c)){ // the same shape (but not the same proportions): the small one added
+      char sm[2]={(char)c,0};
+      if (n==N) --n;
+      for (int k=n;k>i;--k){
+        l[k]=l[k-1];
+        d[k]=d[k-1];
+      }
+      l[i]=hw_label_index(sm);
+      ++n;
+      continue;
+    }
+    for (j=i+1;j<n;++j){
+      if (hw_small(l[j])==c && (strchr("cosvwxz",c) || d[j]<=d[i]*1.15f+1e-6f)){
+        const int t=l[j];
+        const float e=d[j];
+        for (int k=j;k>i;--k){
+          l[k]=l[k-1];
+          d[k]=d[k-1];
+        }
+        l[i]=t;
+        d[i]=e;
+        break;
+      }
+    }
+  }
+  if (n>HW_NCAND) n=HW_NCAND;
+  for (int i=0;i<n;++i)
+    cand[i]=l[i];
+  return n;
+}
+// recognition of the character written, its best candidate sent
+static void hw_finish(){
+  hw_pend=0;
+  if (!hw_cur.n) return;
+  hw_upper=prime_shift; // shift (its key in the row below): a capital letter, shift used
+  if (prime_shift){
+    prime_shift=0;
+    draw_g2_keyboard(buffer);
+  }
+  const int w=hw_x1-hw_x0,h=hw_y1-hw_y0,m=w>h?w:h,bh=hw_band_h();
+  int sx=hw_cur.x[0],ex=hw_cur.x[hw_cur.n-1];
+  hw_ncand=0;
+  if (m<=6){ // a dot
+    hw_cand[0]=-3;
+    hw_ncand=1;
+  }
+  else if (hw_cur.nstrokes==1 && w>hw_pad_w()*2/5 && h*4<w && ex<sx){ // a long stroke to the left: DEL
+    hw_push(KEY_CTRL_DEL);
+  }
+  else {
+    hw_ncand=hw_sort_case(hw_cand);
+    if (hw_ncand && m<bh/4){ // small: a comma rather than ) / 1
+      const char * s=hw_label(hw_cand[0]);
+      if (!strcmp(s,")") || !strcmp(s,"/") || !strcmp(s,"1") || !strcmp(s,"l") || !strcmp(s,"(")){
+        hw_cand[2]=hw_cand[1];
+        hw_cand[1]=hw_cand[0];
+        hw_cand[0]=-2;
+        if (hw_ncand<3) ++hw_ncand;
+      }
+    }
+  }
+  if (hw_upper){ // no capital proposed: the small letter in capital
+    const char * s=hw_ncand?hw_label(hw_cand[0]):"";
+    hw_upper=s[0]>='a' && s[0]<='z' && !s[1];
+  }
+  if (hw_ncand)
+    hw_output(hw_cand[0],1);
+  hw_last=hw_cur;
+  hw_ink_clear(&hw_cur);
+  hw_draw_band();
+  sync_screen();
+}
+// another candidate: the sent one removed, this one sent, the drawing learnt
+static void hw_choose(int c){
+  if (c<=0 || c>=hw_ncand) return;
+  const int n=hw_output(hw_cand[0],0);
+  for (int i=0;i<n;++i)
+    hw_push(KEY_CTRL_DEL);
+  const int l=hw_cand[c];
+  hw_cand[c]=hw_cand[0];
+  hw_cand[0]=l;
+  hw_output(l,1);
+  if (l>=0){
+    hw_learn(&hw_last,l);
+    hw_user_save_all();
+  }
+}
+// a key of the band; 0 if DEL only erased the drawing not yet recognized
+static int hw_key(int c){
+  static const int keys[]={KEY_CTRL_DEL,KEY_CTRL_EXE,KEY_CTRL_LEFT,KEY_CTRL_RIGHT,KEY_CTRL_UP,KEY_CTRL_DOWN};
+  if (c==4 && prime_shift && !hw_cur.n){ // shift EXE: Menu (the File menu)
+    prime_shift=0;
+    draw_g2_keyboard(buffer);
+    hw_push(KEY_CTRL_MENU);
+    hw_draw_band();
+    sync_screen();
+    return 1;
+  }
+  if (c==3 && prime_shift && !hw_cur.n){ // shift DEL: Clear
+    prime_shift=0;
+    draw_g2_keyboard(buffer);
+    hw_push(KEY_CTRL_AC);
+    hw_draw_band();
+    sync_screen();
+    return 1;
+  }
+  const int erase=c==3 && hw_cur.n;
+  if (erase){
+    hw_ink_clear(&hw_cur);
+    hw_pen=hw_pend=0;
+  }
+  if (hw_pend) hw_finish(); // the character written first
+  hw_ncand=0;
+  if (!erase) hw_push(keys[c-3]);
+  hw_draw_band();
+  sync_screen();
+  return !erase;
+}
+// a mouse event (0 down, 1 move, 2 up) at window (x,y): 1 if it is the band's
+static int hw_mouse(int type,int x,int y){
+  if (!hw_active()) return 0;
+  const int by=y-LCD_HEIGHT_PX,bh=hw_band_h();
+  if (type==1){
+    if (hw_cell>=0){ // a key held: out of it, it does not repeat
+      if (hw_rep && (by<0 || by>=bh || hw_cell_at(x,by)!=hw_cell)) hw_rep=0;
+      return 1;
+    }
+    if (!hw_pen) return 0;
+    hw_ink_add(&hw_cur,x,by,0);
+    hw_ink_line(hw_lastx,hw_lasty,x,by);
+    hw_lastx=x; hw_lasty=by;
+    if (x<hw_x0) hw_x0=x;
+    if (x>hw_x1) hw_x1=x;
+    if (by<hw_y0) hw_y0=by;
+    if (by>hw_y1) hw_y1=by;
+    sync_screen();
+    return 1;
+  }
+  if (type==2){
+    if (hw_pen){
+      hw_pen=0;
+      hw_up_time=SDL_GetTicks();
+      hw_pend=1;
+      return 1;
+    }
+    if (hw_cell<0) return by>=0 && by<bh;
+    const int c=hw_cell;
+    hw_cell=-1;
+    hw_rep=0;
+    hw_draw_cell(c,0);
+    if (!hw_repeats(c) && by>=0 && by<bh && hw_cell_at(x,by)==c){
+      if (c<3) hw_choose(c);
+      else {
+        if (c==4 && !hw_cur.n && SDL_GetTicks()-hw_cell_time>=LONG_PRESS) prime_shift=1; // EXE held: Menu
+        hw_key(c);
+      }
+      hw_draw_band();
+    }
+    sync_screen();
+    return 1;
+  }
+  if (by<0 || by>=bh) return 0;
+  const int c=hw_cell_at(x,by);
+  if (c>=0){
+    hw_cell=c;
+    hw_cell_time=SDL_GetTicks();
+    if (hw_repeats(c)){ // at once, then repeated while held
+      hw_rep=hw_key(c);
+      hw_rep_time=SDL_GetTicks()+400;
+    }
+    hw_draw_cell(c,1);
+    sync_screen();
+    return 1;
+  }
+  if (hw_cur.n && x>hw_x1+bh/4) // right of the character: a new one
+    hw_finish();
+  if (!hw_cur.n){
+    hw_x0=hw_x1=x;
+    hw_y0=hw_y1=by;
+    hw_draw_pad();
+    hw_ncand=0;
+    for (int i=0;i<3;++i)
+      hw_draw_cell(i,0);
+  }
+  else { // another stroke: its start in the box (a tap: the 2nd point of :)
+    if (x<hw_x0) hw_x0=x;
+    if (x>hw_x1) hw_x1=x;
+    if (by<hw_y0) hw_y0=by;
+    if (by>hw_y1) hw_y1=by;
+  }
+  hw_ink_add(&hw_cur,x,by,1);
+  hw_pen=1;
+  hw_lastx=x; hw_lasty=by;
+  hw_ink_line(x,by,x,by);
+  sync_screen();
+  return 1;
+}
+// a key of the band held: repeated (its key queued for hw_next); 1 if it was. Called after the
+// events are read: the release first (a slow screen, Firefox: a key repeated at each call
+// otherwise, the release never read, the key held for ever)
+static int hw_repeat(){
+  if (hw_rep && hw_cell>=0 && hw_qpos==hw_qn && (int)(SDL_GetTicks()-hw_rep_time)>=0){
+    hw_rep_time=SDL_GetTicks()+80;
+    hw_key(hw_cell);
+    hw_draw_cell(hw_cell,1);
+    sync_screen();
+    hw_rep_time=SDL_GetTicks()+80; // (after the screen drawn: room for the events)
+    return 1;
+  }
+  return 0;
+}
+// a key from the band, or -1 (the character recognized after a pause)
+static int hw_next(){
+  if (!hw_active() && (hw_pen || hw_pend || hw_cur.n)){ // the keyboard shown again
+    hw_pen=hw_pend=0;
+    hw_ink_clear(&hw_cur);
+  }
+  if (hw_pend && !hw_pen && SDL_GetTicks()-hw_up_time>=HW_DELAY)
+    hw_finish();
+  if (hw_qpos<hw_qn){
+    int k=hw_q[hw_qpos++];
+    if (hw_qpos==hw_qn) hw_qpos=hw_qn=0;
+    if (k<0){
+      hw_text_cur=hw_text(-1-k);
+      k=KEY_HW_TEXT;
+    }
+    return k;
+  }
+  return -1;
+}
+#endif
+
+/* ===== Layout persistence ===== */
+#ifdef __EMSCRIPTEN__
+EM_JS(int, sdk_js_layout_load, (), {
+  try {
+    var v=localStorage.getItem("k_csdk_layout");
+    return v===null?-1:parseInt(v);
+  } catch(e) {
+    return -1;
+  }
+});
+EM_JS(void, sdk_js_layout_save, (int l), {
+  try {
+    localStorage.setItem("k_csdk_layout",""+l);
+  } catch(e) {}
+});
+EM_JS(int, sdk_js_hidden_load, (), {
+  try {
+    return localStorage.getItem("k_csdk_kbd_hidden")==="1"?1:0;
+  } catch(e) {
+    return 0;
+  }
+});
+EM_JS(void, sdk_js_hidden_save, (int h), {
+  try {
+    localStorage.setItem("k_csdk_kbd_hidden",h?"1":"0");
+  } catch(e) {}
+});
+// the alphabetic keyboard (AZERTY) shown in place of the calculator's
+EM_JS(int, sdk_js_azerty_load, (), {
+  try {
+    return localStorage.getItem("k_csdk_azerty")==="1"?1:0;
+  } catch(e) {
+    return 0;
+  }
+});
+EM_JS(void, sdk_js_azerty_save, (int h), {
+  try {
+    localStorage.setItem("k_csdk_azerty",h?"1":"0");
+  } catch(e) {}
+});
+// "Bottom row only" chosen in the menu of the keyboards (in place of a calculator)
+EM_JS(int, sdk_js_rowonly_load, (), {
+  try {
+    return localStorage.getItem("k_csdk_rowonly")==="1"?1:0;
+  } catch(e) {
+    return 0;
+  }
+});
+EM_JS(void, sdk_js_rowonly_save, (int h), {
+  try {
+    localStorage.setItem("k_csdk_rowonly",h?"1":"0");
+  } catch(e) {}
+});
+// the handwriting band: saved choice, else on for a touch screen
+EM_JS(int, sdk_js_hw_load, (), {
+  try {
+    var v=localStorage.getItem("k_csdk_hw");
+    if (v!==null) return v==="1"?1:0;
+  } catch(e) {}
+  return navigator.maxTouchPoints>0?1:0;
+});
+EM_JS(void, sdk_js_hw_save, (int h), {
+  try {
+    localStorage.setItem("k_csdk_hw",h?"1":"0");
+  } catch(e) {}
+});
+// the user's handwriting samples (ASCII text)
+EM_JS(int, sdk_js_hw_samples_load, (char * buf,int cap), {
+  var s="";
+  try { s=localStorage.getItem("k_csdk_hw_samples")||""; } catch(e) {}
+  if (s.length+1>cap) return -1;
+  for (var i=0;i<s.length;++i) HEAPU8[buf+i]=s.charCodeAt(i)&0x7f;
+  HEAPU8[buf+s.length]=0;
+  return s.length;
+});
+EM_JS(void, sdk_js_hw_samples_save, (const char * s_), {
+  var s=new TextDecoder().decode(HEAPU8.subarray(s_,HEAPU8.indexOf(0,s_)));
+  try { localStorage.setItem("k_csdk_hw_samples",s); } catch(e) {}
+});
+#else
+static const char * layout_filename(){
+  static char buf[1024];
+  const char * home=getenv("HOME");
+  snprintf(buf,sizeof(buf),"%s/.k_csdk_layout",home?home:".");
+  return buf;
+}
+#endif
+
+#ifndef TARGET_ARM
+// the user's handwriting samples: ~/.k_csdk_hw, or the browser's storage
+static void hw_user_save_all(){
+  const int n=hw_user_save(0,0)+1;
+  char * buf=(char *)malloc(n);
+  if (!buf) return;
+  hw_user_save(buf,n);
+#ifdef __EMSCRIPTEN__
+  sdk_js_hw_samples_save(buf);
+#else
+  char name[1024];
+  const char * home=getenv("HOME");
+  snprintf(name,sizeof(name),"%s/.k_csdk_hw",home?home:".");
+  FILE * f=fopen(name,"w");
+  if (f){
+    fputs(buf,f);
+    fclose(f);
+  }
+#endif
+  free(buf);
+}
+static void hw_user_load_all(){
+  const int cap=1<<17;
+  char * buf=(char *)malloc(cap);
+  if (!buf) return;
+  buf[0]=0;
+#ifdef __EMSCRIPTEN__
+  if (sdk_js_hw_samples_load(buf,cap)<0) buf[0]=0;
+#else
+  char name[1024];
+  const char * home=getenv("HOME");
+  snprintf(name,sizeof(name),"%s/.k_csdk_hw",home?home:".");
+  FILE * f=fopen(name,"r");
+  if (f){
+    size_t n=fread(buf,1,cap-1,f);
+    buf[n]=0;
+    fclose(f);
+  }
+#endif
+  hw_user_load(buf);
+  free(buf);
+}
+#endif
+
+static int kbd_first_run=0; // no saved layout: the layout menu is shown at startup
+
+static void kbd_layout_load(){
+  int l=-1,h=0,hw=0,az=0;
+#ifdef __EMSCRIPTEN__
+  l=sdk_js_layout_load();
+  h=sdk_js_hidden_load();
+  hw=sdk_js_hw_load();
+  az=sdk_js_azerty_load();
+  kbd_rowonly=sdk_js_rowonly_load();
+#else
+  FILE * f=fopen(layout_filename(),"r");
+  if (f){
+    if (fscanf(f,"%d",&l)!=1) l=-1;
+    else if (fscanf(f,"%d",&h)!=1) h=0;
+    else if (fscanf(f,"%d",&hw)!=1) hw=0;
+    else if (fscanf(f,"%d",&az)!=1) az=0;
+    else if (fscanf(f,"%d",&kbd_rowonly)!=1) kbd_rowonly=0;
+    fclose(f);
+  }
+#endif
+#ifndef TARGET_ARM
+  hw_on=hw?1:0;
+  hw_user_load_all();
+#else
+  (void)hw;
+#endif
+  if (l>=0 && l<KBD_NLAYOUTS)
+    kbd_layout=l;
+  else
+    kbd_first_run=1;
+#ifndef TARGET_ARM
+  kbd_hidden=h?1:0;
+  kbd_azerty=az?1:0;
+  sdk_lcd_height=kbd_hidden?hidden_lcd_height():shown_lcd_height();
+#endif
+}
+
+static void kbd_layout_save(){
+#ifdef __EMSCRIPTEN__
+  sdk_js_layout_save(kbd_layout);
+  sdk_js_hidden_save(kbd_hidden);
+  sdk_js_hw_save(hw_on);
+  sdk_js_azerty_save(kbd_azerty);
+  sdk_js_rowonly_save(kbd_rowonly);
+#elif !defined TARGET_ARM
+  FILE * f=fopen(layout_filename(),"w");
+  if (f){
+    fprintf(f,"%d %d %d %d %d\n",kbd_layout,kbd_hidden,hw_on,kbd_azerty,kbd_rowonly);
+    fclose(f);
+  }
+#endif
+}
+
+int sdk_keyboard_hidden(void){
+  return kbd_hidden;
+}
+
+// LCD_HEIGHT_PX after a change of the keyboard (hidden, layout): the new screen rows white
+static void kbd_lcd_update(){
+#ifndef TARGET_ARM
+  const int old=sdk_lcd_height;
+  sdk_lcd_height=kbd_hidden?hidden_lcd_height():shown_lcd_height();
+  if (buffer && sdk_lcd_height>old) // the app should redraw them
+    os_fill_rect_nock(0,old,LCD_WIDTH_PX,sdk_lcd_height-old,SDK_WHITE);
+#endif
+}
+
+void sdk_set_keyboard_hidden(int hidden){
+  hidden=hidden?1:0;
+  if (hidden==kbd_hidden) return;
+  kbd_hidden=hidden;
+  kbd_layout_save();
+#ifndef TARGET_ARM
+  kbd_lcd_update();
+  printf("virtual keyboard %s, LCD_HEIGHT_PX=%d\n",hidden?"hidden":"shown",sdk_lcd_height);
+  if (buffer){
+    draw_g2_keyboard(buffer);
+    sync_screen();
+  }
+#endif
+}
+
+// the alphabetic keyboard (AZERTY) in place of the calculator's (the keyboard shown)
+void sdk_set_keyboard_azerty(int on){
+  on=on?1:0;
+  if (on==kbd_azerty) return;
+  kbd_azerty=on;
+  kbd_layout_save();
+#ifndef TARGET_ARM
+  kbd_lcd_update(); // (a split keyboard: another height)
+  if (buffer && !kbd_hidden){
+    draw_g2_keyboard(buffer);
+    sync_screen();
+  }
+#endif
+}
+int sdk_keyboard_azerty(void){
+  return kbd_azerty;
+}
+
+int sdk_handwriting(void){
+#ifndef TARGET_ARM
+  return hw_on;
+#else
+  return 0;
+#endif
+}
+
+// the handwriting band (it is shown with the keyboard hidden: on hides the keyboard)
+void sdk_set_handwriting(int on){
+#ifndef TARGET_ARM
+  on=on?1:0;
+  if (on==hw_on && (!on || kbd_hidden)) return;
+  hw_on=on;
+  hw_ink_clear(&hw_cur);
+  hw_pen=hw_pend=hw_ncand=0;
+  if (!kbd_hidden){
+    if (on) sdk_set_keyboard_hidden(1);
+    else kbd_layout_save();
+    return;
+  }
+  kbd_layout_save();
+  const int old=sdk_lcd_height;
+  sdk_lcd_height=hidden_lcd_height();
+  printf("handwriting %s, LCD_HEIGHT_PX=%d\n",on?"on":"off",sdk_lcd_height);
+  if (buffer){
+    if (sdk_lcd_height>old) // the new screen rows, the app should redraw
+      os_fill_rect_nock(0,old,LCD_WIDTH_PX,sdk_lcd_height-old,SDK_WHITE);
+    draw_g2_keyboard(buffer);
+    sync_screen();
+  }
+#else
+  (void)on;
+#endif
+}
+
+void sdk_set_keyboard_layout(int layout){
+  if (layout<0 || layout>=KBD_NLAYOUTS) return;
+  kbd_layout=layout;
+  kbd_layout_save();
+  printf("keyboard layout: %s\n",sdk_keyboard_layout_name(layout));
+#ifndef TARGET_ARM
+  kbd_lcd_update(); // a Casio keyboard: a taller screen
+  if (buffer){
+    draw_g2_keyboard(buffer);
+    sync_screen();
+  }
+#endif
+}
+
+/* ===== System clipboard ===== */
+const char * (*sdk_copy_handler)(void)=0;
+int (*sdk_paste_handler)(const char * s)=0;
+int (*sdk_program_handler)(const char * s)=0;
+static char * clip_internal=0; // last text copied (fallback if no system clipboard)
+static char * clip_buf=0; // returned by sdk_clipboard_get
+static int copy_key_pending=0; // Copy key pressed: on the web, show a dialog if the browser refuses
+
+static void set_internal(const char * s){
+  free(clip_internal);
+  clip_internal=strdup(s);
+}
+
+#ifdef __EMSCRIPTEN__
+// dialog fallback when the browser refuses clipboard access (permissions, no user gesture...)
+// key events must not reach SDL (it calls preventDefault on keydown)
+EM_JS(void, sdk_js_clip_init, (), {
+  if (Module.sdk_dialog) return;
+  Module.sdk_dialog=function(msg,text,paste){
+    return new Promise(function(resolve){
+      var ov=document.createElement("div");
+      ov.style.cssText="position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(0,0,0,0.6);z-index:1000;display:flex;align-items:center;justify-content:center";
+      var box=document.createElement("div");
+      box.style.cssText="background:#fff;padding:10px;border-radius:6px;width:90%;max-width:480px;font-family:sans-serif";
+      var p=document.createElement("div");
+      p.textContent=msg;
+      var ta=document.createElement("textarea");
+      ta.rows=8;
+      ta.style.cssText="width:100%;box-sizing:border-box;margin:6px 0";
+      ta.value=text;
+      var ok=document.createElement("button");
+      ok.textContent=paste?"OK":"Close";
+      var cancel=document.createElement("button");
+      cancel.textContent="Cancel";
+      box.appendChild(p);
+      box.appendChild(ta);
+      box.appendChild(ok);
+      if (paste) box.appendChild(cancel);
+      ov.appendChild(box);
+      ["keydown","keyup","keypress","mousedown","mouseup","mousemove","touchstart","touchend","touchmove"].forEach(function(t){
+        ov.addEventListener(t,function(e){ e.stopPropagation(); },false);
+      });
+      function close(v){
+        document.body.removeChild(ov);
+        resolve(v);
+      }
+      ok.onclick=function(){ close(paste?ta.value:null); };
+      cancel.onclick=function(){ close(null); };
+      document.body.appendChild(ov);
+      ta.focus();
+      if (!paste) ta.select();
+    });
+  };
+});
+
+EM_ASYNC_JS(int, sdk_js_clip_read, (), {
+  var text=null;
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText)
+      text=await navigator.clipboard.readText();
+  } catch(e) {
+    console.log("clipboard readText: "+e);
+    text=null;
+  }
+  if (text===null)
+    text=await Module.sdk_dialog("Paste text here (Ctrl+V), then OK","",true);
+  if (!text) return 0;
+  Module.sdk_clip_bytes=new TextEncoder().encode(text);
+  return Module.sdk_clip_bytes.length;
+});
+
+EM_JS(void, sdk_js_clip_fetch, (char * buf, int len), {
+  HEAPU8.set(Module.sdk_clip_bytes.subarray(0,len),buf);
+  HEAPU8[buf+len]=0;
+  Module.sdk_clip_bytes=null;
+});
+
+EM_ASYNC_JS(int, sdk_js_clip_write, (const char * s, int len, int dialog), {
+  var text=new TextDecoder().decode(HEAPU8.slice(s,s+len));
+  try {
+    await navigator.clipboard.writeText(text);
+    return 1;
+  } catch(e) {
+    console.log("clipboard writeText: "+e);
+  }
+  if (!dialog) return 0;
+  await Module.sdk_dialog("Copy this text (Ctrl+C)",text,false);
+  return 1;
+});
+
+int sdk_clipboard_set(const char * s){
+  if (!s) return 0;
+  set_internal(s);
+  sdk_js_clip_init();
+  int dialog=copy_key_pending;
+  copy_key_pending=0;
+  return sdk_js_clip_write(s,strlen(s),dialog);
+}
+
+const char * sdk_clipboard_get(void){
+  sdk_js_clip_init();
+  int len=sdk_js_clip_read();
+  if (len<=0) return 0;
+  free(clip_buf);
+  clip_buf=malloc(len+1);
+  if (!clip_buf) return 0;
+  sdk_js_clip_fetch(clip_buf,len);
+  return clip_buf;
+}
+
+#elif defined SDL2
+
+int sdk_clipboard_set(const char * s){
+  if (!s) return 0;
+  set_internal(s);
+  return SDL_SetClipboardText(s)==0;
+}
+
+const char * sdk_clipboard_get(void){
+  if (!SDL_HasClipboardText()) return clip_internal;
+  char * s=SDL_GetClipboardText();
+  if (!s) return clip_internal;
+  free(clip_buf);
+  clip_buf=strdup(s);
+  SDL_free(s);
+  return clip_buf;
+}
+
+#elif defined TARGET_ARM
+
+int sdk_clipboard_set(const char * s){
+  if (!s) return 0;
+  set_internal(s);
+  return 1;
+}
+
+const char * sdk_clipboard_get(void){
+  return clip_internal;
+}
+
+#else // host with SDL 1.2: external tools
+
+static int run_cmd_write(const char * cmd,const char * s){
+  FILE * f=popen(cmd,"w");
+  if (!f) return 0;
+  fwrite(s,1,strlen(s),f);
+  return pclose(f)==0;
+}
+
+static char * run_cmd_read(const char * cmd){
+  FILE * f=popen(cmd,"r");
+  if (!f) return 0;
+  size_t n=0,cap=1024;
+  char * res=malloc(cap);
+  for (;res;){
+    if (n+512>cap){
+      cap*=2;
+      char * r=realloc(res,cap);
+      if (!r){ free(res); res=0; break; }
+      res=r;
+    }
+    size_t m=fread(res+n,1,cap-n-1,f);
+    if (m==0) break;
+    n+=m;
+  }
+  int status=pclose(f);
+  if (res) res[n]=0;
+  if (status!=0 || !res || n==0){
+    free(res);
+    return 0;
+  }
+  return res;
+}
+
+int sdk_clipboard_set(const char * s){
+  if (!s) return 0;
+  set_internal(s);
+#ifdef __APPLE__
+  return run_cmd_write("pbcopy",s);
+#else
+  if (getenv("WAYLAND_DISPLAY") && run_cmd_write("wl-copy 2>/dev/null",s)) return 1;
+  if (run_cmd_write("xclip -selection clipboard -i 2>/dev/null",s)) return 1;
+  if (run_cmd_write("xsel -b -i 2>/dev/null",s)) return 1;
+  if (getenv("WSL_DISTRO_NAME") && run_cmd_write("clip.exe 2>/dev/null",s)) return 1;
+  fprintf(stderr,"sdk_clipboard_set: install xclip, xsel or wl-clipboard\n");
+  return 0;
+#endif
+}
+
+const char * sdk_clipboard_get(void){
+  char * r=0;
+#ifdef __APPLE__
+  r=run_cmd_read("pbpaste");
+#else
+  if (!r && getenv("WAYLAND_DISPLAY")) r=run_cmd_read("wl-paste -n 2>/dev/null");
+  if (!r) r=run_cmd_read("xclip -selection clipboard -o 2>/dev/null");
+  if (!r) r=run_cmd_read("xsel -b -o 2>/dev/null");
+  if (!r && getenv("WSL_DISTRO_NAME")) r=run_cmd_read("powershell.exe -NoProfile -Command Get-Clipboard 2>/dev/null");
+#endif
+  if (!r) return clip_internal;
+  free(clip_buf);
+  clip_buf=r;
+  return clip_buf;
+}
+#endif
+
+/* ===== Paste queue: chars returned one by one by getkey ===== */
+static char * paste_q=0;
+static int paste_pos=0;
+
+int sdk_paste_pending(void){
+  return paste_q?strlen(paste_q+paste_pos):0;
+}
+
+void sdk_paste_clear(void){
+  free(paste_q);
+  paste_q=0;
+  paste_pos=0;
+}
+
+// returns a key for getkey or 0
+static int sdk_paste_text(const char * s);
+static int paste_next();
+#ifdef __EMSCRIPTEN__
+// the texts sent to the calculator by the page: window.khicasInject(text) (e.g. the PDF reader
+// beside it); typed like a paste (the app's paste handler, or the chars one by one)
+EM_JS(int, sdk_js_inject_get, (char * buf,int cap), {
+  var q=window.khicasInjectQueue;
+  if (!q || !q.length) return 0;
+  var b=new TextEncoder().encode(q[0]);
+  if (b.length+1>cap) { q.shift(); return 0; }
+  q.shift();
+  HEAPU8.set(b,buf);
+  HEAPU8[buf+b.length]=0;
+  return b.length;
+});
+// a finger held on the canvas: no menu, no selection, no gesture of the browser (Firefox for
+// Android: a long press opens its context menu and cancels the touch: touchcancel, that SDL 1.2
+// does not read; the release lost, a key held for ever and the next touches ignored); a
+// touchcancel given to SDL as a touchend
+EM_JS(void, sdk_js_touch_fix, (), {
+  var c=Module.canvas || document.getElementById('canvas');
+  if (!c || c.khicasTouchFix) return;
+  c.khicasTouchFix=1;
+  c.style.touchAction='none';
+  c.style.webkitTouchCallout='none';
+  c.style.userSelect='none';
+  c.style.webkitUserSelect='none';
+  c.addEventListener('contextmenu',function(e){ e.preventDefault(); },true);
+  c.addEventListener('touchcancel',function(e){
+    var ev=new Event('touchend',{ cancelable:true });
+    ev.changedTouches=e.changedTouches;
+    ev.touches=e.touches;
+    c.dispatchEvent(ev);
+  },true);
+});
+EM_JS(void, sdk_js_inject_init, (), {
+  if (!window.khicasInject)
+    window.khicasInject=function(t){ (window.khicasInjectQueue=window.khicasInjectQueue||[]).push(String(t)); };
+});
+// a key for getkey, or 0
+static int sdk_inject_next(){
+  static int init=0;
+  if (!init){ init=1; sdk_js_inject_init(); }
+  static char buf[32768];
+  if (sdk_js_inject_get(buf,sizeof(buf))<=0) return 0;
+  int k;
+  if (sdk_program_handler && strchr(buf,'\n')){ // several lines: a program
+    k=sdk_program_handler(buf);
+    if (k>1) return k;
+  }
+  k=sdk_paste_text(buf);
+  if (k) return k;
+  k=paste_next();
+  return k>0?k:0;
+}
+#endif
+
+static int sdk_paste_text(const char * s){
+  if (!s || !*s) return 0;
+  if (sdk_paste_handler){
+    int r=sdk_paste_handler(s);
+    if (r) return r>1?r:0;
+  }
+  sdk_paste_clear();
+  paste_q=malloc(strlen(s)+1);
+  if (!paste_q) return 0;
+  int n=0;
+  for (;*s;++s){
+    unsigned char c=*s;
+    if (c=='\t') c=' ';
+    if (c=='\n' || (c>=32 && c<127)) // ASCII only, \r skipped
+      paste_q[n++]=c;
+  }
+  paste_q[n]=0;
+  if (!n) sdk_paste_clear();
+  return 0;
+}
+
+static int paste_next(){
+  if (!paste_q) return -1;
+  int c=(unsigned char)paste_q[paste_pos++];
+  if (!paste_q[paste_pos]) sdk_paste_clear();
+  return c?c:-1;
+}
+
+// returns a key for getkey or 0
+static int sdk_paste_action(){
+  const char * s=sdk_clipboard_get();
+  printf("paste: %d bytes\n",s?(int)strlen(s):0);
+  return sdk_paste_text(s);
+}
+
+/* ===== Keyboard layout menu (Kbd key) ===== */
+static void sdk_sleep(int ms){
+#ifdef __EMSCRIPTEN__
+  emscripten_sleep(ms);
+#else
+  SDL_Delay(ms);
+#endif
+}
+
+// order of the layouts in the menu, then hide/show the keyboard
+static const int layout_menu_order[KBD_NLAYOUTS]={KBD_HPPRIME,KBD_NUMWORKS,KBD_CASIO,KBD_GRAPH90,KBD_TI84,KBD_TI83};
+#ifdef TARGET_ARM
+#define LAYOUT_MENU_N (KBD_NLAYOUTS+2)
+#else
+#define LAYOUT_MENU_N (KBD_NLAYOUTS+4)
+#endif
+#define LAYOUT_MENU_HIDE (-2) // (not on the calculator: the row of the SDK keys only)
+#define LAYOUT_MENU_INSTALL (-3)
+#define LAYOUT_MENU_HW (-4)
+#define LAYOUT_MENU_AZERTY (-5)
+// the value of item i of the menu: a layout, hide/show, [handwriting,] install
+static int layout_menu_item(int i){
+  if (i<KBD_NLAYOUTS) return layout_menu_order[i];
+  if (i==KBD_NLAYOUTS) return LAYOUT_MENU_HIDE;
+  if (i==LAYOUT_MENU_N-1) return LAYOUT_MENU_INSTALL;
+  return i==KBD_NLAYOUTS+1?LAYOUT_MENU_HW:LAYOUT_MENU_AZERTY;
+}
+static int sdk_french(); // below
+
+// "Install on calculator": the KhiCAS installation page for the current layout
+static const char * install_url(int fr){
+  switch (kbd_layout){
+  case KBD_NUMWORKS:
+    return "https://www-fourier.univ-grenoble-alpes.fr/~parisse/numworks/nws.html";
+  case KBD_CASIO: case KBD_GRAPH90:
+    return fr?"https://www-fourier.univ-grenoble-alpes.fr/~parisse/casio/khicasio.html":"https://www-fourier.univ-grenoble-alpes.fr/~parisse/casio/khicasioen.html";
+  case KBD_TI84:
+    return "https://www-fourier.univ-grenoble-alpes.fr/~parisse/ti/webinst/index.en.html";
+  case KBD_TI83:
+    return "https://www-fourier.univ-grenoble-alpes.fr/~parisse/ti/webinst/index.html";
+  }
+  return fr?"https://www-fourier.univ-grenoble-alpes.fr/~parisse/hpg1/index_fr.html":"https://www-fourier.univ-grenoble-alpes.fr/~parisse/hpg1/index_en.html";
+}
+
+#ifdef __EMSCRIPTEN__
+// a new tab; if the browser blocks it, a link to click
+EM_JS(void, sdk_js_open_url, (const char * url_, const char * label_), {
+  var url=new TextDecoder().decode(HEAPU8.subarray(url_,HEAPU8.indexOf(0,url_)));
+  var label=new TextDecoder().decode(HEAPU8.subarray(label_,HEAPU8.indexOf(0,label_)));
+  var w=null;
+  try { w=window.open(url,"_blank"); } catch(e) { w=null; }
+  if (w) return;
+  var ov=document.createElement("div");
+  ov.style.cssText="position:fixed;left:0;top:0;width:100%;height:100%;background:rgba(0,0,0,0.6);z-index:1000;display:flex;align-items:center;justify-content:center";
+  var box=document.createElement("div");
+  box.style.cssText="background:#fff;padding:12px;border-radius:6px;max-width:90%;font-family:sans-serif;text-align:center";
+  var a=document.createElement("a");
+  a.href=url; a.target="_blank"; a.textContent=label||url;
+  var b=document.createElement("button");
+  b.textContent=(navigator.language||"fr").toLowerCase().indexOf("fr")===0?"Fermer":"Close";
+  b.style.cssText="display:block;margin:10px auto 0";
+  box.appendChild(a); box.appendChild(b); ov.appendChild(box);
+  ["keydown","keyup","keypress","mousedown","mouseup","mousemove","touchstart","touchend","touchmove"].forEach(function(t){
+    ov.addEventListener(t,function(e){ e.stopPropagation(); },false);
+  });
+  function close(){ if (ov.parentNode) document.body.removeChild(ov); }
+  a.onclick=function(){ setTimeout(close,100); };
+  b.onclick=close;
+  document.body.appendChild(ov);
+});
+#endif
+
+// url opened in the browser (a new tab on the web, the browser of the PC for the native app); label:
+// the text of the link shown if the browser blocks the tab (web); 0 if it cannot be (the calculator)
+int sdk_open_url(const char * url,const char * label){
+  printf("open %s\n",url);
+#ifdef __EMSCRIPTEN__
+  sdk_js_open_url(url,label?label:"");
+  return 1;
+#elif !defined TARGET_ARM
+  (void)label;
+  char cmd[1024];
+#ifdef _WIN32
+  snprintf(cmd,sizeof(cmd),"start \"\" \"%s\"",url);
+#elif defined __APPLE__
+  snprintf(cmd,sizeof(cmd),"open '%s' >/dev/null 2>&1 &",url);
+#else
+  if (getenv("WSL_DISTRO_NAME"))
+    snprintf(cmd,sizeof(cmd),"(wslview '%s' || cmd.exe /c start '' '%s') >/dev/null 2>&1 &",url,url);
+  else
+    snprintf(cmd,sizeof(cmd),"xdg-open '%s' >/dev/null 2>&1 &",url);
+#endif
+  if (system(cmd)!=0){
+    printf("could not open the browser\n");
+    return 0;
+  }
+  return 1;
+#else
+  (void)url; (void)label;
+  return 0;
+#endif
+}
+
+static void sdk_open_install_url(){
+  const int fr=sdk_french();
+  sdk_open_url(install_url(fr),fr?"Installer KhiCAS sur la calculatrice":"Install KhiCAS on the calculator");
+}
+
+int (*sdk_lang_handler)(void)=0;
+
+static int sdk_french(){
+  if (sdk_lang_handler)
+    return sdk_lang_handler()==1;
+  const char * l=getenv("LANG");
+  return l && l[0]=='f' && l[1]=='r';
+}
+
+static void draw_layout_menu(int x0,int y0,int w,int ih,int fs,int sel){
+  const int fr=sdk_french();
+  const int n=LAYOUT_MENU_N;
+  const int h=(n+1)*ih+4;
+  os_fill_rect_nock(x0-2,y0-2,w+4,h+4,SDK_BLACK);
+  os_fill_rect_nock(x0,y0,w,h,SDK_WHITE);
+  os_fill_rect_nock(x0,y0,w,ih,0x39E7);
+  offset_draw_string(0,0,x0+6,y0+(ih-fs)/2,fr?"Clavier (Esc: annuler)":"Keyboard (Esc: cancel)",SDK_WHITE,0x39E7,fs);
+  for (int i=0;i<n;++i){
+    int y=y0+(i+1)*ih+2;
+    int bg=i==sel?0x02D9:SDK_WHITE,fg=i==sel?SDK_WHITE:SDK_BLACK;
+    os_fill_rect_nock(x0+2,y,w-4,ih,bg);
+    char buf[48];
+    if (i<KBD_NLAYOUTS){
+      int l=layout_menu_order[i];
+      const char * name=sdk_keyboard_layout_name(l);
+      if (fr && l==KBD_CASIO) name="Casio fx-CG50 (noir)";
+      if (fr && l==KBD_GRAPH90) name="Casio Graph 90+E (blanc)";
+      snprintf(buf,sizeof(buf),"%c %s",l==kbd_layout && !kbd_hidden && !kbd_azerty?'*':' ',name); // (*: the keyboard shown)
+    }
+    else if (i==KBD_NLAYOUTS){
+#ifdef TARGET_ARM
+      snprintf(buf,sizeof(buf),"  %s",fr?(kbd_hidden?"Afficher le clavier":"Masquer le clavier"):(kbd_hidden?"Show virtual keyboard":"Hide virtual keyboard"));
+#else // the keyboard hidden, no handwriting band: the row of the SDK keys only
+      snprintf(buf,sizeof(buf),"%c %s",kbd_hidden && !sdk_handwriting()?'*':' ',fr?"Ligne du bas seulement":"Bottom row only");
+#endif
+    }
+    else if (layout_menu_item(i)==LAYOUT_MENU_HW)
+      snprintf(buf,sizeof(buf),"%c %s",sdk_handwriting() && kbd_hidden?'*':' ',fr?"Ecriture manuscrite":"Handwriting");
+    else if (layout_menu_item(i)==LAYOUT_MENU_AZERTY)
+      snprintf(buf,sizeof(buf),"%c %s",kbd_azerty && !kbd_hidden?'*':' ',fr?"Clavier AZERTY":"AZERTY keyboard");
+    else
+      snprintf(buf,sizeof(buf),"  %s",fr?"Installer sur calculatrice":"Install on calculator");
+    offset_draw_string(0,0,x0+4,y+(ih-fs)/2,buf,fg,bg,fs);
+  }
+  sync_screen();
+}
+
+// copy of the screen rows [y,y+h) (the menu may be drawn over the app screen)
+static unsigned * save_rows(int y,int h){
+  unsigned * res=(unsigned *)malloc(h*LCD_WIDTH_PX*sizeof(unsigned));
+  if (!res) return 0;
+  unsigned * pixels=(unsigned *)buffer->pixels;
+  const int stride=buffer->pitch/4;
+  for (int j=0;j<h;++j)
+    memcpy(res+j*LCD_WIDTH_PX,pixels+(y+j)*stride,LCD_WIDTH_PX*sizeof(unsigned));
+  return res;
+}
+
+static void restore_rows(unsigned * saved,int y,int h){
+  if (!saved) return;
+  unsigned * pixels=(unsigned *)buffer->pixels;
+  const int stride=buffer->pitch/4;
+  for (int j=0;j<h;++j)
+    memcpy(pixels+(y+j)*stride,saved+j*LCD_WIDTH_PX,LCD_WIDTH_PX*sizeof(unsigned));
+  free(saved);
+}
+
+// modal menu, returns the chosen layout, LAYOUT_MENU_HIDE or -1 (cancel)
+static int sdk_layout_menu_(int x0,int y0,int w,int h,int ih,int fs){
+  const int n=LAYOUT_MENU_N;
+  int sel=0;
+  for (int i=0;i<KBD_NLAYOUTS;++i){
+    if (layout_menu_order[i]==kbd_layout)
+      sel=i;
+  }
+  draw_layout_menu(x0,y0,w,ih,fs,sel);
+  for (;;){
+    SDL_Event ev;
+    int redraw=0;
+    while (SDL_PollEvent(&ev)){
+      if (ev.type==SDL_QUIT){
+        SDL_PushEvent(&ev); // for getkey
+        return -1;
+      }
+      if (ev.type==SDL_MOUSEMOTION || ev.type==SDL_MOUSEBUTTONUP){
+        int x=(ev.type==SDL_MOUSEMOTION?ev.motion.x:ev.button.x)/sdl_scale;
+        int y=(ev.type==SDL_MOUSEMOTION?ev.motion.y:ev.button.y)/sdl_scale;
+        int i=(y-y0-2)/ih-1;
+        int inside=x>=x0 && x<x0+w && y>=y0+ih+2 && i>=0 && i<n;
+        if (ev.type==SDL_MOUSEBUTTONUP){
+          if (inside)
+            return layout_menu_item(i);
+          if (x<x0 || x>=x0+w || y<y0 || y>=y0+h)
+            return -1; // click outside the menu
+        }
+        else if (inside && i!=sel){
+          sel=i;
+          redraw=1;
+        }
+      }
+      if (ev.type==SDL_KEYDOWN){
+        int k=ev.key.keysym.sym;
+        if (k==SDLK_UP){
+          sel=(sel+n-1)%n;
+          redraw=1;
+        }
+        else if (k==SDLK_DOWN){
+          sel=(sel+1)%n;
+          redraw=1;
+        }
+        else if (k==SDLK_RETURN || k==SDLK_KP_ENTER)
+          return layout_menu_item(sel);
+        else if (k==SDLK_ESCAPE || k==SDLK_BACKSPACE)
+          return -1;
+      }
+    }
+    if (redraw)
+      draw_layout_menu(x0,y0,w,ih,fs,sel);
+    sdk_sleep(20);
+  }
+}
+
+static int sdk_layout_menu(){
+  const int n=LAYOUT_MENU_N;
+  const int ih=compact_keyboard?20:28,fs=compact_keyboard?14:16;
+  const int w=compact_keyboard?220:250,h=(n+1)*ih+4;
+  const int total=win_h();
+  // centered over the keyboard, or at the bottom of the screen if the keyboard is hidden
+  int y0=kbd_hidden?LCD_HEIGHT_PX-h-4:LCD_HEIGHT_PX+(kbd_area_h()-h)/2;
+  if (y0+h+2>total) y0=total-h-2; // a smaller keyboard (Casio, split): in the window
+  if (y0<2) y0=2;
+  const int x0=(LCD_WIDTH_PX-w)/2;
+  const int sy=y0-2,sh=h+4<total-sy?h+4:total-sy;
+  unsigned * saved=save_rows(sy,sh);
+  int res=sdk_layout_menu_(x0,y0,w,h,ih,fs);
+  restore_rows(saved,sy,sh);
+  sync_screen();
+  return res;
+}
+
+// first start of the simulator: choice of the keyboard (default TI-84, Numworks in French),
+// then how to change it later
+static void sdk_first_run(){
+  kbd_first_run=0;
+  kbd_layout=sdk_french()?KBD_NUMWORKS:KBD_TI84;
+  kbd_lcd_update();
+  os_fill_rect_nock(0,0,LCD_WIDTH_PX,LCD_HEIGHT_PX,SDK_WHITE);
+  draw_g2_keyboard(buffer);
+  sync_screen();
+  int l=sdk_layout_menu();
+  if (l>=0 && l<KBD_NLAYOUTS){
+    kbd_layout=l;
+    kbd_lcd_update();
+  }
+  kbd_layout_save();
+  if (l==LAYOUT_MENU_INSTALL)
+    sdk_open_install_url();
+  if (l==LAYOUT_MENU_HIDE || l==LAYOUT_MENU_HW){
+    kbd_layout=sdk_french()?KBD_NUMWORKS:KBD_TI84;
+    kbd_lcd_update();
+    if (l==LAYOUT_MENU_HW) sdk_set_handwriting(1);
+    else {
+#ifndef TARGET_ARM
+      hw_on=0; // the row of the SDK keys only
+#endif
+      sdk_set_keyboard_hidden(1);
+    }
+  }
+  else if (l==LAYOUT_MENU_AZERTY){
+    kbd_layout=sdk_french()?KBD_NUMWORKS:KBD_TI84;
+    sdk_set_keyboard_azerty(1);
+  }
+  else {
+    draw_g2_keyboard(buffer);
+    sync_screen();
+  }
+  // the message, over the screen
+  const int fr=sdk_french();
+  const char * msg[4]={fr?"Pour changer de clavier plus tard,":"To change the keyboard later,",
+                       fr?"cliquez sur Shift puis sur Kbd":"click Shift, then Kbd",
+                       fr?"(en bas a droite).":"(at the bottom right).",
+                       fr?"(touche ou clic pour continuer)":"(press a key or click)"};
+  const int w=300,h=4*20+12,x0=(LCD_WIDTH_PX-w)/2,y0=(VIR_LCD_PIX_H-h)/2;
+  os_fill_rect_nock(x0-2,y0-2,w+4,h+4,SDK_BLACK);
+  os_fill_rect_nock(x0,y0,w,h,SDK_WHITE);
+  for (int i=0;i<4;++i)
+    offset_draw_string(0,0,x0+(w-7*(int)strlen(msg[i]))/2,y0+6+20*i,msg[i],i==3?0x7BEF:SDK_BLACK,SDK_WHITE,14);
+  sync_screen();
+  for (;;){
+    SDL_Event ev;
+    int done=0;
+    while (SDL_PollEvent(&ev)){
+      if (ev.type==SDL_QUIT){
+        SDL_PushEvent(&ev);
+        done=1;
+      }
+      if (ev.type==SDL_KEYDOWN || ev.type==SDL_MOUSEBUTTONUP)
+        done=1;
+    }
+    if (done)
+      break;
+    sdk_sleep(20);
+  }
+  os_fill_rect_nock(x0-2,y0-2,w+4,h+4,SDK_WHITE);
+  sync_screen();
+}
+
+// returns a key for getkey or 0
+static int sdk_layout_action(){
+  int l=sdk_layout_menu();
+  if (l==LAYOUT_MENU_INSTALL){
+    sdk_open_install_url();
+    return 0;
+  }
+  if (l==LAYOUT_MENU_HIDE){
+#ifndef TARGET_ARM
+    // the row of the SDK keys only: the keyboard hidden, no handwriting band (as a calculator
+    // without keyboard: the Kbd key shows it, handwriting, the alphabetic keyboard)
+    kbd_rowonly=1;
+    if (kbd_azerty) kbd_azerty=0;
+    if (kbd_hidden){
+      kbd_layout_save();
+      if (hw_on) sdk_set_handwriting(0);
+      return KEY_CTRL_NOP;
+    }
+    if (hw_on){
+      hw_on=0;
+      hw_ink_clear(&hw_cur);
+      hw_pen=hw_pend=hw_ncand=0;
+    }
+    sdk_set_keyboard_hidden(1);
+#else
+    sdk_set_keyboard_hidden(!kbd_hidden);
+#endif
+    return KEY_CTRL_NOP; // the app should redraw its screen (LCD_HEIGHT_PX changed)
+  }
+  if (l==LAYOUT_MENU_AZERTY){ // the alphabetic keyboard, shown
+    if (kbd_hidden){
+      kbd_azerty=1; // (saved by sdk_set_keyboard_hidden)
+      sdk_set_keyboard_hidden(0);
+    }
+    else
+      sdk_set_keyboard_azerty(1);
+    return KEY_CTRL_NOP;
+  }
+  if (l==LAYOUT_MENU_HW){ // on (the keyboard hidden), or off if it is shown
+    sdk_set_handwriting(!(sdk_handwriting() && kbd_hidden));
+    return KEY_CTRL_NOP;
+  }
+  int changed=l>=0 && (l!=kbd_layout || kbd_azerty);
+  if (l>=0 && (kbd_azerty || kbd_rowonly)){ // a calculator's keyboard chosen: in place of the alphabetic one, of the bottom row only
+    changed=1;
+    kbd_azerty=0;
+    kbd_rowonly=0;
+  }
+  if (changed)
+    sdk_set_keyboard_layout(l);
+  if (l>=0 && kbd_hidden){ // a layout chosen: the keyboard is shown
+    sdk_set_keyboard_hidden(0);
+    return KEY_CTRL_NOP;
+  }
+  return changed?KEY_CTRL_NOP:0; // the app redraws its screen (menu line of the layout)
+}
+
+// returns a key for getkey, or 0
+static int sdk_copy_action(){
+  copy_key_pending=1;
+  if (!sdk_copy_handler)
+    return KEY_CTRL_CLIP; // the app should call sdk_clipboard_set
+  const char * s=sdk_copy_handler();
+  if (s && *s){
+    int ok=sdk_clipboard_set(s);
+    printf("copy: %d bytes %s\n",(int)strlen(s),ok?"":"(failed)");
+  }
+  copy_key_pending=0;
+  return 0;
+}
+
+// the link of the session shared: the share menu (web), or the clipboard
+#ifdef __EMSCRIPTEN__
+EM_JS(int, sdk_js_share, (const char * title,const char * url), {
+  var t=UTF8ToString(title),u=UTF8ToString(url);
+  if (navigator.share){ navigator.share({title:t,url:u}).catch(function(e){}); return 1; }
+  if (navigator.clipboard){ navigator.clipboard.writeText(u); return 2; }
+  return 0;
+});
+#endif
+int sdk_share_url(const char * title,const char * url){
+#ifdef __EMSCRIPTEN__
+  const int r=sdk_js_share(title,url);
+  if (r==2) sdk_key_message(VK_PNG,"copied");
+  return r!=0;
+#else
+  const int r=sdk_clipboard_set(url);
+  sdk_key_message(VK_PNG,r?"copied":"failed");
+  return r;
+#endif
+}
+
+static void sdk_png_action(){
+  static int capture=0;
+  ++capture;
+  char filename[128];
+  sprintf(filename,"pic%03d.png",capture);
+  save_screen_png(buffer,filename);
+  printf("%s saved\n",filename);
+  sprintf(filename,"pic%03d",capture);
+  sdk_key_message(VK_PHOTO,filename);
+}
+
+// the Photo key: in a browser, the camera (or an image), then the reader of ocr/ocr.html over the
+// calculator, closed by window.khicasOcrClose (or the page's own window.khicasPhoto, khicas_pdf.html:
+// in its left pane); a formula
+// chosen there is typed (window.khicasInjectQueue, read by getkey). Closed, the reader is only hidden:
+// the Photo key shows it again with its photo (its own buttons take a new photo or an image)
+void (*sdk_photo_handler)(void)=0;
+int sdk_file_pending=0; // (web) a file opened by the page: sdk_file_dialog gives its name
+#ifdef __EMSCRIPTEN__
+// (no backslash in EM_JS: lost in its text)
+// the files opened in a browser (the Photo key, file in the views of KhiCAS): window.khicasOpenFile(f)
+// an image: its formulas read by ocr/ocr.html over the calculator; a PDF: by pdfmath/web/index.html
+// over it (?over); a LaTeX file (.tex): written in the file system of the calculator, its name in
+// window.khicasOpenQueue (sdk_open_next: KEY_PHOTO_OCR, sdk_file_dialog gives it). The reader over
+// the calculator closed by window.khicasOcrClose is only hidden: the Photo key shows it again
+// (the LaTeX file read last: its view again); the page's own window.khicasPhoto (khicas_pdf.html:
+// in its left pane) instead. A formula chosen there is typed (window.khicasInjectQueue, getkey)
+EM_JS(void, sdk_js_photo_init, (), {
+  if (!window.khicasInject) window.khicasInject=function(t){ (window.khicasInjectQueue=window.khicasInjectQueue||[]).push(String(t)); };
+  if (window.khicasOpenFile) return;
+  var ids=['khicas_ocr','khicas_pdfov'];
+  var shown=function(){ for (var k=0;k<ids.length;++k){ var e=document.getElementById(ids[k]); if (e && e.style.display!=='none') return e; } return null; };
+  var focus=function(){ var c=document.getElementById('canvas'); if (c) c.focus(); };
+  // the reader shown: a history entry, the back key of a phone closes it (after a confirmation if
+  // it has a photo) instead of leaving the calculator
+  window.khicasOcrShow=function(ov){
+    for (var k=0;k<ids.length;++k){ var e=document.getElementById(ids[k]); if (e && e!==ov) e.style.display='none'; }
+    ov.style.display='flex';
+    if (!(history.state && history.state.khicas==='ocr')) history.pushState({ khicas:'ocr' },'');
+  };
+  window.addEventListener('popstate',function(e){
+    var ov=shown();
+    if (!ov || (e.state && e.state.khicas==='ocr')) return;
+    var fr=ov.querySelector('iframe'),w=fr && fr.contentWindow;
+    var fren=(navigator.language||'fr').toLowerCase().indexOf('fr')===0;
+    if (w && w.ocrHasPhoto && w.ocrHasPhoto() && !confirm(fren?"Quitter l'analyse de la photo ? (la touche Import la rouvre)":'Leave the photo analysis? (the Import key opens it again)')){
+      history.pushState({ khicas:'ocr' },'');
+      return;
+    }
+    ov.style.display='none';
+    focus();
+  });
+  window.khicasOcrClose=function(){
+    var ov=shown();
+    if (ov) ov.style.display='none';
+    if (history.state && history.state.khicas==='ocr') history.back(); // its history entry
+    focus();
+  };
+  var overlay=function(id,src,load){
+    var ov=document.getElementById(id);
+    if (ov) ov.remove();
+    ov=document.createElement('div');
+    ov.id=id;
+    ov.style.cssText='position:fixed;left:0;top:0;width:100%;height:100%;z-index:1000;background:#fff;display:flex;flex-direction:column';
+    var fr=document.createElement('iframe');
+    fr.setAttribute('allow','web-share; clipboard-write'); // the share menu (send the photo) in the frame
+    fr.style.cssText='flex:1;border:0;width:100%';
+    fr.src=src;
+    fr.onload=function(){ load(fr.contentWindow); };
+    ov.appendChild(fr);
+    document.body.appendChild(ov);
+    window.khicasOcrShow(ov);
+  };
+  var queue=function(s){ (window.khicasOpenQueue=window.khicasOpenQueue||[]).push(s); };
+  // the PDF of the site (the directories of window.khicasPdfRoots, by default the one above the
+  // page, as in khicas_pdf.html): the reader over the calculator, its Site button
+  if (!window.khicasPdfRoots) window.khicasPdfRoots=['../'];
+  var pdfsrc=function(){
+    var s=window.khicasPdfPage||'pdfmath/web/index.html?over';
+    window.khicasPdfRoots.forEach(function(d){ s+='&dir='+encodeURIComponent(new URL(d,location.href).href); });
+    return s;
+  };
+  if (!window.khicasOpenSite) window.khicasOpenSite=function(){
+    if (window.khicasLastKind==='tex') queue(String.fromCharCode(27)); // (the view of the LaTeX file left first)
+    window.khicasLastKind='pdf';
+    var ov=document.getElementById('khicas_pdfov'),fr=ov && ov.querySelector('iframe'),w=fr && fr.contentWindow;
+    if (w && w.pdfBrowse){ window.khicasOcrShow(ov); w.pdfBrowse(); return; }
+    overlay('khicas_pdfov',pdfsrc(),function(){});
+  };
+  // the Photo key, no reader opened yet: a photo or a file (the chooser of the browser: the camera,
+  // the files), or a PDF of the site
+  window.khicasPhotoMenu=function(){
+    var fren=(navigator.language||'fr').toLowerCase().indexOf('fr')===0;
+    var old=document.getElementById('khicas_photomenu');
+    if (old) old.remove();
+    var m=document.createElement('div');
+    m.id='khicas_photomenu';
+    m.style.cssText='position:fixed;left:0;top:0;width:100%;height:100%;z-index:1001;background:rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center';
+    var box=document.createElement('div');
+    box.style.cssText='background:#fff;padding:12px;border-radius:8px;display:flex;flex-direction:column;gap:8px;font:16px sans-serif;min-width:220px';
+    var item=function(html,f){
+      var b=document.createElement('button');
+      b.innerHTML=html;
+      b.style.cssText='padding:10px;font-size:16px;text-align:left';
+      b.onclick=function(e){ e.stopPropagation(); m.remove(); f(); };
+      box.appendChild(b);
+    };
+    item('&#128247; '+(fren?'Photo ou fichier...':'Photo or file...'),function(){ window.khicasChooseFile(); });
+    item('&#128196; '+(fren?'PDF du site...':'PDF of the site...'),function(){ window.khicasOpenSite(); });
+    item(fren?'Annuler':'Cancel',focus);
+    m.onclick=function(){ m.remove(); focus(); };
+    m.appendChild(box);
+    document.body.appendChild(m);
+  };
+  window.khicasOpenFile=function(f){
+    if (!f) return;
+    var n=(f.name||'').toLowerCase();
+    var fren=(navigator.language||'fr').toLowerCase().indexOf('fr')===0;
+    if ((n.endsWith('.tex') || n.endsWith('.latex') || n.endsWith('.ltx'))){
+      f.arrayBuffer().then(function(b){
+        var name='/'+(f.name||'file.tex').replace(/[^A-Za-z0-9._-]/g,'_');
+        try { FS.writeFile(name,new Uint8Array(b)); }
+        catch (e){ alert((fren?'Fichier illisible : ':'Unreadable file: ')+e); return; }
+        var ov=shown();
+        if (ov) window.khicasOcrClose();
+        window.khicasLastKind='tex';
+        queue(name);
+        focus();
+      });
+      return;
+    }
+    if (window.khicasLastKind==='tex') queue('\x1b'); // (the view of the LaTeX file left first)
+    if (n.endsWith('.pdf') || f.type==='application/pdf'){
+      window.khicasLastKind='pdf';
+      window.khicasPendingFile=f; // (taken by the page when it is ready, or at its load)
+      overlay('khicas_pdfov',pdfsrc()+'&file',function(w){ var g=window.khicasPendingFile; if (g && w.pdfLoadFile){ window.khicasPendingFile=null; w.pdfLoadFile(g); } });
+      return;
+    }
+    window.khicasLastKind='img';
+    overlay('khicas_ocr',window.khicasOcrPage||'ocr/ocr.html',function(w){ if (w.ocrLoadFile) w.ocrLoadFile(f); });
+  };
+  window.khicasChooseFile=function(){
+    var inp=document.createElement('input');
+    inp.type='file';
+    inp.accept='image/*,.pdf,application/pdf,.tex,.latex,.ltx,text/x-tex';
+    inp.onchange=function(){ window.khicasOpenFile(inp.files[0]); };
+    inp.click();
+  };
+});
+EM_JS(void, sdk_js_photo, (), {
+  if (window.khicasPhoto){ window.khicasPhoto(); return; }
+  var k=window.khicasLastKind;
+  if (k==='tex'){ (window.khicasOpenQueue=window.khicasOpenQueue||[]).push(''); return; } // its view again
+  var ov=document.getElementById(k==='pdf'?'khicas_pdfov':'khicas_ocr');
+  if (ov){ window.khicasOcrShow(ov); return; }
+  window.khicasPhotoMenu();
+});
+EM_JS(void, sdk_js_choose_file, (), {
+  window.khicasChooseFile();
+});
+// the next file opened by the page: its name (empty: the one read last), -1 if none
+EM_JS(int, sdk_js_open_get, (char * buf,int cap), {
+  var q=window.khicasOpenQueue;
+  if (!q || !q.length) return -1;
+  var b=new TextEncoder().encode(q.shift());
+  if (b.length+1>cap) return -1;
+  HEAPU8.set(b,buf);
+  HEAPU8[buf+b.length]=0;
+  return b.length;
+});
+static char sdk_open_name[256];
+// a key for getkey: KEY_PHOTO_OCR (a file opened, sdk_file_pending; or the one read last), Esc, or 0
+static int sdk_open_next(){
+  char buf[256];
+  const int n=sdk_js_open_get(buf,sizeof(buf));
+  if (n<0) return 0;
+  if (n==1 && buf[0]==27) return KEY_CTRL_EXIT;
+  if (n>0){ strcpy(sdk_open_name,buf); sdk_file_pending=1; }
+  return KEY_PHOTO_OCR;
+}
+// sdk_file_dialog: the file opened by the page; none: the browser's chooser opened, "" (the file
+// comes later, sdk_open_next)
+static const char * sdk_wasm_file_dialog(const char * title){
+  (void)title;
+  if (sdk_file_pending){ sdk_file_pending=0; return sdk_open_name; }
+  sdk_js_photo_init();
+  sdk_js_choose_file();
+  return "";
+}
+#endif
+// the native app (main.c): getkey returns sdk_photo_key (KhiCAS: KEY_PHOTO_OCR, an image of the
+// current folder read by sdk_ocr_file); 0: sdk_photo_handler, or a message
+int sdk_photo_key=0;
+int (*sdk_ocr_images)(const char ** names,int max)=0;
+int (*sdk_ocr_dir)(const char * dir,const char ** canon,const char ** names,int max)=0;
+const char * (*sdk_ocr_file)(const char * filename)=0;
+const unsigned char * (*sdk_ocr_image)(int * w,int * h)=0;
+const char * (*sdk_ocr_rect)(int x0,int y0,int x1,int y1)=0;
+void (*sdk_ocr_turn)(void)=0;
+int (*sdk_pdf_open)(const char * filename)=0;
+const char * (*sdk_pdf_error)(void)=0;
+const char * (*sdk_pdf_page)(int p)=0;
+const char * (*sdk_pdf_rect)(int p,double x0,double y0,double x1,double y1)=0;
+#ifdef __EMSCRIPTEN__
+const char * (*sdk_file_dialog)(const char * title)=sdk_wasm_file_dialog;
+#else
+const char * (*sdk_file_dialog)(const char * title)=0;
+#endif
+#ifdef __EMSCRIPTEN__
+// the QR code of the session shown (KhiCAS: QRdisp, sdk_qr_shown): QR or Photo there scan a QR code
+// with the camera (BarcodeDetector, else jsQR.min.js loaded beside the page); a session of KhiCAS
+// (khicas.html#...) opened in this page (the current one replaced, after a confirmation), another
+// link opened in a tab, a text typed in the calculator
+int sdk_qr_shown=0;
+EM_JS(void, sdk_js_qrscan, (), {
+  var fr=(navigator.language||'fr').toLowerCase().indexOf('fr')===0;
+  var T=function(a,b){ return fr?a:b; };
+  if (!window.khicasInject) window.khicasInject=function(t){ (window.khicasInjectQueue=window.khicasInjectQueue||[]).push(String(t)); };
+  var ov=document.createElement('div');
+  ov.style.cssText='position:fixed;left:0;top:0;right:0;bottom:0;z-index:10000;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:#fff;font:16px sans-serif';
+  var msg=document.createElement('div');
+  msg.textContent=T('Visez un QR code','Aim at a QR code');
+  var video=document.createElement('video');
+  video.setAttribute('playsinline','');
+  video.muted=true;
+  video.style.cssText='max-width:96vw;max-height:70vh;background:#222';
+  var bar=document.createElement('div');
+  bar.style.cssText='display:flex;gap:10px';
+  var mk=function(t){ var b=document.createElement('button'); b.textContent=t; b.style.cssText='font-size:16px;padding:8px 14px'; bar.appendChild(b); return b; };
+  var photo=mk(T('Photo...','Photo...')),cancel=mk(T('Annuler','Cancel'));
+  ov.appendChild(msg); ov.appendChild(video); ov.appendChild(bar);
+  document.body.appendChild(ov);
+  var stream=null,over=false,canvas=document.createElement('canvas'),det=null;
+  if ('BarcodeDetector' in window){ try { det=new BarcodeDetector({ formats:['qr_code'] }); } catch(e){ det=null; } }
+  var close=function(){ over=true; if (stream) stream.getTracks().forEach(function(t){ t.stop(); }); if (ov.parentNode) ov.parentNode.removeChild(ov); };
+  var use=function(t){
+    close();
+    t=String(t).trim();
+    var h=t.indexOf('#');
+    if (/^https?:/i.test(t) && /khicas[^/]*[.]html#/i.test(t)){ // a session of KhiCAS: opened in this page
+      if (!confirm(T('Ouvrir la session du QR code ? La session courante sera remplacee.','Open the session of the QR code? The current session will be replaced.'))) return;
+      location.replace(location.href.split('#')[0]+t.slice(h));
+      location.reload();
+      return;
+    }
+    if (/^https?:/i.test(t)){ if (confirm(T('Ouvrir ','Open ')+t+' ?')) window.open(t,'_blank'); return; }
+    window.khicasInject(t); // (a text: typed in the calculator)
+  };
+  var decode=function(src,w,h){ // an image, a frame: its QR code, null if none (jsQR)
+    if (!window.jsQR || !w || !h) return null;
+    var s=Math.min(1,1024/Math.max(w,h));
+    canvas.width=Math.round(w*s); canvas.height=Math.round(h*s);
+    var c=canvas.getContext('2d',{ willReadFrequently:true });
+    c.drawImage(src,0,0,canvas.width,canvas.height);
+    var r=window.jsQR(c.getImageData(0,0,canvas.width,canvas.height).data,canvas.width,canvas.height);
+    return r?r.data:null;
+  };
+  var find=function(src,w,h,then){ // then(text or null)
+    if (det) det.detect(src).then(function(l){ then(l.length?l[0].rawValue:null); },function(){ then(decode(src,w,h)); });
+    else then(decode(src,w,h));
+  };
+  var ready=det?Promise.resolve():new Promise(function(ok){ // jsQR: loaded when needed
+    if (window.jsQR) return ok();
+    var sc=document.createElement('script');
+    sc.src='jsQR.min.js';
+    sc.onload=ok;
+    sc.onerror=function(){ msg.textContent=T('Lecteur de QR code non disponible (jsQR.min.js)','QR code reader not available (jsQR.min.js)'); ok(); };
+    document.head.appendChild(sc);
+  });
+  cancel.onclick=close;
+  photo.onclick=function(){ // a photo of the QR code (no camera in the page)
+    var inp=document.createElement('input');
+    inp.type='file'; inp.accept='image/*'; inp.setAttribute('capture','environment');
+    inp.onchange=function(){
+      var f=inp.files[0];
+      if (!f) return;
+      var im=new Image();
+      im.onload=function(){ ready.then(function(){ find(im,im.naturalWidth,im.naturalHeight,function(t){ if (t) use(t); else msg.textContent=T('Pas de QR code dans la photo','No QR code in the photo'); }); }); };
+      im.src=URL.createObjectURL(f);
+    };
+    inp.click();
+  };
+  var tick=function(){
+    if (over) return;
+    if (video.readyState>=2) find(video,video.videoWidth,video.videoHeight,function(t){ if (t && !over) use(t); else setTimeout(tick,200); });
+    else setTimeout(tick,200);
+  };
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ msg.textContent=T('Pas de camera : Photo...','No camera: Photo...'); video.style.display='none'; return; }
+  navigator.mediaDevices.getUserMedia({ video:{ facingMode:'environment' }, audio:false }).then(function(s){
+    if (over){ s.getTracks().forEach(function(t){ t.stop(); }); return; }
+    stream=s; video.srcObject=s; video.play();
+    ready.then(tick);
+  },function(){ msg.textContent=T('Camera non disponible : Photo...','Camera not available: Photo...'); video.style.display='none'; });
+});
+#endif
+static int sdk_photo_action(){ // a key for getkey, or 0
+#ifdef __EMSCRIPTEN__
+  if (sdk_qr_shown){ // the QR code of the session shown: a QR code scanned (the screen left)
+    sdk_js_qrscan();
+    return KEY_CTRL_EXIT;
+  }
+  sdk_js_photo_init();
+  sdk_js_photo();
+#else
+  if (sdk_photo_key)
+    return sdk_photo_key;
+  if (sdk_photo_handler)
+    sdk_photo_handler();
+  else
+    sdk_key_message(VK_PHOTO,"web"); // not here (yet)
+#endif
+  return 0;
+}
+
+// SDK virtual keys, returns a key for getkey or 0
+int sdk_qr_key=0;
+static int sdk_vkey_action(int keycode){
+  const int sh=prime_shift;
+  if (sh && keycode<=VK_PNG && keycode!=VK_COPY){
+    prime_shift=0; // used
+    if (buffer) draw_g2_keyboard(buffer);
+  }
+  switch (keycode){
+  case VK_PNG: // QR, shift: Share (the link of the session; the app: KEY_SESSION_SHARE)
+    if (sdk_qr_key)
+      return sh?KEY_SESSION_SHARE:sdk_qr_key;
+    sdk_png_action();
+    return 0;
+  case VK_PASTE: // Copy, shift: Paste (a key touched by mistake: nothing changed)
+    return sh?sdk_paste_action():sdk_copy_action();
+  case VK_COPY:
+    return sdk_copy_action();
+  case VK_PHOTO: // shift: PNG (a screen capture)
+    if (sh)
+      sdk_png_action();
+    else
+      return sdk_photo_action();
+    return 0;
+  case VK_UNDOPNG: // Undo, shift: PNG
+    if (!sh) return KEY_CTRL_UNDO;
+    sdk_png_action();
+    return 0;
+  case VK_ESCPHOTO: // Esc, shift: Photo
+    if (!sh) return KEY_CTRL_EXIT;
+    return sdk_photo_action();
+  case VK_QRSHARE: // QR (or a screen capture), shift: Share (the link of the session)
+    if (sh) return sdk_qr_key?KEY_SESSION_SHARE:0;
+#ifdef __EMSCRIPTEN__
+    if (sdk_qr_shown){ // the QR code of the session shown: QR again, a QR code scanned
+      sdk_js_qrscan();
+      return KEY_CTRL_EXIT;
+    }
+#endif
+    if (sdk_qr_key) return sdk_qr_key;
+    sdk_png_action();
+    return 0;
+  case VK_LAYOUT: // the calculator keyboard or handwriting; shift: the menu of the keyboards
+    if (sh)
+      return sdk_layout_action();
+#ifndef TARGET_ARM
+    // (the web app and the native one: a PC with a touch screen) 3 keyboards in turn: the calculator's, none (the row of the SDK keys, handwriting), the
+    // alphabetic one (AZERTY)
+    // ("Bottom row only" chosen: that row in place of the calculator's keyboard)
+    if (kbd_hidden && !sdk_handwriting()){ // the bottom row only: handwriting
+      sdk_set_handwriting(1);
+      return KEY_CTRL_NOP; // the app redraws its screen (LCD_HEIGHT_PX changed)
+    }
+    if (kbd_hidden){ // handwriting: the alphabetic keyboard
+      kbd_azerty=1; // (saved by sdk_set_keyboard_hidden)
+      sdk_set_keyboard_hidden(0);
+      return KEY_CTRL_NOP;
+    }
+    if (kbd_azerty){ // the alphabetic keyboard: the calculator's, or the bottom row only
+      if (kbd_rowonly){
+        kbd_azerty=0;
+        hw_on=0;
+        hw_ink_clear(&hw_cur);
+        hw_pen=hw_pend=hw_ncand=0;
+        sdk_set_keyboard_hidden(1);
+      }
+      else
+        sdk_set_keyboard_azerty(0);
+      return KEY_CTRL_NOP;
+    }
+#else
+    if (kbd_hidden && sdk_handwriting()){
+      sdk_set_keyboard_hidden(0);
+      return KEY_CTRL_NOP; // the app redraws its screen (LCD_HEIGHT_PX changed)
+    }
+#endif
+    sdk_set_handwriting(1);
+    if (!kbd_hidden) sdk_set_keyboard_hidden(1);
+    return KEY_CTRL_NOP;
+  }
+  return 0;
+}
+
+void inject_key_event(SDLKey keycode, Uint32 type) { // Uint32: SDL2's event types do not fit a byte
   if (keycode == SDLK_UNKNOWN || keycode == 0) return;
   
   SDL_Event ev;
@@ -529,6 +3260,12 @@ void inject_key_event(SDLKey keycode, Uint8 type) {
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#endif
+#ifdef __EMSCRIPTEN__
+// recent Emscripten (6.x) no longer declares SDL 1.2's SDL_Delay as an Asyncify import
+// (the stack would be lost when sleeping in menu_getkey): call emscripten_sleep directly
+#undef SDL_Delay
+#define SDL_Delay(ms) emscripten_sleep(ms)
 #endif
 
 #if defined(__APPLE__)
@@ -558,12 +3295,70 @@ int is_azerty(void) {
   return 0;
 }
 #endif
+#ifdef __EMSCRIPTEN__
+// the web app: the session saved when the page is hidden or closed (another app shown, the app
+// left with the back key of a phone...): autosave_handler (KhiCAS: the console and the script of
+// the editor, no dialog), the file system then synchronized
+EMSCRIPTEN_KEEPALIVE void sdk_autosave(void){
+  if (autosave_handler)
+    autosave_handler(autosave_param);
+  EM_ASM({ if (typeof FS!=='undefined' && FS.syncfs) FS.syncfs(false,function(err){ if (err) console.log('autosave syncfs',err); }); });
+}
+// (no backslash in EM_JS) installed (standalone, a PWA): the back key of a phone does not leave
+// at once: the session saved, a message, a second press within 2 s leaves (a history entry,
+// pushed again after 2 s; the entries of the readers over the calculator: sdk_js_photo_init)
+EM_JS(void, sdk_js_app_init, (), {
+  if (window.khicasAppInit) return;
+  window.khicasAppInit=1;
+  var save=function(){ try { if (Module['_sdk_autosave']) Module['_sdk_autosave'](); } catch(e){ console.log('autosave',e); } };
+  document.addEventListener('visibilitychange',function(){ if (document.visibilityState==='hidden') save(); });
+  window.addEventListener('pagehide',save);
+  var mm=function(m){ return window.matchMedia && window.matchMedia('(display-mode: '+m+')').matches; };
+  if (!(mm('standalone') || mm('fullscreen') || mm('minimal-ui') || navigator.standalone)) return;
+  if (!history.state) history.pushState({ khicas:'app' },'');
+  var timer=0,msg=null;
+  window.addEventListener('popstate',function(e){
+    if (e.state) return; // (a reader over the calculator closed)
+    save();
+    var fr=(navigator.language||'fr').toLowerCase().indexOf('fr')===0;
+    if (!msg){
+      msg=document.createElement('div');
+      msg.style.cssText='position:fixed;left:50%;bottom:12%;transform:translateX(-50%);z-index:10001;background:#333;color:#fff;padding:8px 14px;border-radius:16px;font:15px sans-serif;opacity:0.92;pointer-events:none';
+    }
+    msg.textContent=fr?'Session sauvegard'+String.fromCharCode(233)+'e. Retour '+String.fromCharCode(224)+' nouveau pour quitter':'Session saved. Back again to leave';
+    document.body.appendChild(msg);
+    clearTimeout(timer);
+    timer=setTimeout(function(){
+      if (msg.parentNode) msg.parentNode.removeChild(msg);
+      if (!history.state) history.pushState({ khicas:'app' },'');
+    },2000);
+  });
+});
+#endif
 int azerty=0;
 
 int sdk_init(){
   printf("sdk_init\n");
   setup_crash_signals();
   azerty=is_azerty();
+#ifdef __EMSCRIPTEN__
+  sdk_js_app_init();
+#endif
+  static int layout_loaded=0;
+  if (!layout_loaded){
+    layout_loaded=1;
+    kbd_layout_load();
+#ifndef TARGET_ARM
+    if (lcd_h_wanted){ // --height: the window, this screen and the keyboard of the layout shown
+      const int hid=kbd_hidden,az=kbd_azerty;
+      kbd_hidden=kbd_azerty=0; // (the keyboard of the calculator: the alphabetic one is lower, the screen higher)
+      win_h_px=lcd_h_wanted+kbd_area_h();
+      kbd_hidden=hid;
+      kbd_azerty=az;
+      sdk_lcd_height=kbd_hidden?hidden_lcd_height():shown_lcd_height();
+    }
+#endif
+  }
 #if 0 // def __EMSCRIPTEN__
   /* Détection JS de la résolution/type d'appareil :
      - Smartphone / Mobile : compact_keyboard = 0 (clavier standard)
@@ -582,6 +3377,12 @@ int sdk_init(){
         return 1; // Clavier compact pour PC
       }
     });  
+#endif
+#if defined SDL2 && defined __linux__ && !defined __EMSCRIPTEN__ && defined SDL_HINT_VIDEODRIVER
+  // Wayland without libdecor (WSLg...): a window without borders, not resizable; X11 first (its
+  // borders by the window manager, XWayland), Wayland if there is no X11 (SDL_VIDEODRIVER: as set)
+  if (!getenv("SDL_VIDEODRIVER"))
+    SDL_SetHint(SDL_HINT_VIDEODRIVER,"x11,wayland");
 #endif
   if (SDL_Init(SDL_INIT_VIDEO) < 0) {
     fprintf(stderr, "Erreur SDL_Init : %s\n", SDL_GetError());
@@ -604,7 +3405,27 @@ int sdk_init(){
 
 #else // Host
 #if !defined __EMSCRIPTEN__
-  sdl_scale=2;
+#ifdef _WIN32 // (Windows enlarges the window itself: its scale of the display, 150% 200%...)
+  sdl_scale=sdl_scale_wanted?sdl_scale_wanted:1; // the option --scale (sdk_args)
+#else
+  sdl_scale=sdl_scale_wanted?sdl_scale_wanted:2; // the option --scale (sdk_args)
+#endif
+#else
+  // the browser: a canvas 2 or 3 times the calculator's screen when the calculator is shown that
+  // large on the device's pixels (the text drawn at that resolution, HIRES_TEXT), otherwise its
+  // size (?pixel in the address: always); window.khicasCanvasScale tells the page (its sizes)
+  sdl_scale=EM_ASM_INT({
+    var c=document.getElementById('canvas-container');
+    var w=c && c.clientWidth?c.clientWidth:window.innerWidth; // (no comma outside brackets: a macro)
+    var h=c && c.clientHeight?c.clientHeight:window.innerHeight;
+    var k=Math.min(w/$0,h/$1)*(window.devicePixelRatio||1);
+    var s=k>=2.5?3:k>=1.25?2:1;
+    if (/[?&]pixel([=&]|$)/.test(location.search)) s=1;
+    window.khicasCanvasScale=s;
+    Module.screenIsReadOnly=s>1; // the canvas is all written at each update: not read back
+    if (s>1 && Module.canvas) Module.canvas.style.imageRendering='auto'; // (smooth, not pixelated)
+    return s;
+  },LCD_WIDTH_PX,win_h());
 #endif
   // Curseur 16x16 pixels (double de la taille 8x8 d'origine)
   static Uint8 data[32] = {
@@ -638,13 +3459,45 @@ int sdk_init(){
   sdl_cursor = SDL_CreateCursor(data, mask, 16, 16, 7, 7);
   SDL_SetCursor(sdl_cursor);
   SDL_ShowCursor(SDL_ENABLE);
-  int h=compact_keyboard?LCD_HEIGHT_PX+212:LCD_HEIGHT_PX+320;
+  int h=win_h(); // the window does not depend on LCD_HEIGHT_PX
+#ifdef SDL2
+#ifdef __EMSCRIPTEN__
+  sdl2_window=SDL_CreateWindow("KhiCAS",SDL_WINDOWPOS_UNDEFINED,SDL_WINDOWPOS_UNDEFINED,LCD_WIDTH_PX*sdl_scale,h*sdl_scale,0);
+#else
+  sdl2_window=SDL_CreateWindow("KhiCAS",SDL_WINDOWPOS_UNDEFINED,SDL_WINDOWPOS_UNDEFINED,LCD_WIDTH_PX*sdl_scale,h*sdl_scale,SDL_WINDOW_RESIZABLE);
+  if (sdl2_window) // (at least the 320 columns; the height: at least the keyboard and 216 rows, sdl2_resize)
+    SDL_SetWindowMinimumSize(sdl2_window,VIR_LCD_PIX_W*sdl_scale,240*sdl_scale);
+#endif
+  if (sdl2_window)
+    sdl2_renderer=SDL_CreateRenderer(sdl2_window,-1,0);
+  // the text at the window's resolution (HIRES_TEXT, scale 2 or 3): a texture of that size, made
+  // from screen (buffer enlarged, its text drawn again); otherwise the texture of buffer, scaled
+  // by the renderer
+  const int hs=sdk_hires_text && (sdl_scale==2 || sdl_scale==3)?sdl_scale:1;
+  if (sdl2_renderer)
+    sdl2_texture=SDL_CreateTexture(sdl2_renderer,SDL_PIXELFORMAT_RGB888,SDL_TEXTUREACCESS_STREAMING,LCD_WIDTH_PX*hs,h*hs);
+  buffer=sdl2_texture?SDL_CreateRGBSurfaceWithFormat(0,LCD_WIDTH_PX,h,32,SDL_PIXELFORMAT_RGB888):0;
+  screen=hs>1 && buffer?SDL_CreateRGBSurfaceWithFormat(0,LCD_WIDTH_PX*hs,h*hs,32,SDL_PIXELFORMAT_RGB888):buffer;
+#else
   screen = SDL_SetVideoMode(LCD_WIDTH_PX*sdl_scale, h*sdl_scale, 32, SDL_SWSURFACE);
+  SDL_EnableUNICODE(1); // the chars typed with AltGr (getkey)
+#ifdef __EMSCRIPTEN__
+  sdk_js_touch_fix();
+#endif
 #if defined __EMSCRIPTEN__
-  buffer=screen;
-  if (SDL_MUSTLOCK(buffer)) SDL_LockSurface(buffer);
+  if (sdl_scale>1 && screen){ // the screen of the calculator apart, enlarged into the canvas
+    buffer = SDL_CreateRGBSurface(SDL_SWSURFACE, LCD_WIDTH_PX, h, 32,screen->format->Rmask,screen->format->Gmask,screen->format->Bmask,screen->format->Amask);
+    if (buffer)
+      SDL_LockSurface(buffer);
+    SDL_LockSurface(screen);
+  }
+  else {
+    buffer=screen;
+    if (SDL_MUSTLOCK(buffer)) SDL_LockSurface(buffer);
+  }
 #else
   buffer = SDL_CreateRGBSurface(SDL_SWSURFACE, LCD_WIDTH_PX, h, 32,screen->format->Rmask,screen->format->Gmask,screen->format->Bmask,screen->format->Amask);
+#endif
 #endif
   if (!screen || !buffer) {
     fprintf(stderr, "Erreur initialisation surfaces : %s\n", SDL_GetError());
@@ -653,6 +3506,8 @@ int sdk_init(){
   }
   fb_screen=buffer->pixels;
   draw_g2_keyboard(buffer);
+  if (kbd_first_run)
+    sdk_first_run();
 #endif
   
   // Activer la répétition : SDL_EnableKeyRepeat(délai_initial_ms, intervalle_répétition_ms);
@@ -671,7 +3526,15 @@ int sdk_init(){
 int sdk_end(void) {
   if (sdl_cursor)
     SDL_FreeCursor(sdl_cursor);
-#ifndef TARGET_ARM
+  sdl_cursor=0;
+#ifdef SDL2
+  if (screen && screen!=buffer) SDL_FreeSurface(screen);
+  if (buffer) SDL_FreeSurface(buffer);
+  if (sdl2_texture) SDL_DestroyTexture(sdl2_texture);
+  if (sdl2_renderer) SDL_DestroyRenderer(sdl2_renderer);
+  if (sdl2_window) SDL_DestroyWindow(sdl2_window);
+  sdl2_texture=0; sdl2_renderer=0; sdl2_window=0;
+#elif !defined TARGET_ARM
   if (buffer && buffer != screen) {
     if (SDL_MUSTLOCK(buffer)) SDL_UnlockSurface(buffer);
     SDL_FreeSurface(buffer);
@@ -685,10 +3548,55 @@ int sdk_end(void) {
   return 0;
 }
  
+#if defined SDL && !defined TARGET_ARM
+#define HIRES_TEXT // the native window and the browser's canvas: the text drawn at their
+static void hires_draw(void); // resolution (vGL_putChar)
+#endif
+#if defined HIRES_TEXT && (defined __EMSCRIPTEN__ || defined SDL2)
+// the canvas (the texture with SDL2) sdl_scale (2, 3) times the calculator's screen: buffer (the
+// screen) enlarged into screen
+static void hires_stretch(void){
+  const int s=sdl_scale,W=buffer->w,H=buffer->h,sp=screen->pitch/4,bp=buffer->pitch/4;
+  if (screen->w<W*s || screen->h<H*s)
+    return;
+  for (int y=0;y<H;++y){
+    const unsigned * src=(const unsigned *)buffer->pixels+y*bp;
+    unsigned * dst=(unsigned *)screen->pixels+y*s*sp;
+    for (int x=0;x<W;++x)
+      for (int k=0;k<s;++k)
+        dst[x*s+k]=src[x];
+    for (int k=1;k<s;++k)
+      memcpy(dst+k*sp,dst,W*s*4);
+  }
+}
+#endif
+#if !defined __EMSCRIPTEN__
+static int sdk_in_worker(void); // a computation in its thread (sdk_run_worker, below): this is it
+static volatile int sdk_worker_dirty=0,sdk_worker_break=0;
+#endif
 void sync_screen(){
-#if defined TARGET_ARM 
+#if !defined __EMSCRIPTEN__
+  if (sdk_in_worker()){ sdk_worker_dirty=1; return; } // (the main thread shows it: SDL there only)
+#endif
+#if defined SDL2
+  sdl2_present();
+#ifdef __EMSCRIPTEN__
+  emscripten_sleep(1);
+#endif
+#elif defined TARGET_ARM 
   SDL_UpdateRect(screen, 0, 0, 0, 0);
 #elif defined __EMSCRIPTEN__
+#ifdef HIRES_TEXT
+  if (buffer!=screen){ // the canvas larger than the screen: the screen enlarged, the text redrawn
+    hires_stretch();
+    hires_draw();
+    SDL_UnlockSurface(screen); // (the canvas updated)
+    SDL_UpdateRect(screen, 0, 0, 0, 0);
+    emscripten_sleep(1);
+    SDL_LockSurface(screen); // (Module.screenIsReadOnly: not read back)
+    return;
+  }
+#endif
   if (SDL_MUSTLOCK(buffer)){
     SDL_UnlockSurface(buffer); 
     SDL_UpdateRect(screen, 0, 0, 0, 0);
@@ -704,6 +3612,9 @@ void sync_screen(){
 #else
   // Redimensionne le buffer 320x240 vers la surface screen 640x480
   SDL_SoftStretch(buffer, NULL, screen, NULL);
+#ifdef HIRES_TEXT
+  hires_draw();
+#endif
   SDL_UpdateRect(screen, 0, 0, 0, 0);
 #endif
 }
@@ -715,7 +3626,7 @@ int get_fb(){
   return 0;
 }
 
-#ifdef __EMSCRIPTEN__
+#if defined __EMSCRIPTEN__ && !defined SDL2
 int c_rgb565to888( int c){
   c &= 0xffff;
   int r = (c>>11)&0x1f, g = (c>>5)&0x3f, b = c&0x1f;
@@ -732,11 +3643,21 @@ int c_rgb565to888(int c){
 }
 #endif
 
+#if defined __EMSCRIPTEN__ && !defined SDL2
+// the canvas's pixel format (as c_rgb565to888): red in the low byte (os_get_pixel read red and blue
+// swapped: the 3D graphs' thumbnails, their blue side read as red, the red edges as blue)
+int c_rgb888to565(int c){
+  Uint8 r8,g8,b8;
+  SDL_GetRGB((Uint32)c,buffer->format,&r8,&g8,&b8);
+  return ((r8>>3)<<11)|((g8>>2)<<5)|(b8>>3);
+}
+#else
 int c_rgb888to565(int c){
   c &= 0xffffff;
   int r=(c>>19),g=((c>>8)&0xff)>>2,b=(c&0xff)>>3;
   return (r<<11)|(g<<5)|(b);
 }
+#endif
 
 void os_set_pixel(int x,int y,int c){
   y += prime_statusarea;
@@ -795,15 +3716,42 @@ int waitforvblank(){
   return 0;
 }
 
+// a computation interrupted (giac's control_c, often): Esc or Backspace of the PC keyboard, the
+// virtual keyboard's Esc, On, AC/ON (Casio), annul (TI); the events read at most every 30 ms
+// (polling at each call slowed the computations)
 int back_key_pressed(){
+#if !defined __EMSCRIPTEN__
+  if (sdk_in_worker()){ // the main thread reads the keys: its break request
+    if (!sdk_worker_break) return 0;
+    sdk_worker_break=0;
+    return 1;
+  }
+#endif
   SDL_Event event;
-  /* Traite les événements en attente dans la file */
+  static Uint32 last=0;
+  const Uint32 now=SDL_GetTicks();
+  if (now-last<30)
+    return 0;
+  last=now;
+  /* Traite les �v�nements en attente dans la file */
   while (SDL_PollEvent(&event)){
     if (event.type == SDL_QUIT) return 1;
-  }  
+    if (event.type == SDL_KEYDOWN && (event.key.keysym.sym == SDLK_ESCAPE || event.key.keysym.sym == SDLK_BACKSPACE || (event.key.keysym.sym == SDLK_RSHIFT && (kbd_layout==KBD_CASIO || kbd_layout==KBD_GRAPH90)))) return 1; // (a Casio keyboard: the right Shift, AC/ON)
+#ifndef TARGET_ARM
+    if (event.type == SDL_MOUSEBUTTONDOWN){ // a key of the virtual keyboard
+      const vkey * k=find_vkey(event.button.x/sdl_scale,event.button.y/sdl_scale,0,LCD_HEIGHT_PX);
+      if (k && (k->keycode==SDLK_ESCAPE || k->keycode==VK_ESCPHOTO || (k->keycode==VK_DIRECT && (k->code[0]==KEY_CTRL_EXIT || k->code[0]==KEY_CTRL_AC))))
+        return 1;
+    }
+#endif
+  }
   /* Récupère l'état instantané du clavier */
   Uint8 *keystate = SDL_GetKeyState(NULL);
+#ifdef SDL2 // indexed by scancodes
+  if (keystate[SDL_SCANCODE_ESCAPE] || keystate[SDL_SCANCODE_BACKSPACE]) return 1;
+#else
   if (keystate[SDLK_ESCAPE] || keystate[SDLK_BACKSPACE]) return 1;
+#endif
   return 0;
 }  
 
@@ -858,7 +3806,7 @@ void set_time(int h,int m){
   now->tm_min = m;
   now->tm_sec = 0;
   time_t new_t = mktime(now);
-#ifdef _GNU_SOURCE
+#if defined TARGET_ARM || defined _GNU_SOURCE // (the calculator: compiled without _GNU_SOURCE, cf. Makefile)
   if (new_t != (time_t)-1){
     struct timespec ts;
     ts.tv_sec = new_t;
@@ -1045,7 +3993,7 @@ int os_draw_string_small(int x,int y,int c,int bg,const char * s,int fake){
 
 const int statuscolor=COLOR_CYAN;
 void statuslinemsg(const char * msg){
-  os_fill_rect(0,-prime_statusarea,230,prime_statusarea,statuscolor);
+  os_fill_rect(0,-prime_statusarea,LCD_WIDTH_PX-90,prime_statusarea,statuscolor);
   os_draw_string(0,-prime_statusarea,SDK_BLACK,statuscolor,msg,false);
 }
 
@@ -1065,8 +4013,8 @@ void display_time(){
   //msg[8] = ('0'+(s%10));
   //msg[9]=0;
   int bg=exam_bg();
-  os_fill_rect(270,-prime_statusarea,LCD_WIDTH_PX,prime_statusarea,bg);
-  os_draw_string_medium(270,-prime_statusarea,SDK_BLACK,bg,msg,false);
+  os_fill_rect(LCD_WIDTH_PX-50,-prime_statusarea,50,prime_statusarea,bg); // the time at the right
+  os_draw_string_medium(LCD_WIDTH_PX-50,-prime_statusarea,SDK_BLACK,bg,msg,false);
 }
 
 #define ADC_RAW_PATH   "/sys/bus/iio/devices/iio:device0/in_voltage1_raw"
@@ -1144,6 +4092,8 @@ int battery_level(){
 
 void (*offon_handler)(const void * param)=0;
 const void * offon_param=0;
+void (*autosave_handler)(const void * param)=0; // the session saved without a dialog (the web app hidden)
+const void * autosave_param=0;
 volatile unsigned prime_keydown;
 volatile unsigned prime_mousex,prime_mousey,prime_event;
 volatile unsigned prime_keydown=0;
@@ -1151,7 +4101,7 @@ volatile unsigned prime_pushx=0,prime_pushy=0,prime_mousex=0,prime_mousey=0,prim
 int prime_shift=0;
 int prime_alpha=0,prevalpha=0;
 int prime_select=false;
-const int prime_statusline_x=230;
+#define prime_statusline_x (LCD_WIDTH_PX-90) // the battery at the right of the status line
 void statusline(int mode){
   char msg[16]={0};
   int bg=exam_bg(); // will be replaced for shift/alpha
@@ -1209,7 +4159,7 @@ void statusline(int mode){
   sync_screen();
 }
 
-#ifndef __EMSCRIPTEN__
+#if !defined __EMSCRIPTEN__ && defined __linux__ // linux/vt.h: not on macOS
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -1233,11 +4183,14 @@ static Uint8 custom_keystate[NKEYS];
 /* Valeurs de la vraie SDL 1.2 (celles attendues par scan) */
 static int sdl2_to_sdl12(int sym) {
   fprintf(stdout,"sdl2to12 %i\n",sym);
+#ifndef SDL2 // SDL2: standard keycodes (the codes of Emscripten's SDL 1 below)
   if (sym==1251)
     return 55; // home
   if (sym==1250)
     return 50; // alpha
+#endif
   if (sym < 256){
+#ifndef SDL2
     switch (sym) {
     case 43: return 0x3b; // -
     case 45: return 0x2c; // +
@@ -1245,6 +4198,7 @@ static int sdl2_to_sdl12(int sym) {
     case 48: return 0x27; // 0 
     case 52: return 50; // alpha
     }
+#endif
     return sym;            /* ASCII : backspace, tab, return, esc, espace, chiffres, lettres, delete (127) */
   }
   switch (sym) {
@@ -1289,70 +4243,73 @@ static int sdl2_to_sdl12(int sym) {
   }
 }
 
-void update_keyboard_state() {
-  memset(custom_keystate,0,NKEYS);
-  SDL_Event event;
-  SDL_PumpEvents();
-  while (SDL_PollEvent(&event)) {
-    if (event.type ==SDL_MOUSEBUTTONDOWN){
+// the state of the keys (iskeydown, keydown in giac) after event e: the PC's keys, the virtual
+// keyboard's (update_keyboard_state; sdk_run_worker: while a computation runs)
+static void sdk_keystate_event(const SDL_Event * e){
+    if (e->type ==SDL_MOUSEBUTTONDOWN){
       //printf("push x=%d y=%d count=%d\n",prime_pushx,prime_pushy,prime_pushcount);
-      prime_mousex = prime_pushx = event.button.x/sdl_scale;
-      prime_mousey = prime_pushy = event.button.y/sdl_scale;
+      prime_mousex = prime_pushx = e->button.x/sdl_scale;
+      prime_mousey = prime_pushy = e->button.y/sdl_scale;
       if (prime_pushy<prime_statusarea && prime_pushx>prime_statusline_x)
 	custom_keystate[prime_shift?KEY_CTRL_RESERVE2:KEY_CTRL_RESERVE1]=1;
       else if (prime_pushy>=LCD_HEIGHT_PX){
 	// virtual keyboard
-	unsigned char keycode=sdl2_to_sdl12(check_vkeypad_click(prime_mousex,prime_mousey,0,LCD_HEIGHT_PX));
+	int keycode=sdl2_to_sdl12(vkeypad_scan_keycode(prime_mousex,prime_mousey,0,LCD_HEIGHT_PX));
 	if (keycode != SDLK_UNKNOWN) {
-	  printf("virtual scancode down %d\n",keycode);
-	  if (keycode < NKEYS)
+	  if (keycode >= 0 && keycode < NKEYS)
 	    custom_keystate[keycode] = 1;
 	}
       }
       else ++prime_pushcount;
-      continue;
+      return;
     }
-    if (event.type ==SDL_MOUSEMOTION){
-      prime_mousex = event.motion.x/sdl_scale;
-      prime_mousey = event.motion.y/sdl_scale;
+    if (e->type ==SDL_MOUSEMOTION){
+      prime_mousex = e->motion.x/sdl_scale;
+      prime_mousey = e->motion.y/sdl_scale;
       ++prime_movecount;
-      continue;
+      return;
     }
-    if (event.type==SDL_MOUSEBUTTONUP){
-      prime_mousex = event.motion.x/sdl_scale;
-      prime_mousey = event.motion.y/sdl_scale;
+    if (e->type==SDL_MOUSEBUTTONUP){
+      prime_mousex = e->motion.x/sdl_scale;
+      prime_mousey = e->motion.y/sdl_scale;
       if (prime_pushy<prime_statusarea && prime_pushx>prime_statusline_x)
 	custom_keystate[prime_shift?KEY_CTRL_RESERVE2:KEY_CTRL_RESERVE1]=0;
       else if (prime_pushy>=LCD_HEIGHT_PX){
 	// virtual keyboard
-	unsigned char keycode=sdl2_to_sdl12(check_vkeypad_click(prime_mousex,prime_mousey,0,LCD_HEIGHT_PX));
+	int keycode=sdl2_to_sdl12(vkeypad_scan_keycode(prime_mousex,prime_mousey,0,LCD_HEIGHT_PX));
 	if (keycode != SDLK_UNKNOWN) {
-	  printf("virtual scancode up %d\n",keycode);
-	  if (keycode < NKEYS) custom_keystate[keycode] = 0;
+	  if (keycode >= 0 && keycode < NKEYS) custom_keystate[keycode] = 0;
 	}
       }
       else ++prime_releasecount;
-      continue;
+      return;
     }
-    if (event.type == SDL_KEYDOWN) {
-#ifdef __EMSCRIPTEN__
-      Uint8 scancode = sdl2_to_sdl12(event.key.keysym.sym);
+    if (e->type == SDL_KEYDOWN) {
+#if defined __EMSCRIPTEN__ || defined SDL2
+      int scancode = sdl2_to_sdl12(e->key.keysym.sym); // int: the SDL 1.2 codes go up to 308
 #else
-      Uint8 scancode = event.key.keysym.sym;
+      int scancode = e->key.keysym.sym; // int: SDLK_UP etc. are > 255
 #endif
-      printf("scancode down %d\n",scancode);
-      if (scancode < NKEYS) custom_keystate[scancode] = 1;
-    } else if (event.type == SDL_KEYUP) {
-#ifdef __EMSCRIPTEN__
-      Uint8 scancode = sdl2_to_sdl12(event.key.keysym.sym);
+      if (scancode >= 0 && scancode < NKEYS) custom_keystate[scancode] = 1;
+    } else if (e->type == SDL_KEYUP) {
+#if defined __EMSCRIPTEN__ || defined SDL2
+      int scancode = sdl2_to_sdl12(e->key.keysym.sym); // int: the SDL 1.2 codes go up to 308
 #else
-      Uint8 scancode = event.key.keysym.sym;
+      int scancode = e->key.keysym.sym; // int: SDLK_UP etc. are > 255
 #endif
-      printf("scancode up %d\n",scancode);
-      if (scancode < NKEYS) custom_keystate[scancode] = 0;
+      if (scancode >= 0 && scancode < NKEYS) custom_keystate[scancode] = 0;
     }
   }
-#ifndef __EMSCRIPTEN__
+void update_keyboard_state() {
+#if !defined __EMSCRIPTEN__
+  if (sdk_in_worker()) return; // (SDL in the main thread only)
+#endif
+  memset(custom_keystate,0,NKEYS);
+  SDL_Event event;
+  SDL_PumpEvents();
+  while (SDL_PollEvent(&event))
+    sdk_keystate_event(&event);
+#if !defined __EMSCRIPTEN__ && defined __linux__
   if (0 && custom_keystate[0] && custom_keystate[SDLK_s]){
     switch_to_shell();
   }
@@ -1367,6 +4324,9 @@ int iskeydown(int key) {
 }
 
 int isKeyPressed(int key){
+#if !defined __EMSCRIPTEN__
+  if (sdk_in_worker()) return 0; // (SDL in the main thread only)
+#endif
   SDL_PumpEvents();
   Uint8 *keystate = SDL_GetKeyState(NULL);
 #if 0
@@ -1375,9 +4335,16 @@ int isKeyPressed(int key){
       printf("iskeydown j=%d %d key=%d\n",j,SDLK_LAST,key);
   }
 #endif
+#ifdef SDL2 // indexed by scancodes
+  if (key >= 0){
+    const SDL_Scancode sc=SDL_GetScancodeFromKey(key);
+    return sc!=SDL_SCANCODE_UNKNOWN && keystate[sc]!=0;
+  }
+#else
   if (key >= 0 && key < SDLK_LAST){
     return keystate[key]!=0;
   }
+#endif
 #if 0
   SDL_Event event; int raw=-1;
   while (SDL_PollEvent(&event)) {
@@ -1394,6 +4361,9 @@ int isKeyPressed(int key){
 }
 
 void wait_no_key_pressed(){
+#if !defined __EMSCRIPTEN__
+  if (sdk_in_worker()) return; // (SDL in the main thread only)
+#endif
   SDL_PumpEvents();
   SDL_Event event;
   while (1){
@@ -1415,6 +4385,9 @@ void wait_no_key_pressed(){
 }
 
 int clear_events(){
+#if !defined __EMSCRIPTEN__
+  if (sdk_in_worker()) return 0; // (SDL in the main thread only)
+#endif
   SDL_Event event;
   while (sdl_pushed){
     if (SDL_PollEvent(&event)){
@@ -1434,6 +4407,9 @@ int clear_events(){
 }
 
 int wait_key_released(int T){
+#if !defined __EMSCRIPTEN__
+  if (sdk_in_worker()) return 0; // (SDL in the main thread only)
+#endif
   SDL_Event event;
   Uint32 start = SDL_GetTicks();
   while (1){
@@ -1478,7 +4454,7 @@ int prime_translate(int k,int arm) {
   if (k==SDLK_ESCAPE)                       return SHIFT(KEY_CTRL_EXIT, KEY_CTRL_AC);
   printf("prime_translate 0x%x arm=%i\n",k,arm);
   // --- Touches de fonctions supérieures (Row 4 & Row 5 du DTS) ---
-  if (k==0x136 || k==0x137 || k==SDLK_HOME)                         return SHIFT(KEY_CTRL_HOME, KEY_CTRL_SETUP);
+  if (k==0x136 || k==0x137 || k==SDLK_HOME || k==SDLK_LMETA)                       return SHIFT(KEY_CTRL_HOME, KEY_CTRL_SETUP);
   if (k==SDLK_MENU)                         return SHIFT(KEY_CTRL_MENU, KEY_CTRL_PASTE); 
   if (k==SDLK_F1)                           return SHIFT(KEY_CTRL_F1, KEY_CTRL_F7);     // Symb
   if (k==SDLK_F2)                           return SHIFT(KEY_CTRL_F2, KEY_CTRL_F8);     // Plot
@@ -1604,14 +4580,99 @@ int prime_translate(int k,int arm) {
   return 0;
 }
 
+static int menu_nitems=6; // items of the menu line (mouse clicks: F1..F6, or F1..F5 for the TI)
+static char menu_line[256]=""; // the menu line drawn (Numworks style: the key of the legend clicked)
+static int menu_cw=8; // its char width
+
+// Numworks style menu line ("shift-EXE menu|1 algb|2 calc|..."): the key of the legend at x,
+// -1 if the menu line is not Numworks style, 0 if no key
+static int menu_legend_key(int x){
+  int numworks=1,i0=0;
+  for (int i=0;;++i){ // each item starts with shift-EXE or a digit
+    if (menu_line[i]=='|' || menu_line[i]==0){
+      while (menu_line[i0]==' ')
+        ++i0;
+      if (!(menu_line[i0]>='0' && menu_line[i0]<='9') && strncmp(menu_line+i0,"shift-EXE",9))
+        numworks=0;
+      if (!menu_line[i])
+        break;
+      i0=i+1;
+    }
+  }
+  if (!numworks || !menu_line[0])
+    return -1;
+  int c=x/menu_cw,l=strlen(menu_line);
+  if (c>=l)
+    return 0;
+  while (c>0 && menu_line[c-1]!='|') // start of the item
+    --c;
+  while (menu_line[c]==' ')
+    ++c;
+  if (!strncmp(menu_line+c,"shift-EXE",9))
+    return KEY_CTRL_MENU;
+  if (menu_line[c]>='0' && menu_line[c]<='9'){ // as shift+digit on the Numworks keyboard
+    const int n=sizeof(numworks_keypad)/sizeof(vkey);
+    for (int i=0;i<n;++i){
+      if (numworks_keypad[i].main[0]==menu_line[c] && !numworks_keypad[i].main[1])
+        return numworks_keypad[i].code[1];
+    }
+  }
+  return 0;
+}
+
 void displaymenu(const char * menu,int menubg){
   statusline(0);
+#ifndef TARGET_ARM
+  static int drawn_shift=0; // the shift key highlighted when shift is active
+  if (buffer && drawn_shift!=prime_shift){
+    drawn_shift=prime_shift;
+    draw_g2_keyboard(buffer);
+  }
+#endif
   if (!menu){
     sync_screen();
     return;
   }
+  int n=1;
+  for (const char * ptr=menu;*ptr;++ptr){
+    if (*ptr=='|')
+      ++n;
+  }
+  menu_nitems=(strstr(menu,"shift-EXE") || n<2)?6:n; // Numworks style help line: F1..F6
   os_fill_rect(0,LCD_HEIGHT_PX-2*prime_statusarea,LCD_WIDTH_PX,prime_statusarea,menubg);
-  os_draw_string(0,LCD_HEIGHT_PX-2*prime_statusarea,0,menubg,menu,false);
+  strncpy(menu_line,menu,sizeof(menu_line)-1);
+  menu_line[sizeof(menu_line)-1]=0;
+  menu_cw=(int)strlen(menu)*8>LCD_WIDTH_PX?6:8;
+  if (LCD_WIDTH_PX>VIR_LCD_PIX_W && n>=2 && n<=12 && !strstr(menu,"shift-EXE")){
+    // a wider screen: each item centered in its part of the line (the part a click gives), | between
+    const int y=LCD_HEIGHT_PX-2*prime_statusarea;
+    char item[64];
+    const char * p=menu;
+    for (int i=0;i<n;++i){
+      const char * e=strchr(p,'|');
+      if (!e) e=p+strlen(p);
+      while (p<e && *p==' ') ++p;
+      int l=e-p;
+      while (l>0 && p[l-1]==' ') --l;
+      if (l>63) l=63;
+      memcpy(item,p,l);
+      item[l]=0;
+      const int x0=i*LCD_WIDTH_PX/n,x1=(i+1)*LCD_WIDTH_PX/n;
+      if (l*8<=x1-x0-8)
+        os_draw_string(x0+(x1-x0-l*8)/2,y,0,menubg,item,false);
+      else
+        os_draw_string_small(x0+(x1-x0-l*6)/2,y+3,0,menubg,item,false);
+      if (i)
+        os_draw_string(x0-4,y,0,menubg,"|",false);
+      p=*e?e+1:e;
+    }
+    sync_screen();
+    return;
+  }
+  if (menu_cw==6) // too long: small font
+    os_draw_string_small(0,LCD_HEIGHT_PX-2*prime_statusarea+3,0,menubg,menu,false);
+  else
+    os_draw_string(0,LCD_HEIGHT_PX-2*prime_statusarea,0,menubg,menu,false);
   sync_screen();
 }
 
@@ -1704,7 +4765,11 @@ void SysPowerOff(void) {
     write_sysfs("/sys/bus/i2c/drivers/Goodix-TS/bind", "1-0014");
     char *tsdev = find_evdev_by_name("Goodix");
     if (tsdev) {
+#ifdef _WIN32 // (MinGW, ucrt64: no setenv)
+      _putenv_s("TSLIB_TSDEVICE", tsdev);
+#else
       setenv("TSLIB_TSDEVICE", tsdev, 1);
+#endif
       free(tsdev);
     }    
   }
@@ -1810,19 +4875,113 @@ void decrease_backlight(int step) {
 }
 
 
+#if defined KHICAS_TEST && !defined TARGET_ARM && !defined __EMSCRIPTEN__
+// test harness (host only, make -f Makefile.test): KHICAS_KEYS=file of whitespace separated
+// tokens, replayed as keys; a number: that key code; "s:text": its characters; "S:" the rest of
+// the line typed (spaces kept); "L:" the rest of the line pasted on the edit line (the console
+// gets it as KEY_CTRL_PASTE, no 2D editor); a name (EXE EXIT UP DOWN LEFT RIGHT DEL F1..F6 AC
+// MENU OK SPACE); "SHOT:file.bmp": the screen saved; "TAP:x,y": a touch; "QUIT": the session
+// saved, the application closed (Esc to every dialog then); "KILL": exit at once
+void khicas_test_paste(const char * s); // khicas_test.cc
+static FILE * khicas_test_f=0;
+static int khicas_test_inited=0,khicas_test_quit=0;
+static char khicas_test_buf[4096]; static int khicas_test_pos=-1;
+static int khicas_test_key(){
+  if (!khicas_test_inited){
+    khicas_test_inited=1;
+    const char * fn=getenv("KHICAS_KEYS");
+    if (fn) khicas_test_f=fopen(fn,"r");
+  }
+  if (khicas_test_quit){ // the session saved: its dialogs (QR code) dismissed
+    if (++khicas_test_quit>1000) exit(2);
+    return KEY_CTRL_EXIT;
+  }
+  if (!khicas_test_f) return -1;
+  for (;;){
+    if (khicas_test_pos>=0){
+      char c=khicas_test_buf[khicas_test_pos];
+      if (c){ ++khicas_test_pos; return (unsigned char)c; }
+      khicas_test_pos=-1;
+    }
+    char tok[4096];
+    if (fscanf(khicas_test_f,"%4095s",tok)!=1){ fclose(khicas_test_f); khicas_test_f=0; exit(0); }
+    if (!strncmp(tok,"s:",2)){ strcpy(khicas_test_buf,tok+2); khicas_test_pos=0; continue; }
+    if (!strncmp(tok,"S:",2) || !strncmp(tok,"L:",2)){ // the rest of the line
+      char rest[4096]="";
+      if (!fgets(rest,sizeof(rest),khicas_test_f)) rest[0]=0;
+      size_t n=strlen(rest);
+      while (n && (rest[n-1]=='\n' || rest[n-1]=='\r')) rest[--n]=0;
+      char line[8192];
+      snprintf(line,sizeof(line),"%s%s",tok+2,rest);
+      if (tok[0]=='L'){ khicas_test_paste(line); return KEY_CTRL_PASTE; }
+      strcpy(khicas_test_buf,line); khicas_test_pos=0; continue;
+    }
+    if (!strncmp(tok,"SHOT:",5)){ sync_screen(); SDL_SaveBMP(SDL_GetVideoSurface(),tok+5); continue; }
+    if (!strcmp(tok,"QUIT")){ khicas_test_quit=1; return KEY_SHUTDOWN; } // the session saved
+    if (!strcmp(tok,"KILL")) exit(0);
+    if (!strncmp(tok,"TAP:",4)){ int x=0,y=0; sscanf(tok+4,"%d,%d",&x,&y); prime_mousex=prime_pushx=x; prime_mousey=prime_pushy=y; return KEY_MOUSE_PUSH; }
+    static const struct { const char * n; int k; } names[]={
+      {"EXE",KEY_CTRL_EXE},{"EXIT",KEY_CTRL_EXIT},{"UP",KEY_CTRL_UP},{"DOWN",KEY_CTRL_DOWN},
+      {"LEFT",KEY_CTRL_LEFT},{"RIGHT",KEY_CTRL_RIGHT},{"DEL",KEY_CTRL_DEL},{"AC",KEY_CTRL_AC},
+      {"F1",KEY_CTRL_F1},{"F2",KEY_CTRL_F2},{"F3",KEY_CTRL_F3},{"F4",KEY_CTRL_F4},{"F5",KEY_CTRL_F5},
+      {"F6",KEY_CTRL_F6},{"MENU",KEY_CTRL_MENU},{"OK",KEY_CTRL_OK},{"SPACE",' '},{0,0}};
+    for (int i=0;names[i].n;++i)
+      if (!strcmp(tok,names[i].n)) return names[i].k;
+    return atoi(tok);
+  }
+}
+#endif
+
+#if !defined __EMSCRIPTEN__
+static int sdk_worker_menu_getkey(int allow_suspend,const char * menu,const char * menu_shift,const char * menu_alpha,int menubg); // below
+#endif
 int menu_getkey(int allow_suspend, const char *menu, const char *menu_shift, const char *menu_alpha, int menubg) {
+#if !defined __EMSCRIPTEN__
+  if (sdk_in_worker()) // the main thread reads it
+    return sdk_worker_menu_getkey(allow_suspend,menu,menu_shift,menu_alpha,menubg);
+#endif
   if (shutdown_state)
     return KEY_SHUTDOWN;
   prevalpha = prime_alpha;
   static int already_pressed = false;
   static Uint32 last_key_time = 0;
   displaymenu(prime_shift ? menu_shift : (prime_alpha ? menu_alpha : menu), menubg);
+#if defined KHICAS_TEST && !defined TARGET_ARM && !defined __EMSCRIPTEN__
+  { int tk=khicas_test_key(); if (tk>=0){ sync_screen(); return tk; } }
+#endif
+#ifndef TARGET_ARM
+  // PC keyboard Shift/Ctrl: if released without another key, they act like the calculator
+  // Shift key (sticky shift) or like the previous Ctrl behavior, otherwise they modify the keys
+  // typed while they are held down, like on a PC (Ctrl+V paste, Ctrl+C copy)
+  static int pc_mod_down=0,pc_mod_used=0;
+#endif
   for (unsigned count=1;;++count) {
+    // pasted text: one char per call
+    int pc=paste_next();
+    if (pc>=0)
+      return pc;
+#ifndef TARGET_ARM
+    pc=hw_next(); // handwriting band
+    if (pc>=0)
+      return pc;
+#endif
+#ifdef __EMSCRIPTEN__
+    pc=sdk_open_next(); // a file opened by the page (a LaTeX file)
+    if (pc>0)
+      return pc;
+    pc=sdk_inject_next(); // a text sent by the page (a formula of a PDF beside the calculator)
+    if (pc>0)
+      return pc;
+#endif
     if ( (count & 0x3f)==0)
       statusline(1); // sync time (about 6s., 256*25 ms)
     SDL_Event event;
     int raw_k = -1;
     int arm;
+    const vkey * vk=0; // virtual keyboard key
+    int vk_repeat=0; // vk from auto-repeat or mouse move (SDK keys ignored)
+    static int vk_long=0; // the keyboard hidden (handwriting): a key held, its shifted function done
+    int pc_shift=0,want_paste=0,want_copy=0;
     // --- Lecture non-bloquante des événements SDL ---
 #ifdef TARGET_ARM
     arm=1;
@@ -1834,8 +4993,13 @@ int menu_getkey(int allow_suspend, const char *menu, const char *menu_shift, con
     while (SDL_PollEvent(&event)) {
       switch (event.type) {
       case SDL_MOUSEBUTTONDOWN:
+#ifndef TARGET_ARM
+        if (hw_mouse(0,event.button.x/sdl_scale,event.button.y/sdl_scale))
+          continue;
+#endif
 	last_push_time = last_repeat_time = SDL_GetTicks();
         sdl_pushed=true;
+        vk_long=0;
         prime_mousex = prime_pushx = event.button.x/sdl_scale;
         prime_mousey = prime_pushy = event.button.y/sdl_scale;
         // printf("push x=%d y=%d\n",prime_pushx,prime_pushy);
@@ -1843,21 +5007,40 @@ int menu_getkey(int allow_suspend, const char *menu, const char *menu_shift, con
           break;
         return KEY_MOUSE_PUSH;
       case SDL_MOUSEMOTION:
+#ifndef TARGET_ARM
+        if (hw_mouse(1,event.motion.x/sdl_scale,event.motion.y/sdl_scale))
+          continue;
+#endif
 	last_repeat_time = SDL_GetTicks();
         prime_mousex = event.motion.x/sdl_scale;
         prime_mousey = event.motion.y/sdl_scale;
         if (sdl_pushed && event.motion.state != 0) { // Clic maintenu + déplacement
           static Uint32 last_move_time = 0;
           Uint32 now = SDL_GetTicks();
-          if (now - last_move_time >= 100 && now-last_push_time>500) {
+          if (now - last_move_time >= 100 && now-last_push_time>150 && (!kbd_hidden || prime_pushy<LCD_HEIGHT_PX)) { // (hidden: a long press on the row below the screen, below; the screen: its drags); 150 ms after the push: a tap stays a tap, a drag starts soon
             // printf("move x=%d y=%d\n", prime_mousex, prime_mousey);
             last_move_time = now;
-	    if (prime_mousey<LCD_HEIGHT_PX)
+	    if (prime_mousey<LCD_HEIGHT_PX){
+	      // the moves already queued (the app slower than the finger: a 3D rotation): the last
+	      // position, not the oldest one (otherwise the drawing later and later behind the finger)
+	      SDL_Event next;
+	      while (SDL_PollEvent(&next)){
+	        if (next.type==SDL_MOUSEMOTION && next.motion.state!=0){
+	          prime_mousex=next.motion.x/sdl_scale;
+	          prime_mousey=next.motion.y/sdl_scale;
+	          continue;
+	        }
+	        if (next.type>=0x700 && next.type<0x800) // the finger's own events (Emscripten: one
+	          continue; // with each mouse event of a touch, not read here): between the moves
+	        SDL_PushEvent(&next); // (the release...: read next)
+	        break;
+	      }
+	      last_move_time = SDL_GetTicks();
 	      return KEY_MOUSE_MOVE;
-            int keycode=check_vkeypad_click(prime_mousex,prime_mousey,0,LCD_HEIGHT_PX);
-            if (keycode != SDLK_UNKNOWN) {
-              raw_k=keycode;
-              arm=1;
+	    }
+            vk=find_vkey(prime_mousex,prime_mousey,0,LCD_HEIGHT_PX);
+            if (vk) {
+              vk_repeat=1;
               break;
             }
             continue;
@@ -1867,6 +5050,10 @@ int menu_getkey(int allow_suspend, const char *menu, const char *menu_shift, con
         }
         break;
       case SDL_MOUSEBUTTONUP:
+#ifndef TARGET_ARM
+        if (hw_mouse(2,event.button.x/sdl_scale,event.button.y/sdl_scale))
+          continue;
+#endif
 	last_repeat_time = SDL_GetTicks();
         prime_mousex = event.motion.x/sdl_scale;
         prime_mousey = event.motion.y/sdl_scale;
@@ -1877,47 +5064,179 @@ int menu_getkey(int allow_suspend, const char *menu, const char *menu_shift, con
         if (prime_pushy>LCD_HEIGHT_PX-prime_statusarea){ // 2*
 #ifndef TARGET_ARM
           if (prime_pushy>=LCD_HEIGHT_PX){
+            if (vk_long){ vk_long=0; continue; } // the shifted function done (a long press)
             // virtual keyboard
-            int keycode=check_vkeypad_click(prime_mousex,prime_mousey,0,LCD_HEIGHT_PX);
-            if (keycode != SDLK_UNKNOWN) {
-              raw_k=keycode;
-              arm=1;
+            vk=find_vkey(prime_mousex,prime_mousey,0,LCD_HEIGHT_PX);
+            if (vk)
               break;
-            }
             continue;
           }
 #endif
           //printf("release x=%d y=%d F%d\n", prime_mousex, prime_mousey,1+(6*prime_mousex)/LCD_WIDTH_PX);
           // F1-F6 menus
+          int lk=menu_legend_key(prime_mousex);
+          if (lk>0)
+            return lk;
+          if (lk==0) // Numworks style menu line, no key here
+            continue;
           if (prime_shift)
-            return KEY_CTRL_F7+(6*prime_mousex)/LCD_WIDTH_PX;
+            return KEY_CTRL_F7+(menu_nitems*prime_mousex)/LCD_WIDTH_PX;
           if (prime_alpha)
-            return KEY_CTRL_F13+(6*prime_mousex)/LCD_WIDTH_PX;
-          return KEY_CTRL_F1+(6*prime_mousex)/LCD_WIDTH_PX;
+            return KEY_CTRL_F13+(menu_nitems*prime_mousex)/LCD_WIDTH_PX;
+          return KEY_CTRL_F1+(menu_nitems*prime_mousex)/LCD_WIDTH_PX;
         }
         return KEY_MOUSE_MOVE;
       case SDL_KEYDOWN:
         if (event.key.keysym.sym == 0 && (event.key.keysym.scancode == 330 || event.key.keysym.scancode == 0)) {
           break; // Évite de polluer raw_k avec le contact tactile
         }
+#ifndef TARGET_ARM
+        {
+          int sym=event.key.keysym.sym,mod=event.key.keysym.mod;
+          if (sym==SDLK_LSHIFT || sym==SDLK_RSHIFT || sym==SDLK_LCTRL || sym==SDLK_RCTRL){
+            if (pc_mod_down!=sym){ // ignore auto-repeat
+              pc_mod_down=sym;
+              pc_mod_used=0;
+            }
+            break;
+          }
+          if (pc_mod_down)
+            pc_mod_used=1;
+          if (sym==SDLK_RALT || sym==SDLK_MODE) // AltGr alone: nothing (the char typed with it, below)
+            break;
+#ifndef SDL2
+          if (mod & (KMOD_MODE|KMOD_RALT)){ // AltGr (French keyboard: ^ ~ # { [ | ...): the char typed,
+            // translated as the key of this char (Windows: AltGr is also Ctrl)
+            const int u=event.key.keysym.unicode;
+            if (u>' ' && u<127){
+              prime_keydown=raw_k=u;
+              printf("SDL AltGr: raw_k=char 0x%x\n",u);
+              break;
+            }
+          }
+#endif
+          if (mod & KMOD_CTRL){
+            if (sym==SDLK_v){
+              want_paste=1;
+              break;
+            }
+            if (sym==SDLK_c){
+              want_copy=1;
+              break;
+            }
+          }
+          pc_shift=(mod & KMOD_SHIFT)!=0;
+        }
+#endif
         prime_keydown = raw_k = event.key.keysym.sym;
         printf("SDL raw_k=sym=0x%x (%d), scancode=0x%x (%d)\n", event.key.keysym.sym, event.key.keysym.sym, event.key.keysym.scancode, event.key.keysym.scancode);
         break;
+#ifndef TARGET_ARM
+      case SDL_KEYUP:
+        if (pc_mod_down && (int)event.key.keysym.sym==pc_mod_down){
+          if (!pc_mod_used) // Shift/Ctrl alone: calculator key
+            prime_keydown=raw_k=pc_mod_down;
+          pc_mod_down=0;
+        }
+        break;
+#endif
       case SDL_QUIT:
         return KEY_SHUTDOWN;
+#if defined SDL2 && !defined __EMSCRIPTEN__
+      case SDL_WINDOWEVENT: // the window resized: the width and the height of the screen
+        if (event.window.event==SDL_WINDOWEVENT_SIZE_CHANGED && sdl2_resize(event.window.data1,event.window.data2))
+          return KEY_CTRL_NOP; // (the app draws its screen again)
+        break;
+#endif
       }
+      if (raw_k!=-1 || vk || want_paste || want_copy)
+        break; // one key per call, the other events stay in the queue
+    }
+    if (want_paste){
+      int k=sdk_paste_action();
+      if (k) return k;
+      continue;
+    }
+#ifndef TARGET_ARM
+    if (raw_k==-1 && !vk && !want_copy && hw_repeat()){ // a key of the band held (the events read)
+      pc=hw_next();
+      if (pc>=0)
+        return pc;
+    }
+#endif
+    if (want_copy){
+      int k=sdk_copy_action();
+      if (k) return k;
+      continue;
     }
     // --- Répétition de touche clavier virtuel même sans mouvement de souris ---
-    if (raw_k == -1 && sdl_pushed && prime_pushy >= LCD_HEIGHT_PX ) {
+    if (raw_k == -1 && sdl_pushed && prime_pushy >= LCD_HEIGHT_PX && kbd_hidden){ // the row of handwriting mode: a long press, the shifted function (no repeat)
+      if (!vk_long && SDL_GetTicks()-last_push_time>=LONG_PRESS){
+        const vkey * v=find_vkey(prime_pushx,prime_pushy,0,LCD_HEIGHT_PX);
+        if (v && (v->keycode==VK_DIRECT?v->code[1]!=0:(v->keycode<=VK_PNG && v->keycode!=VK_COPY))){
+          prime_shift=1; // shown, then the finger lifted (a menu opened now would take the release)
+          draw_g2_keyboard(buffer);
+          sync_screen();
+          const Uint32 held=SDL_GetTicks();
+          for (int up=0;!up;){
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)){
+              if (ev.type==SDL_MOUSEBUTTONUP) up=1;
+              else if (ev.type==SDL_QUIT){ SDL_PushEvent(&ev); up=1; break; }
+            }
+            if (!up && SDL_GetTicks()-held>5000) // a release lost (a browser's gesture): not stuck
+              up=1;
+            if (!up) sdk_sleep(20);
+          }
+          sdl_pushed=false;
+          vk=v;
+        }
+      }
+    }
+    else if (raw_k == -1 && sdl_pushed && prime_pushy >= LCD_HEIGHT_PX ) {
       Uint32 now = SDL_GetTicks();
       if (now - last_repeat_time >= 125 && now-last_push_time >= 300 ) {
         last_repeat_time = now;
-        int keycode = check_vkeypad_click(prime_mousex, prime_mousey, 0, LCD_HEIGHT_PX);
-        if (keycode != SDLK_UNKNOWN) {
-          raw_k = keycode;
-          arm = 1;
-        }
+        vk = find_vkey(prime_mousex, prime_mousey, 0, LCD_HEIGHT_PX);
+        vk_repeat = 1;
       }
+    }
+    if (vk){
+      int kc=vk->keycode;
+      if (kc<=VK_PNG){ // SDK keys (PNG, Paste, Copy, Kbd), not repeated
+        if (!vk_repeat){
+          int k=sdk_vkey_action(kc);
+          if (k) return k;
+        }
+        continue;
+      }
+      if (kc==VK_DIRECT){
+        int k=vk->code[0];
+        if (prime_alpha && vk->code[2]){
+          k=vk->code[2];
+          if ((prime_alpha & 2) && k>='a' && k<='z')
+            k -= 0x20;
+        }
+        else if (prime_shift && vk->code[1])
+          k=vk->code[1];
+        if (prime_alpha || prime_shift) {
+          prime_shift = false;
+          if ((prime_alpha & 4) == 0) // Alpha non verrouillé
+            prime_alpha = 0;
+          displaymenu(prime_shift ? menu_shift : (prime_alpha ? menu_alpha : menu), menubg);
+        }
+        if (k==VKC_COPY || k==VKC_PASTE){ // (the alphabetic keyboard: shift [ and ])
+          if (vk_repeat) continue;
+          draw_g2_keyboard(buffer); // (shift off)
+          sync_screen();
+          k=k==VKC_COPY?sdk_copy_action():sdk_paste_action();
+          if (k) return k;
+          continue;
+        }
+        return k;
+      }
+      raw_k=kc;
+      arm=1;
     }
     // Aucun événement touche appuyée en attente
     if (raw_k == -1) {
@@ -1945,6 +5264,14 @@ int menu_getkey(int allow_suspend, const char *menu, const char *menu_shift, con
         decrease_backlight(1);
     }
 #endif
+#ifndef TARGET_ARM
+    // the right Shift of the PC keyboard alone, a Casio keyboard: AC/ON (the left one: shift)
+    if (raw_k == SDLK_RSHIFT && (kbd_layout==KBD_CASIO || kbd_layout==KBD_GRAPH90)) {
+      prime_shift = false;
+      displaymenu(prime_shift ? menu_shift : (prime_alpha ? menu_alpha : menu), menubg);
+      return KEY_CTRL_AC;
+    }
+#endif
     // --- Touche SHIFT ---
     if (raw_k == SDLK_LSHIFT || raw_k == SDLK_RSHIFT) {
       if (prime_alpha) {
@@ -1970,6 +5297,27 @@ int menu_getkey(int allow_suspend, const char *menu, const char *menu_shift, con
     }
 
     // --- Traduction de la touche et réinitialisation des modificateurs ---
+#ifndef TARGET_ARM
+    if (raw_k==SDLK_ESCAPE && !arm && !prime_alpha && (prime_shift || pc_shift)){
+      // the PC keyboard's Esc shifted: as the Esc key shown, the one of the row of the handwriting
+      // mode (Esc, shift Photo) if there is no Esc key (Esc, shift Clear) on the keyboard shown
+      if (!cur_nvkeys) build_vkeys();
+      int esc=0,escphoto=0;
+      for (int i=0;i<cur_nvkeys;++i){
+        if (cur_vkeys[i].keycode==SDLK_ESCAPE) esc=1;
+        if (cur_vkeys[i].keycode==VK_ESCPHOTO) escphoto=1;
+      }
+      if (escphoto && !esc){
+        prime_shift=1;
+        const int k=sdk_vkey_action(VK_ESCPHOTO); // (shift used)
+        displaymenu(prime_shift ? menu_shift : (prime_alpha ? menu_alpha : menu), menubg);
+        if (k) return k;
+        continue;
+      }
+    }
+#endif
+    if (pc_shift && !arm)
+      prime_shift = true; // PC Shift held down
     int k = prime_translate(raw_k,arm);
     if (prime_alpha || prime_shift) {
       prime_shift = false;
@@ -1984,6 +5332,153 @@ int menu_getkey(int allow_suspend, const char *menu, const char *menu_shift, con
 int getkey(int allow_suspend){
   return menu_getkey(allow_suspend,0,0,0,0);
 }
+
+#if !defined __EMSCRIPTEN__
+// ---- a computation in its own thread (the native app): the main thread keeps reading the keys.
+// AC/ON (On, Esc, annul; Esc of the PC): a break request, giac stops at its next control_c (the
+// status line says so); shift AC/ON (Off; shift Esc): the thread is cancelled at once (giac's
+// state may be left inconsistent: save, quit, start again). SDL is used by the main thread only:
+// the worker's sync_screen marks the screen to show, its getkey is read by the main thread.
+// The calculator (Linux): the same, its stack as large as the main thread's (its limit, 8 MB by
+// default: reserved, the pages used only taken)
+#include <pthread.h>
+#ifdef TARGET_ARM
+#include <sys/resource.h>
+#endif
+static pthread_t sdk_main_th,sdk_worker_th;
+static volatile int sdk_worker_on=0;
+static pthread_mutex_t sdk_wm=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sdk_wc=PTHREAD_COND_INITIALIZER;
+static int sdk_rq=0,sdk_rq_allow,sdk_rq_bg,sdk_rq_res; // 1: a key asked by the worker, 2: read
+static const char * sdk_rq_m,* sdk_rq_ms,* sdk_rq_ma;
+static int sdk_in_worker(void){
+  return sdk_worker_on && !pthread_equal(pthread_self(),sdk_main_th);
+}
+static int sdk_worker_menu_getkey(int allow_suspend,const char * menu,const char * menu_shift,const char * menu_alpha,int menubg){
+  pthread_mutex_lock(&sdk_wm);
+  sdk_rq_allow=allow_suspend; sdk_rq_m=menu; sdk_rq_ms=menu_shift; sdk_rq_ma=menu_alpha; sdk_rq_bg=menubg;
+  sdk_rq=1;
+  while (sdk_rq!=2)
+    pthread_cond_wait(&sdk_wc,&sdk_wm);
+  sdk_rq=0;
+  const int r=sdk_rq_res;
+  pthread_mutex_unlock(&sdk_wm);
+  return r;
+}
+struct sdk_work { void (*fn)(void *); void * arg; volatile int done; };
+static void * sdk_worker_main(void * p){
+  struct sdk_work * w=(struct sdk_work *)p;
+  pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS,0);
+  w->fn(w->arg);
+  w->done=1;
+  return 0;
+}
+// fn(arg) in a thread of its own (the main thread: the keys, the screen); 0 done, 1 cancelled
+// (shift AC/ON), 2 cancelled by closing the window
+int sdk_run_worker(void (*fn)(void *),void * arg){
+  static struct sdk_work w;
+  sdk_main_th=pthread_self();
+  w.fn=fn; w.arg=arg; w.done=0;
+  sdk_worker_break=sdk_worker_dirty=0;
+  sdk_rq=0;
+  memset(custom_keystate,0,NKEYS);
+  pthread_attr_t at;
+  pthread_attr_init(&at);
+#ifdef TARGET_ARM
+  { size_t st=(size_t)8<<20;
+    struct rlimit rl;
+    if (!getrlimit(RLIMIT_STACK,&rl) && rl.rlim_cur!=RLIM_INFINITY && rl.rlim_cur>=((rlim_t)1<<20)) st=rl.rlim_cur;
+    pthread_attr_setstacksize(&at,st); }
+#else
+  pthread_attr_setstacksize(&at,(size_t)256<<20); // (giac's recursions: the main thread's stack is large too)
+#endif
+  sdk_worker_on=1;
+  if (pthread_create(&sdk_worker_th,&at,sdk_worker_main,&w)){ // no thread: here
+    pthread_attr_destroy(&at);
+    sdk_worker_on=0;
+    fn(arg);
+    return 0;
+  }
+  pthread_attr_destroy(&at);
+  const int fr=sdk_french();
+  int asked=0,killed=0;
+  while (!w.done){
+    pthread_mutex_lock(&sdk_wm);
+    if (sdk_rq==1){ // a key for the worker: read here
+      pthread_mutex_unlock(&sdk_wm);
+      sdk_worker_on=0; // (menu_getkey here: the real one)
+      const int r=menu_getkey(sdk_rq_allow,sdk_rq_m,sdk_rq_ms,sdk_rq_ma,sdk_rq_bg);
+      sdk_worker_on=1;
+      pthread_mutex_lock(&sdk_wm);
+      sdk_rq_res=r;
+      sdk_rq=2;
+      pthread_cond_broadcast(&sdk_wc);
+    }
+    pthread_mutex_unlock(&sdk_wm);
+    if (sdk_worker_dirty){
+      sdk_worker_dirty=0;
+      sdk_worker_on=0; sync_screen(); sdk_worker_on=1;
+    }
+    SDL_Event e;
+    while (!killed && SDL_PollEvent(&e)){
+      int brk=0,kill=0;
+      sdk_keystate_event(&e); // (keydown in the computation)
+      if (e.type==SDL_QUIT)
+        kill=2;
+      else if (e.type==SDL_KEYDOWN && (e.key.keysym.sym==SDLK_LSHIFT || (e.key.keysym.sym==SDLK_RSHIFT && kbd_layout!=KBD_CASIO && kbd_layout!=KBD_GRAPH90))) // shift (the calculator's: sticky)
+        prime_shift=!prime_shift;
+      else if (e.type==SDL_KEYDOWN && (e.key.keysym.sym==SDLK_ESCAPE || e.key.keysym.sym==SDLK_BACKSPACE || (e.key.keysym.sym==SDLK_RSHIFT && (kbd_layout==KBD_CASIO || kbd_layout==KBD_GRAPH90)))){ // (a Casio keyboard: the right Shift, AC/ON)
+        if ((e.key.keysym.mod & KMOD_SHIFT) || prime_shift) kill=1; else brk=1;
+        prime_shift=0;
+      }
+#ifndef TARGET_ARM
+      else if (e.type==SDL_MOUSEBUTTONDOWN){
+        const vkey * k=find_vkey(e.button.x/sdl_scale,e.button.y/sdl_scale,0,LCD_HEIGHT_PX);
+        if (k && k->keycode==SDLK_LSHIFT){ // shift: for the next key
+          prime_shift=!prime_shift;
+          if (buffer) draw_g2_keyboard(buffer);
+          sdk_worker_on=0; sync_screen(); sdk_worker_on=1;
+        }
+        else if (k && (k->keycode==SDLK_ESCAPE || k->keycode==VK_ESCPHOTO || (k->keycode==VK_DIRECT && (k->code[0]==KEY_CTRL_EXIT || k->code[0]==KEY_CTRL_AC)))){
+          if (prime_shift) kill=1; else brk=1;
+          prime_shift=0;
+          if (buffer) draw_g2_keyboard(buffer);
+        }
+      }
+#endif
+      if (brk){
+        sdk_worker_break=1;
+        if (!asked){
+          asked=1;
+          sdk_worker_on=0;
+          statuslinemsg(fr?"Interruption demandee. Shift AC/ON (Off): arret force":"Break request. Shift AC/ON (Off): kill");
+          sync_screen();
+          sdk_worker_on=1;
+        }
+      }
+      if (kill && !w.done){
+        pthread_cancel(sdk_worker_th);
+        pthread_detach(sdk_worker_th);
+        killed=kill;
+        if (kill==2){ SDL_Event q; memset(&q,0,sizeof(q)); q.type=SDL_QUIT; SDL_PushEvent(&q); } // (the window closed after)
+      }
+    }
+    if (killed)
+      break;
+    SDL_Delay(5);
+  }
+  if (!killed)
+    pthread_join(sdk_worker_th,0);
+  sdk_worker_on=0;
+  sdk_worker_break=0;
+  prime_shift=0; // (a shift pressed for nothing: not for the next key)
+  pthread_mutex_lock(&sdk_wm); sdk_rq=0; pthread_mutex_unlock(&sdk_wm);
+  sync_screen();
+  return killed;
+}
+#else
+int sdk_run_worker(void (*fn)(void *),void * arg){ fn(arg); return 0; } // (the web: here)
+#endif
 
 void GetKey(int * key){
   *key=getkey(true);
@@ -2157,6 +5652,8 @@ void Printf(const char *format, ...) {
 
 void (*offon_handler)(const void * param)=0;
 const void * offon_param=0;
+void (*autosave_handler)(const void * param)=0; // the session saved without a dialog (the web app hidden)
+const void * autosave_param=0;
 volatile unsigned prime_keydown;
 volatile unsigned prime_mousex,prime_mousey,prime_event;
 volatile unsigned prime_keydown=0;
@@ -2435,6 +5932,8 @@ int erase_file(const char * filename){
   return _aremove(buf);
 }
 
+// the buffer of the files read (HPG1_FILEBUFFER bytes, k_csdk.h: 512K; the image of KhiCAS with
+// MicroPython: 7 MB at most, externalappsize of Upsilon; link with -mcpu=arm926ej-s -Wl,--use-blx)
 char hpg1_filebuf[HPG1_FILEBUFFER];
 int _feof(file_descriptor_t *);
 int _fgetc(file_descriptor_t *);
@@ -4790,7 +8289,13 @@ void set_exam_mode(int i){
 }
 #endif // NSPIRE_NEWLIB
 
+#if defined HPG1 || defined HPG2 || defined SDL // not used elsewhere (Numworks: no fb_screen)
 // drawing strings without OS
+#if defined SDL && !defined TARGET_ARM
+#define VGL_PIX_H LCD_HEIGHT_PX // simulators: more rows when the virtual keyboard is hidden
+#else
+#define VGL_PIX_H VIR_LCD_PIX_H
+#endif
 #define COLOR_WHITE 0xffffff
 #define COLOR_BLACK 0
 
@@ -4801,33 +8306,152 @@ static int console_y = 0;
 
 void vGL_set_pixel(unsigned x,unsigned y,int c){
   //if (y==93) printf("glsetp:%d,%d,%d\n",x,y,c);
-  if (x>=VIR_LCD_PIX_W || y>=VIR_LCD_PIX_H)
+  if (x>=LCD_WIDTH_PX || y>=VGL_PIX_H)
     return;
-  fb_screen[x + y * VIR_LCD_PIX_W] = c;
+  fb_screen[x + y * LCD_WIDTH_PX] = c;
 }
 
 void vGL_SetPoint(unsigned int x, unsigned int y, int c)
 {
-  if ((x >= VIR_LCD_PIX_W)) {
-    x = VIR_LCD_PIX_W - 1;
+  if ((x >= LCD_WIDTH_PX)) {
+    x = LCD_WIDTH_PX - 1;
   }
-  if ((y >= VIR_LCD_PIX_H)) {
-    y = VIR_LCD_PIX_H - 1;
+  if ((y >= VGL_PIX_H)) {
+    y = VGL_PIX_H - 1;
   }
   vGL_set_pixel(x,y,c);
 } 
 
 int vGL_GetPoint(unsigned int x,unsigned int y)
 {
-  if ((x >= VIR_LCD_PIX_W)) {
-    x = VIR_LCD_PIX_W - 1;
+  if ((x >= LCD_WIDTH_PX)) {
+    x = LCD_WIDTH_PX - 1;
   }
-  if ((y >= VIR_LCD_PIX_H)) {
-    y = VIR_LCD_PIX_H - 1;
+  if ((y >= VGL_PIX_H)) {
+    y = VGL_PIX_H - 1;
   }
-  return fb_screen[x + y * VIR_LCD_PIX_W];
+  return fb_screen[x + y * LCD_WIDTH_PX];
 }  
     
+#ifdef HIRES_TEXT
+// The text drawn sharper on the native window (sdl_scale 2 or 3): each glyph drawn by vGL_putChar
+// is noted (its cell, char, font, colors, a hash of its pixels); sync_screen, after the stretch,
+// draws again those still there (the same pixels) with the glyphs of k_hires.h, at the window's
+// resolution. Everything else (and the text partly overwritten) stays as the enlarged pixels.
+#include "k_hires.h"
+typedef struct { short x,y; unsigned char ch,fs,used; unsigned fg,bg,hash; } hires_cell;
+enum { HIRES_N=16384 }; // a hash table (position -> cell), linear probing
+static hires_cell hires_tab[HIRES_N],hires_live[HIRES_N];
+static int hires_count;
+static unsigned hires_hash(int x0,int y0,int w,int h){
+  unsigned k=2166136261u;
+  for (int y=y0;y<y0+h;++y){
+    const unsigned * p=fb_screen+y*LCD_WIDTH_PX+x0;
+    for (int x=0;x<w;++x)
+      k=(k^p[x])*16777619u;
+  }
+  return k;
+}
+static int hires_fi(int fs){ return fs==8?0:fs==12?1:fs==14?2:fs==16?3:-1; }
+static const int hires_w[4]={5,6,7,8},hires_h[4]={8,12,14,16};
+static void hires_put(const hires_cell * c){
+  int i=(((unsigned)c->x*73856093u)^((unsigned)c->y*19349663u))&(HIRES_N-1);
+  for (int n=0;n<HIRES_N;++n,i=(i+1)&(HIRES_N-1)){
+    if (hires_tab[i].used && (hires_tab[i].x!=c->x || hires_tab[i].y!=c->y))
+      continue;
+    if (!hires_tab[i].used){
+      if (hires_count>=HIRES_N*3/4) // full: forgotten (drawn enlarged until drawn again)
+        return;
+      ++hires_count;
+    }
+    hires_tab[i]=*c;
+    hires_tab[i].used=1;
+    return;
+  }
+}
+static void hires_note(int x0,int y0,char ch,int fg,int bg,int fs){
+  const int f=hires_fi(fs);
+  if (!sdk_hires_text || (sdl_scale!=2 && sdl_scale!=3) || f<0 || ch<32 || ch>126 || !buffer || x0<0 || y0<0 || x0+hires_w[f]>LCD_WIDTH_PX || y0+hires_h[f]>buffer->h) // (the keyboard under the screen too)
+    return;
+  hires_cell c;
+  c.x=x0; c.y=y0; c.ch=ch; c.fs=f; c.used=1; c.fg=fg; c.bg=bg;
+  c.hash=hires_hash(x0,y0,hires_w[f],hires_h[f]);
+  hires_put(&c);
+}
+// the glyph of char ch in font f at scale s: a coverage 0..15 per pixel (decoded once)
+static const unsigned char * hires_glyph(int s,int f,int ch){
+  static unsigned char * cache[2][4][95];
+  unsigned char ** g=&cache[s-2][f][ch-32];
+  if (!*g){
+    static const char * const src[2][4]={{hires_2_5x8,hires_2_6x12,hires_2_7x14,hires_2_8x16},{hires_3_5x8,hires_3_6x12,hires_3_7x14,hires_3_8x16}};
+    const int n=hires_w[f]*hires_h[f]*s*s;
+    const char * p=src[s-2][f]+(ch-32)*n;
+    *g=(unsigned char *)malloc(n);
+    if (!*g)
+      return 0;
+    for (int i=0;i<n;++i)
+      (*g)[i]=p[i]<='9'?p[i]-'0':p[i]-'a'+10;
+  }
+  return *g;
+}
+static unsigned hires_mix(unsigned fg,unsigned bg,int a){ // a: 0 (bg) .. 15 (fg)
+  unsigned r=fg&0xff000000u; // (the alpha of the canvas's pixels)
+  for (int k=0;k<24;k+=8){
+    const int cf=(fg>>k)&0xff,cb=(bg>>k)&0xff;
+    r|=(unsigned)((cb*(15-a)+cf*a+7)/15)<<k;
+  }
+  return r;
+}
+// after the stretch to the window: the glyphs still on the screen at the window's resolution;
+// the others forgotten
+static void hires_draw(void){
+  const int s=sdl_scale;
+  if (!sdk_hires_text || (s!=2 && s!=3) || !screen || !buffer || !fb_screen)
+    return;
+  int n=0;
+  for (int i=0;i<HIRES_N;++i){
+    const hires_cell * c=&hires_tab[i];
+    if (c->used && c->y+hires_h[c->fs]<=buffer->h && c->x+hires_w[c->fs]<=LCD_WIDTH_PX && hires_hash(c->x,c->y,hires_w[c->fs],hires_h[c->fs])==c->hash)
+      hires_live[n++]=*c;
+  }
+  memset(hires_tab,0,sizeof(hires_tab));
+  hires_count=0;
+  if (SDL_MUSTLOCK(screen))
+    SDL_LockSurface(screen);
+  const int pitch=screen->pitch/4;
+  for (int k=0;k<n;++k){
+    const hires_cell * c=&hires_live[k];
+    hires_put(c);
+    const int W=hires_w[c->fs]*s,H=hires_h[c->fs]*s;
+    const unsigned char * g=hires_glyph(s,c->fs,c->ch);
+    if (!g || (c->x+hires_w[c->fs])*s>screen->w || (c->y+hires_h[c->fs])*s>screen->h)
+      continue;
+    for (int y=0;y<H;++y){
+      unsigned * p=(unsigned *)screen->pixels+(c->y*s+y)*pitch+c->x*s;
+      for (int x=0;x<W;++x,++g){
+        const int a=*g;
+        p[x]=a==0?c->bg:a==15?c->fg:hires_mix(c->fg,c->bg,a);
+      }
+    }
+  }
+  if (SDL_MUSTLOCK(screen))
+    SDL_UnlockSurface(screen);
+}
+#ifdef SDL2
+static void sdl2_hires(void){
+  hires_stretch();
+  hires_draw();
+}
+#endif
+#if defined SDL2 && !defined __EMSCRIPTEN__
+static void hires_reset(void){
+  memset(hires_tab,0,sizeof(hires_tab));
+  memset(hires_live,0,sizeof(hires_live));
+  hires_count=0;
+}
+#endif
+#endif
+
 void vGL_putChar(int x0, int y0, char ch, int fg, int bg, int fontSize) {
   int font_w;
   int font_h;
@@ -4869,8 +8493,8 @@ void vGL_putChar(int x0, int y0, char ch, int fg, int bg, int fontSize) {
 
   while (y < font_h) {
     while (x < font_w) {
-      if (((x0 + x) < VIR_LCD_PIX_W) && ((y0 + y) < VIR_LCD_PIX_H))
-	//fb_screen[(x0 + x) + VIR_LCD_PIX_W * (y0 + y)] = ((*pCh << x) & 0x80U)?fg:bg;
+      if (((x0 + x) < LCD_WIDTH_PX) && ((y0 + y) < VGL_PIX_H))
+	//fb_screen[(x0 + x) + LCD_WIDTH_PX * (y0 + y)] = ((*pCh << x) & 0x80U)?fg:bg;
 	vGL_set_pixel(x0+x,y0+y, ((*pCh << x) & 0x80U)?fg:bg);
       x++;
     }
@@ -4878,7 +8502,10 @@ void vGL_putChar(int x0, int y0, char ch, int fg, int bg, int fontSize) {
     y++;
     pCh++;
   }
-
+#ifdef HIRES_TEXT
+  if (y0+font_h<=VGL_PIX_H) // (a char of the screen cut at its bottom: not drawn over the keyboard in high resolution)
+    hires_note(x0,y0,ch,fg,bg,fontSize);
+#endif
 }
 
 int vGL_putString(int x0, int y0, const char *s, int fg, int bg, int fontSize) {
@@ -4910,11 +8537,11 @@ int vGL_putString(int x0, int y0, const char *s, int fg, int bg, int fontSize) {
       vGL_putChar((x0) + x, (y0) + y, *s, fg, bg, fontSize);
       s++;
       x += font_w;
-      if (x > VIR_LCD_PIX_W) {
+      if (x > LCD_WIDTH_PX) {
 	break; // or wrap next line?
 	x = 0;
 	y += font_h;
-	if (y > VIR_LCD_PIX_H) {
+	if (y > VGL_PIX_H) {
 	  break;
 	}
       }
@@ -4926,23 +8553,23 @@ int vGL_putString(int x0, int y0, const char *s, int fg, int bg, int fontSize) {
 
 
 void vGL_clearArea(unsigned int x0, unsigned int y0, unsigned int x1, unsigned int y1) {
-  if ((x0 >= VIR_LCD_PIX_W)) {
-    x0 = VIR_LCD_PIX_W - 1;
+  if ((x0 >= LCD_WIDTH_PX)) {
+    x0 = LCD_WIDTH_PX - 1;
   }
-  if ((y0 >= VIR_LCD_PIX_H)) {
-    y0 = VIR_LCD_PIX_H - 1;
+  if ((y0 >= VGL_PIX_H)) {
+    y0 = VGL_PIX_H - 1;
   }
-  if ((x1 >= VIR_LCD_PIX_W)) {
-    x1 = VIR_LCD_PIX_W - 1;
+  if ((x1 >= LCD_WIDTH_PX)) {
+    x1 = LCD_WIDTH_PX - 1;
   }
-  if ((y1 >= VIR_LCD_PIX_H)) {
-    y1 = VIR_LCD_PIX_H - 1;
+  if ((y1 >= VGL_PIX_H)) {
+    y1 = VGL_PIX_H - 1;
   }
 
   printf("clra:%d,%d,%d,%d\n", x0, x1, y0, y1);
   for (int y = y0; y < y1; y++){
     for (int x = x0; x < x1; x++) {
-      vGL_set_pixel(x,y,COLOR_WHITE); // fb_screen[x + y * VIR_LCD_PIX_W] = COLOR_WHITE;
+      vGL_set_pixel(x,y,COLOR_WHITE); // fb_screen[x + y * LCD_WIDTH_PX] = COLOR_WHITE;
     }
   }    
     
@@ -4950,23 +8577,23 @@ void vGL_clearArea(unsigned int x0, unsigned int y0, unsigned int x1, unsigned i
 
 void vGL_setArea(unsigned int x0, unsigned int y0, unsigned int x1, unsigned int y1, unsigned int color) 
 {
-  if ((x0 >= VIR_LCD_PIX_W)) {
-    x0 = VIR_LCD_PIX_W - 1;
+  if ((x0 >= LCD_WIDTH_PX)) {
+    x0 = LCD_WIDTH_PX - 1;
   }
-  if ((y0 >= VIR_LCD_PIX_H)) {
-    y0 = VIR_LCD_PIX_H - 1;
+  if ((y0 >= VGL_PIX_H)) {
+    y0 = VGL_PIX_H - 1;
   }
-  if ((x1 >= VIR_LCD_PIX_W)) {
-    x1 = VIR_LCD_PIX_W - 1;
+  if ((x1 >= LCD_WIDTH_PX)) {
+    x1 = LCD_WIDTH_PX - 1;
   }
-  if ((y1 >= VIR_LCD_PIX_H)) {
-    y1 = VIR_LCD_PIX_H - 1;
+  if ((y1 >= VGL_PIX_H)) {
+    y1 = VGL_PIX_H - 1;
   }
 
   for (int y = y0; y < y1; y++)
     for (int x = x0; x < x1; x++) {
       {
-	vGL_set_pixel(x,y,color); // fb_screen[x + y * VIR_LCD_PIX_W] = color;
+	vGL_set_pixel(x,y,color); // fb_screen[x + y * LCD_WIDTH_PX] = color;
       }
     }
 
@@ -7668,3 +11295,53 @@ const unsigned char VGA_Ascii_8x16[] =              // ASCII
 	0x00,0x00,0x00,0x00,0x10,0x38,0x6C,0xC6,  // --
 	0xC6,0xC6,0xFE,0x00,0x00,0x00,0x00,0x00,
 };
+#endif // HPG1 || HPG2 || SDL
+
+#if defined SDL2 && !defined __EMSCRIPTEN__
+// the window resized to W x H pixels (a window manager): the screen of sdl_scale pixels by pixel
+// of the calculator, as wide (320 or more) and as high (the keyboard shown and 216 rows or more)
+// as it gives; the surfaces and the texture made again, the keyboard drawn; 1 if changed
+static int sdl2_resize(int W,int H){
+  if (!sdl2_window || !sdl2_renderer || sdl_scale<1) return 0;
+  int w=W/sdl_scale,h=H/sdl_scale;
+  if (w<VIR_LCD_PIX_W) w=VIR_LCD_PIX_W;
+  if (w>4096) w=4096;
+  const int oldw=sdk_lcd_width,oldh=win_h();
+  sdk_lcd_width=w;
+  const int hid=kbd_hidden,az=kbd_azerty;
+  kbd_hidden=kbd_azerty=0;
+  const int minh=216+kbd_area_h(); // (the keyboard of the calculator of this width)
+  kbd_hidden=hid;
+  kbd_azerty=az;
+  if (h<minh) h=minh;
+  if (w==oldw && h==oldh) return 0;
+  const int hs=sdk_hires_text && (sdl_scale==2 || sdl_scale==3)?sdl_scale:1;
+  SDL_Texture * t=SDL_CreateTexture(sdl2_renderer,SDL_PIXELFORMAT_RGB888,SDL_TEXTUREACCESS_STREAMING,w*hs,h*hs);
+  SDL_Surface * b=t?SDL_CreateRGBSurfaceWithFormat(0,w,h,32,SDL_PIXELFORMAT_RGB888):0;
+  SDL_Surface * sc=hs>1 && b?SDL_CreateRGBSurfaceWithFormat(0,w*hs,h*hs,32,SDL_PIXELFORMAT_RGB888):b;
+  if (!t || !b || !sc){ // (no memory: as before)
+    if (sc && sc!=b) SDL_FreeSurface(sc);
+    if (b) SDL_FreeSurface(b);
+    if (t) SDL_DestroyTexture(t);
+    sdk_lcd_width=oldw;
+    return 0;
+  }
+  if (screen && screen!=buffer) SDL_FreeSurface(screen);
+  if (buffer) SDL_FreeSurface(buffer);
+  if (sdl2_texture) SDL_DestroyTexture(sdl2_texture);
+  sdl2_texture=t;
+  buffer=b;
+  screen=sc;
+  fb_screen=buffer->pixels;
+#ifdef HIRES_TEXT
+  hires_reset();
+#endif
+  win_h_px=h;
+  sdk_lcd_height=kbd_hidden?hidden_lcd_height():shown_lcd_height();
+  SDL_FillRect(buffer,NULL,0xffffff);
+  build_vkeys();
+  draw_g2_keyboard(buffer);
+  printf("window %dx%d: screen %dx%d\n",W,H,LCD_WIDTH_PX,LCD_HEIGHT_PX);
+  return 1;
+}
+#endif

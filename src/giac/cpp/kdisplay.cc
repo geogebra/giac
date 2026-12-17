@@ -21,7 +21,9 @@
 const char fourier_url[]="https://www-fourier.univ-grenoble-alpes.fr/~parisse/";
 
 #define MAX_DISP_RADIUS 2048 // max displayable circle radius in pixels 
+#ifndef KHICAS_CONFIG_H // (native KhiCAS built by giac: config.h.khicas force-included)
 #include "config.h"
+#endif
 #include "giacPCH.h"
 #if defined HAVE_UNISTD_H && !defined NUMWORKS && !defined HP39 && !defined HPG1
 #include <dirent.h>
@@ -940,6 +942,9 @@ namespace giac {
       if (key==KEY_SHUTDOWN)
 	return key;
       if (key==KEY_CTRL_MENU){
+#ifdef __EMSCRIPTEN__ // the web app: MENU closes the menu (not its last item, Quit: the app not left by MENU MENU)
+	return MENU_RETURN_EXIT;
+#endif
 	menu->selection=menu->numitems;
 	return MENU_RETURN_SELECTION;
       }

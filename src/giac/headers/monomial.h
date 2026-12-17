@@ -840,10 +840,10 @@ namespace giac {
     // binomial(aa+d,d)*binomial(bb+d,d) > binomial(aa+bb+d,d)
     int aa=total_degree(ita_begin->index),bb=total_degree(itb_begin->index);
     double r;
-    double factoriald=std::lgamma(d+1);
-    // double factorialaa=std::lgamma(aa+1),factorialbb=std::lgamma(bb+1);
-    // double factorialaad=std::lgamma(aa+d+1),factorialbbd=std::lgamma(bb+d+1);
-    double factorialaabbd=std::lgamma(aa+bb+d+1),factorialaabb=std::lgamma(aa+bb+1);
+    double factoriald=::lgamma(d+1);
+    // double factorialaa=::lgamma(aa+1),factorialbb=::lgamma(bb+1);
+    // double factorialaad=::lgamma(aa+d+1),factorialbbd=::lgamma(bb+d+1);
+    double factorialaabbd=::lgamma(aa+bb+d+1),factorialaabb=::lgamma(aa+bb+1);
     r=std::exp(factorialaabbd-(factorialaabb+factoriald));
     if (debug_infolevel)
       CERR << "// " << CLOCK() << " Mul degree " << aa << "+" << bb << " size " << asize << "*" << bsize << "=" << asize*bsize << " max " << r << '\n';

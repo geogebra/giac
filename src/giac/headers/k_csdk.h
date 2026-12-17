@@ -300,7 +300,9 @@ int sdk_open_url(const char * url,const char * label);
 #endif
   
 #if defined HPG1 || defined HPG2 || defined SDL
+#if !defined HPG1 || defined HPG2 // (the G1: OSSleep(short) of its SDK, muteki/threading.h; giacPCH.h declares it for giac)
   void OSSleep(int ms);
+#endif
   void SysPowerOff(void);  
   int wait_key_released(int T); // also wait for mouse released
   int menu_getkey(int allow_suspend,const char * menu,const char * menushift,const char * menualpha,int menubg); // getkey with 3 menus
@@ -308,7 +310,7 @@ int sdk_open_url(const char * url,const char * label);
   extern const void * offon_param;
   extern void (*autosave_handler)(const void *); // the session saved without a dialog (the web app hidden or closed)
   extern const void * autosave_param;
-#define HPG1_FILEBUFFER 512*1024
+#define HPG1_FILEBUFFER 512*1024 // (the G1: the largest file read, a session, a script)
   unsigned getbrightness();
   short setbrightness(short level);
 #define COLOR_ORANGE ((31<<11)|(7<<5)|31)

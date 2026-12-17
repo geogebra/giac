@@ -237,6 +237,15 @@ namespace giac {
   // multimodular gbasis with several primes in parallel (Linux, several NUMA nodes):
   // the threads of a prime run on the same node
   bool gbasis_numa=true;
+  // (defined here: also used by solve.cc for KHICAS, where the rest of the code is not compiled)
+  bool gbasis_band=true; // 31 bits primes: S-pairs rows reduced by bands of 4 (SIMD)
+  // cofactors: select the pairs by sugar (cofactors of lower degree in most cases)
+  bool gbasis_coeffs_sugar=false;
+  int gbasis_coeffs_sugar_slack=2; // pairs with sugar <= minimal sugar+slack selected by lcm degree
+  bool gbasis_coeffs_f4=true; // cofactors: F4 steps with cofactor tracking (zf4cof) instead of Buchberger steps
+  bool gbasis_coeffs_f4_sugar=false; // F4 steps with cofactors: pairs selected by sugar
+  bool gbasis_band_ll=true; // 55 bits primes: no gain single-threaded (compute bound) but less memory traffic, big gain with many threads (cyclic9 32 threads: -24% CPU)
+  int gbasis_recon_threads=1; // 1: parallel reconstruction if threads>1, 0: sequential
   double gbasis_echelon_maxcoeffs=4e7;
 
   // Linux: resident memory (VmRSS), peak since the last reset (VmHWM), available memory, in bytes, 0 if unknown
@@ -14947,13 +14956,6 @@ template<class tdeg_t,class modint_t>
 #ifdef TDEG64_POOL
   thread_local tdeg64_pool_t tdeg64_pool;
 #endif
-  bool gbasis_band=true; // 31 bits primes: S-pairs rows reduced by bands of 4 (SIMD)
-  // cofactors: select the pairs by sugar (cofactors of lower degree in most cases)
-  bool gbasis_coeffs_sugar=false;
-  int gbasis_coeffs_sugar_slack=2; // pairs with sugar <= minimal sugar+slack selected by lcm degree
-  bool gbasis_coeffs_f4=true; // cofactors: F4 steps with cofactor tracking (zf4cof) instead of Buchberger steps
-  bool gbasis_coeffs_f4_sugar=false; // F4 steps with cofactors: pairs selected by sugar
-  bool gbasis_band_ll=true; // 55 bits primes: no gain single-threaded (compute bound) but less memory traffic, big gain with many threads (cyclic9 32 threads: -24% CPU)
 
   template<class modint_t,class modint_t2>
   struct band_t {
@@ -21154,7 +21156,16 @@ void G_idn(vector<unsigned> & G,size_t s){
     rur_cmat_cache_t():p(0),S(0),gbsize(0),gbptr(0){}
     void clear(){ M.clear(); done.clear(); p=0; S=0; gbsize=0; gbptr=0; }
   };
-  thread_local rur_cmat_cache_t rur_cmat_cache;
+  // the cache is reached through a pointer: a thread_local object with a non trivial
+  // destructor crashes at thread exit with mingw (emutls/winpthreads), like tdeg64_pool
+  thread_local rur_cmat_cache_t * rur_cmat_cacheptr=0;
+  inline rur_cmat_cache_t & rur_cmat_cache(){
+    if (!rur_cmat_cacheptr) rur_cmat_cacheptr=new rur_cmat_cache_t;
+    return *rur_cmat_cacheptr;
+  }
+  inline void rur_cmat_release(){
+    if (rur_cmat_cacheptr){ delete rur_cmat_cacheptr; rur_cmat_cacheptr=0; }
+  }
   int rur_sparse_mult=1; // use coordinate multiplication matrices for linear forms
   int rur_separate_general=1; // 1: separating form search and RUR in the general case (rur_general)
   // set in rur_compute: rur_minpoly may return as soon as s is known not to be cyclic
@@ -21162,12 +21173,12 @@ void G_idn(vector<unsigned> & G,size_t s){
   struct rur_cmat_guard {
     bool save;
     rur_cmat_guard():save(rur_quick_noncyclic){ rur_quick_noncyclic=rur_separate_general!=0; }
-    ~rur_cmat_guard(){ rur_cmat_cache.clear(); rur_quick_noncyclic=save; }
+    ~rur_cmat_guard(){ rur_cmat_release(); rur_quick_noncyclic=save; }
   };
 
   template<class tdeg_t,class modint_t,class modint_t2>
   const rur_cmat_t & rur_cmat_get(const vectpolymod<tdeg_t,modint_t> & gbmod,const polymod<tdeg_t,modint_t> & lm,int p,int i){
-    rur_cmat_cache_t & C=rur_cmat_cache;
+    rur_cmat_cache_t & C=rur_cmat_cache();
     int S=int(lm.coord.size()),d=rur_dim(lm.dim,lm.order);
     if (C.p!=p || C.S!=S || C.gbsize!=int(gbmod.size()) || C.gbptr!=(const void *)&gbmod.front() || int(C.M.size())!=d){
       C.clear();
@@ -22474,6 +22485,14 @@ void G_idn(vector<unsigned> & G,size_t s){
     return ptr;
   }
 
+  // entry point of the threads created by rur_try_forms: free the thread cache before exit
+  template<class tdeg_t>
+  void * rur_try_thread_spawned(void * ptr){
+    rur_try_thread<tdeg_t>(ptr);
+    rur_cmat_release();
+    return ptr;
+  }
+
   // test the forms of tasks, in parallel if possible
   template<class tdeg_t>
   void rur_try_forms(vector< rur_try_task_t<tdeg_t> > & tasks){
@@ -22483,7 +22502,7 @@ void G_idn(vector<unsigned> & G,size_t s){
       vector<pthread_t> tab(n);
       vector<bool> created(n,false);
       for (int j=0;j<n-1;++j)
-        created[j]=pthread_create(&tab[j],(pthread_attr_t *) NULL,rur_try_thread<tdeg_t>,(void *) &tasks[j])==0;
+        created[j]=pthread_create(&tab[j],(pthread_attr_t *) NULL,rur_try_thread_spawned<tdeg_t>,(void *) &tasks[j])==0;
       rur_try_thread<tdeg_t>((void *) &tasks[n-1]);
       for (int j=0;j<n-1;++j){
         if (created[j]){
@@ -23582,7 +23601,6 @@ void G_idn(vector<unsigned> & G,size_t s){
   // the elements of a window are reconstructed and checked modulo the current prime in
   // parallel, the results are used in order by the sequential loop
   // (same results as the sequential loop, the work after the first failure is lost)
-  int gbasis_recon_threads=1; // 1: parallel reconstruction if threads>1, 0: sequential
   template<class tdeg_t,class modint_t>
   struct gbasis_check_task_t {
     const vectpoly8<tdeg_t> * V;

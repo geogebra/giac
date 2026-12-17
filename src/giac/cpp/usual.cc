@@ -5225,7 +5225,7 @@ namespace giac {
   static string printasincdec(const gen & feuille,char ch,bool tex,GIAC_CONTEXT){
     if (feuille.type!=_VECT){
       string s(tex?gen2tex(feuille,contextptr):feuille.print(contextptr));
-      return xcas_mode(contextptr)?((s+string(":=")+s+ch)+'1'):((s+ch)+ch);
+      return (xcas_mode(contextptr) && s.size()<=1024)?((s+string(":=")+s+ch)+'1'):((s+ch)+ch);
     }
     vecteur & v = *feuille._VECTptr;
     if (v.size()!=2)
@@ -5234,7 +5234,7 @@ namespace giac {
     gen & b=v.back();
     string sa((tex?gen2tex(a,contextptr):a.print(contextptr)));
     string sb((tex?gen2tex(b,contextptr):b.print(contextptr)));
-    return xcas_mode(contextptr)?sa+":="+sa+ch+sb:(sa+ch+'='+sb);
+    return (xcas_mode(contextptr) && sa.size()<=1024)?(sa+":="+sa+ch+sb):(sa+ch+'='+sb);
   }
 
   static string printasincrement(const gen & feuille,const char * sommetstr,GIAC_CONTEXT){

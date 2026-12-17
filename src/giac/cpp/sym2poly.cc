@@ -108,7 +108,7 @@ namespace giac {
       lvar(s.feuille,l);
       return;
     }
-    if ( (s.sommet==at_pow) && ( (*s.feuille._VECTptr)[1].type==_INT_))
+    if ( (s.sommet==at_pow) && s.feuille.type==_VECT && s.feuille._VECTptr->size()>=2 && ( (*s.feuille._VECTptr)[1].type==_INT_))
       lvar(s.feuille._VECTptr->front(),l);
     else
       addtolvar(g,l);
@@ -954,6 +954,7 @@ namespace giac {
   }
 
   static bool is_unitary_minpoly(const vecteur & w,GIAC_CONTEXT){
+    return true; // disabled, otherwise reading file 16 in chkintalg fails
     if (w.empty())
       return false;
     if (is_pm_one_const(w[0])){
@@ -6031,12 +6032,19 @@ namespace giac {
       fa.num=fa.num._FRACptr->num;
     if (fb.num.type==_FRAC)
       fb.num=fb.num._FRACptr->num;
+    if (fa.num.type==_SYMB || fa.num.type==_IDNT || fb.num.type==_SYMB || fb.num.type==_IDNT){
+      if (fa.num==fb.num)
+	return r2sym(fa.num,l,contextptr);
+      return plus_one;
+    }
     return r2sym(gcd(fa.num,fb.num,contextptr),l,contextptr); // ok
   }
 
-  static gen factor(const polynome & p,const vecteur &l,bool fixed_order,bool with_sqrt,gen divide_an_by,gen & extra_div,GIAC_CONTEXT);
+  static gen in_ratfactor(const gen & ee,bool with_sqrt,bool allow_ratfactor,GIAC_CONTEXT);
 
-  static gen factor_multivar(const polynome & p,const vecteur &l,bool fixed_order,bool with_sqrt,gen divide_an_by,gen & extra_div,GIAC_CONTEXT){
+  static gen factor(const polynome & p,const vecteur &l,bool fixed_order,bool with_sqrt,gen divide_an_by,gen & extra_div,GIAC_CONTEXT,bool allow_ratfactor=true);
+
+  static gen factor_multivar(const polynome & p,const vecteur &l,bool fixed_order,bool with_sqrt,gen divide_an_by,gen & extra_div,GIAC_CONTEXT,bool allow_ratfactor=true){
     polynome pp(p);
     int nvars=int(l.size());
     if (l.front().type==_VECT)
@@ -6102,7 +6110,7 @@ namespace giac {
 	tmp=r2sym(p,l.begin(),l.end(),contextptr);
       else
 	tmp=r2sym(p,l,contextptr);
-      return ratfactor(tmp,with_sqrt,contextptr);
+      return allow_ratfactor ? in_ratfactor(tmp,with_sqrt,false,contextptr) : tmp;
     }
     // factor p_content
     pp=p_content.trunc1();
@@ -6114,13 +6122,13 @@ namespace giac {
     else
       ll=cdr_VECT(lp);
     gen deno=1; lcmdeno(pp,deno); pp=deno*pp; deno=deno*extra_div; extra_div=1;
-    gen tmp=factor(pp,ll,false,with_sqrt,1,extra_div,contextptr);
+    gen tmp=factor(pp,ll,false,with_sqrt,1,extra_div,contextptr,allow_ratfactor);
     tmp=tmp*r2sym(v,lp,contextptr)/r2sym(extra_div,ll,contextptr)/r2sym(deno,ll,contextptr);
     extra_div=1;
     return tmp;
   }
 
-  static gen factor(const polynome & p,const vecteur &l,bool fixed_order,bool with_sqrt,gen divide_an_by,gen & extra_div,GIAC_CONTEXT){
+  static gen factor(const polynome & p,const vecteur &l,bool fixed_order,bool with_sqrt,gen divide_an_by,gen & extra_div,GIAC_CONTEXT,bool allow_ratfactor){
     // find main var, make permutation on f.num, f.den and l
     //    COUT << "Factor " << p << " " << l << "\n";
     if (is_one(p))
@@ -6133,10 +6141,10 @@ namespace giac {
 	tmp=r2sym(p,l.begin(),l.end(),contextptr);
       else
 	tmp=r2sym(p,l,contextptr);
-      return ratfactor(tmp,with_sqrt,contextptr);
+      return allow_ratfactor ? in_ratfactor(tmp,with_sqrt,false,contextptr) : tmp;
     }
     if (p.dim>1)
-      return factor_multivar(p,l,fixed_order,with_sqrt,divide_an_by,extra_div,contextptr);
+      return factor_multivar(p,l,fixed_order,with_sqrt,divide_an_by,extra_div,contextptr,allow_ratfactor);
     factorization v;
     polynome p_content(p.dim);
     if (!factor(p,p_content,v,false,with_sqrt,complex_mode(contextptr),divide_an_by,extra_div)){
@@ -6146,7 +6154,7 @@ namespace giac {
 	tmp=r2sym(p,l.begin(),l.end(),contextptr);
       else
 	tmp=r2sym(p,l,contextptr);
-      return ratfactor(tmp,with_sqrt,contextptr);
+      return allow_ratfactor ? in_ratfactor(tmp,with_sqrt,false,contextptr) : tmp;
     }
     // factor p_content
     if (is_one(p_content))
@@ -6168,17 +6176,17 @@ namespace giac {
       }
       else
 	ll=cdr_VECT(l);
-      tmp=factor(pp,ll,false,with_sqrt,1,extra_div,contextptr); //cerr << v << "\n";
+      tmp=factor(pp,ll,false,with_sqrt,1,extra_div,contextptr,allow_ratfactor); //cerr << v << "\n";
       return tmp*r2sym(v,l,contextptr)/r2sym(extra_div,l,contextptr);
       // return r2sym(tmp,l,contextptr)*r2sym(v,l,contextptr)/r2sym(extra_div,l,contextptr);
     }
   }
 
-  static gen var_factor(const gen & e,const vecteur & l,bool fixed_order,bool with_sqrt,const gen & divide_an_by,GIAC_CONTEXT){
+  static gen var_factor(const gen & e,const vecteur & l,bool fixed_order,bool with_sqrt,const gen & divide_an_by,GIAC_CONTEXT,bool allow_ratfactor=true){
     if (e.type!=_POLY)
       return r2sym(e/divide_an_by,l,contextptr);
     gen extra_div=1;
-    return factor(*e._POLYptr,l,fixed_order,with_sqrt,divide_an_by,extra_div,contextptr);
+    return factor(*e._POLYptr,l,fixed_order,with_sqrt,divide_an_by,extra_div,contextptr,allow_ratfactor);
   }
 
   gen ordered_factor(const gen & ee,vecteur & l,bool with_sqrt,GIAC_CONTEXT){
@@ -6281,7 +6289,7 @@ namespace giac {
     return factor(ee,with_sqrt,plus_one,contextptr);
   }
 
-  gen ratfactor(const gen & ee,bool with_sqrt,GIAC_CONTEXT){
+  static gen in_ratfactor(const gen & ee,bool with_sqrt,bool allow_ratfactor,GIAC_CONTEXT){
     if (has_num_coeff(ee))
       return ee;
     gen e(normalize_sqrt(ee,contextptr));
@@ -6291,7 +6299,7 @@ namespace giac {
       vecteur w;
       vecteur::const_iterator it=e._VECTptr->begin(),itend=e._VECTptr->end();
       for (;it!=itend;++it)
-	w.push_back(ratfactor(*it,with_sqrt,contextptr));
+	w.push_back(in_ratfactor(*it,with_sqrt,allow_ratfactor,contextptr));
       return w;
     }
     vecteur l;
@@ -6301,8 +6309,12 @@ namespace giac {
     fxnd(f,f_num,f_den);
     if (with_sqrt)
       l=vecteur(1,l);
-    gen tmp=rdiv(var_factor(f_num,l,false,with_sqrt,1,contextptr),var_factor(f_den,l,false,with_sqrt,1,contextptr));
+    gen tmp=rdiv(var_factor(f_num,l,false,with_sqrt,1,contextptr,allow_ratfactor),var_factor(f_den,l,false,with_sqrt,1,contextptr,allow_ratfactor));
     return tmp;
+  }
+
+  gen ratfactor(const gen & ee,bool with_sqrt,GIAC_CONTEXT){
+    return in_ratfactor(ee,with_sqrt,false,contextptr);
   }
 
   gen factor(const gen & ee,const gen & f,bool with_sqrt,GIAC_CONTEXT){

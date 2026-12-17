@@ -2756,11 +2756,11 @@ namespace giac {
   static double pas_lnbeta(double a,double b){
     double s=std::min(a,b),g=std::max(a,b);
     if (g<100)
-      return std::lgamma(a)+std::lgamma(b)-std::lgamma(a+b);
-    double D=(g-0.5)*std::log1p(s/g)+s*std::log(g+s)-s;
+      return ::lgamma(a)+::lgamma(b)-::lgamma(a+b);
+    double D=(g-0.5)*::log1p(s/g)+s*std::log(g+s)-s;
     double u=1/(g+s),v=1/g,u2=u*u,v2=v*v;
     D+=(u-v)/12-(u*u2-v*v2)/360+(u*u2*u2-v*v2*v2)/1260-(u*u2*u2*u2-v*v2*v2*v2)/1680;
-    return std::lgamma(s)-D;
+    return ::lgamma(s)-D;
   }
   // The lower tail I_x(a,b) in doubles, x and y = 1-x both given (the smaller one is the exact one), by the continued
   // fraction of DLMF 8.17.22 (modified Lentz) where it converges fast, x < (a+1)/(a+b+2), else 1 - I_y(b,a): relative
@@ -2813,7 +2813,7 @@ namespace giac {
 	  break;
       }
     }
-    return std::nan("");
+    return ::nan("");
   }
   // The root v in (0, 1/2] of I_v(a,b) = p (lower) or 1 - I_v(a,b) = p (not lower), p the smaller tail, by Newton with
   // the density as its derivative, kept inside a bracket [lo, hi] of [0, 1/2] that every step narrows (the sign of the

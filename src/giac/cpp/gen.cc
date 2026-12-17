@@ -7154,7 +7154,7 @@ namespace giac {
       return 1;
     double t=bd*std::atan2(im,re); // im(b*ln(a))
     if (bi!=0) // an ln|a| that is not finite (a's double 0 or past the range) gives no finite t: the power stays
-      t+=bi*std::log(std::hypot(re,im));
+      t+=bi*std::log(::hypot(re,im));
     if (!(std::abs(t)<M_PI*(1-1e-9)))
       return 0;
     return im==0 && bi==0?1:2;
@@ -7272,7 +7272,7 @@ namespace giac {
       // A negative real b: its double can carry a rounding imaginary part (evalf of (-pi)^3 at Digits > 14), so a b near
       // the negative axis is tested exactly (Giac's is_real, im(b) = 0).
       negreal=bre<0 && (bim==0 || (std::abs(bim)<=1e-9*std::abs(bre) && b.is_real(contextptr)));
-      lre=std::log(std::hypot(bre,bim));
+      lre=std::log(::hypot(bre,bim));
       lim=negreal?M_PI:std::atan2(bim,bre);
     }
     else {
@@ -8932,6 +8932,8 @@ namespace giac {
       }
       if (a.type==_STRNG || b.type==_STRNG)
 	return gentypeerr(gettext("rdiv"));
+      if (a.type==_EXT && (b.type==_DOUBLE_ || b.type==_FLOAT_ || b.type==_REAL || b.type==_CPLX))
+	return algebraic_EXTension(rdiv(*a._EXTptr,b,contextptr),*(a._EXTptr+1));
       return fraction(a,b).normal();
     }
   }
@@ -17684,7 +17686,7 @@ void sprint_double(char * s,double d){
     caseval_begin_ms=emscripten_get_now();
 #endif    
 #endif // TIMEOUT
-#ifdef HAVE_LIBPTHREAD
+#if defined HAVE_LIBPTHREAD && !defined KHICAS // (KhiCAS: caseval called by the computation thread of the application, the history of the session)
     gen g;
     caseval_param cp={s,0,&C,PTHREAD_MUTEX_INITIALIZER};
     pthread_t pth;

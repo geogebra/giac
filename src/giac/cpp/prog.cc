@@ -1001,6 +1001,8 @@ namespace giac {
 	res += "{";
     }
     const_iterateur it=vect.begin(),itend=vect.end();
+    if (it==itend)
+      return "invalid program";
     debug_ptr(contextptr)->indent_spaces +=2;
     for (;;){
       if (xcas_mode(contextptr)==3)

@@ -253,6 +253,9 @@ namespace giac {
     int k=1;
     modpoly xpi=xtop ;
     for (int i=2;;i++){
+      control_c();
+      if (ctrl_c || interrupted)
+	return false;
       int qremdeg=int(qrem.size())-1;
       if (!qremdeg)
 	return true;
@@ -1595,6 +1598,9 @@ namespace giac {
     vector<modpoly> bestqmat;
     vector<bool> possible_degrees(qdeg+1);
     for (int essai=0;essai<modfactor_primes;i++){
+      control_c();
+      if (ctrl_c || interrupted)
+	return false;
       // for (int essai=0;essai<50;i++){
       if (i==100){
 	if (bestqmat.empty()) return false; // setsizeerr(gettext("modfactor.cc/factorunivsqff"));
