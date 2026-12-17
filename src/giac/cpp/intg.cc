@@ -2959,8 +2959,18 @@ namespace giac {
       return 0;
     }
     int rvarsize=int(v.size());
+    bool skip_texpand=false;
+    if (rvarsize>TRY_FU_UPRIME && taille(e,96)>=96){
+      skip_texpand=true;
+      for (size_t k=0;k<v.size();++k){
+	if (v[k]!=gen_x && !v[k].is_symb_of_sommet(at_exp) && !v[k].is_symb_of_sommet(at_ln)){
+	  skip_texpand=false;
+	  break;
+	}
+      }
+    }
     if (rvarsize>1){
-      gen e2=_texpand(e,contextptr);
+      gen e2=skip_texpand?e:_texpand(e,contextptr);
       if (is_undef(e2))
 	e2=e;
       vecteur v2(1,gen_x);
@@ -2985,14 +2995,15 @@ namespace giac {
           }
         }
       }
-      if (rvarsize==2){
-	e2=simplifier(e,contextptr);
+      if (rvarsize==2 || (rvarsize==3 && has_op(e,*at_ln) && has_op(e,*at_exp))){
+	e2=(rvarsize==2)?simplifier(e,contextptr):tsimplify(e,contextptr);
 	v2.clear();
 	v2.push_back(gen_x);
 	rlvarx(e2,gen_x,v2);
-	if (v2.size()==1 || (v2.size()==2 && taille(v2[1],100)<taille(v[1],100))){
+	if (int(v2.size())<rvarsize || (v2.size()==2 && taille(v2[1],100)<taille(v[1],100))){
 	  e=e2;
 	  v=v2;
+	  rvarsize=int(v2.size());
 	}
       }
     }
@@ -3000,7 +3011,17 @@ namespace giac {
     vecteur rvar=v;
     gen fu,fx;
     bool chkevenodd=true; int evenodd=-1;
-    if (rvarsize<=TRY_FU_UPRIME){ // otherwise no hope
+    bool skip_fu_uprime=false;
+    if ((rvarsize>=3 && taille(e,TRY_FU_UPRIME_MAXLEAFSIZE)>=TRY_FU_UPRIME_MAXLEAFSIZE) || (rvarsize>TRY_FU_UPRIME && taille(e,96)>=96)){
+      skip_fu_uprime=true;
+      for (size_t k=0;k<rvar.size();++k){
+	if (rvar[k]!=gen_x && !rvar[k].is_symb_of_sommet(at_exp) && !rvar[k].is_symb_of_sommet(at_ln)){
+	  skip_fu_uprime=false;
+	  break;
+	}
+      }
+    }
+    if (!skip_fu_uprime && rvarsize<=TRY_FU_UPRIME){ // otherwise no hope
       const_iterateur it=v.begin()+1,itend=v.end();
       for (int pos=1;pos<=v.size();++it,++pos){
 	gen u;
@@ -3023,15 +3044,17 @@ namespace giac {
 	gen df=derive(u,gen_x,contextptr);
 	gen tmprem;
 	fu=rdiv(e,df,contextptr);
-	{
+	if (rvarsize<=2 || taille(fu,TRY_FU_UPRIME_MAXLEAFSIZE)<TRY_FU_UPRIME_MAXLEAFSIZE){
 	  gen e2=_texpand(ratnormal(fu,contextptr),contextptr);
 	  if (!is_undef(e2)){
 	    vecteur v2=lvarx(e2,gen_x),vf=lvarx(fu,gen_x); 
 	    if (v2.size()<vf.size())
 	      fu=e2;
 	  }
+	  fu=ratnormal(recursive_ratnormal(fu,contextptr),contextptr);
 	}
-	fu=ratnormal(recursive_ratnormal(fu,contextptr),contextptr);
+	else
+	  fu=ratnormal(fu,contextptr);
 	fu=eval(fu,1,contextptr);
 	if ((is_undef(fu) || is_inf(fu)) && is_zero(ratnormal(df,contextptr))
             && !has_op(u,*at_floor)
@@ -3114,6 +3137,13 @@ namespace giac {
 	  if (has_i(u)) do_lnabs(false,contextptr);
 	  e=linear_integrate_nostep(fx,gen_x,tmprem,intmode,contextptr);
 	  do_lnabs(b,contextptr);
+	  if (!is_zero(tmprem) && !(intmode & 4) && gen_x.type==_IDNT && has_op(e_orig,*at_ln)){
+	    gen rrem,rres=risch(e_orig,*gen_x._IDNTptr,rrem,contextptr);
+	    if (!is_undef(rres) && is_zero(rrem)){
+	      remains_to_integrate=zero;
+	      return rres;
+	    }
+	  }
 	  remains_to_integrate=remains_to_integrate+complex_subst(tmprem,gen_x,u,contextptr)*df;
 	  bool batan=atan_tan_no_floor(contextptr);
 	  atan_tan_no_floor(true,contextptr);
@@ -3240,7 +3270,7 @@ namespace giac {
       est_puissance=false;
     }
     const_iterateur vt=v.begin(),vtend=v.end();
-    for (int i=0;(i<TRY_FU_UPRIME) && (vt!=vtend);++vt,++i){
+    for (int i=0;!skip_fu_uprime && (i<TRY_FU_UPRIME) && (vt!=vtend);++vt,++i){
       if (taille(*vt,TRY_FU_UPRIME_MAXLEAFSIZE)>=TRY_FU_UPRIME_MAXLEAFSIZE)
         continue;
       gen tmprem,u=linear_integrate_nostep(*vt,gen_x,tmprem,intmode|2,contextptr);
@@ -3382,7 +3412,7 @@ namespace giac {
 	gen tmpe=complex_subst(e,substin,substout,contextptr)*(gen_x+1)*symbolic(at_exp,gen_x)/a,tmprem;
 	gen tmpres=linear_integrate_nostep(tmpe,gen_x,tmprem,intmode,contextptr);
 	substout[1]=symbolic(at_exp,gen_x); substin[1]=(a*gen_x+b)/vw[0];
-	remains_to_integrate=complex_subst(tmprem,substout,substin,contextptr);
+	remains_to_integrate=is_zero(tmprem)?zero:complex_subst(tmprem*a/((gen_x+plus_one)*symbolic(at_exp,gen_x)),substout,substin,contextptr);
 	res=complex_subst(tmpres,substout,substin,contextptr);
 	return res;
       }
@@ -3401,6 +3431,13 @@ namespace giac {
 	    return res;
 	  }
 	  remains_to_integrate=e;
+	}
+	if (!is_zero(remains_to_integrate) && !(intmode & 4) && gen_x.type==_IDNT && has_op(e,*at_ln)){
+	  gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
+	  if (!is_undef(rres) && is_zero(rrem)){
+	    remains_to_integrate=zero;
+	    return rres;
+	  }
 	}
 	return res;
       }
@@ -3487,7 +3524,7 @@ namespace giac {
       }
     }
     // additional check on e for f:= x*(x + 1)*(2*x*(x - (2*x**3 + 2*x**2 + x + 1)*log(x + 1))*exp(3*x**2) + (x**2*exp(2*x**2) - log(x + 1)**2)**2)/((x + 1)*log(x + 1)**2 - (x**3 + x**2)*exp(2*x**2))**2
-    if (!is_elementary(rvar,gen_x) && detect_inv_trigln(e,rvar,gen_x,res,remains_to_integrate,false,intmode,contextptr))
+    if (!skip_fu_uprime && !is_elementary(rvar,gen_x) && detect_inv_trigln(e,rvar,gen_x,res,remains_to_integrate,false,intmode,contextptr))
       return res;
 
     // rewrite inv(exp)
@@ -3511,8 +3548,29 @@ namespace giac {
 	// additional check for non integer powers
 	v=lop(lvar(etmp),at_pow);
 	vecteur vx=lvarx(v,gen_x);
-	if (vx.empty() || vx==vecteur(1,gen_x))
+	if (vx.empty() || vx==vecteur(1,gen_x)){
+	  vecteur vp(lop(e,at_pow));
+	  bool has_trig_pow=false;
+	  for (unsigned pi=0;pi<vp.size();++pi){
+	    if (vp[pi]._SYMBptr->feuille.type==_VECT && !vp[pi]._SYMBptr->feuille._VECTptr->empty()){
+	      const gen & base=vp[pi]._SYMBptr->feuille._VECTptr->front();
+	      if (has_op(base,*at_sin) || has_op(base,*at_cos) || has_op(base,*at_tan)){
+		has_trig_pow=true;
+		break;
+	      }
+	    }
+	  }
+	  if (has_trig_pow){
+	    gen tmprem;
+	    gen tmpres=integrate_linearizable(etmp,gen_x,tmprem,intmode,false,contextptr);
+	    if (!is_undef(tmpres) && is_zero(tmprem)){
+	      remains_to_integrate=zero;
+	      return tmpres;
+	    }
+	    return integrate_linearizable(e,gen_x,remains_to_integrate,intmode,true,contextptr);
+	  }
 	  return integrate_linearizable(etmp,gen_x,remains_to_integrate,intmode,true,contextptr);
+	}
       }
     }
     // trigonometric fraction (or exp _FRAC), rewrite all elemnts of rvar as
@@ -3619,6 +3677,18 @@ namespace giac {
 
   gen linear_integrate(const gen & e,const gen & x,gen & remains_to_integrate,int intmode,GIAC_CONTEXT){
     gen ee(normalize_sqrt(e,contextptr));
+    if (!has_op(e,*at_abs) && !has_op(e,*at_sign) && (has_op(ee,*at_abs) || has_op(ee,*at_sign))
+	&& x.type==_IDNT && !(intmode & 4)
+	&& has_op(e,*at_pow) && (has_op(e,*at_cos) || has_op(e,*at_sin) || has_op(e,*at_tan))){
+      vecteur lp(lop(e,at_pow));
+      if (has_op(lp,*at_inv)){
+	gen rrem,rres=risch(e,*x._IDNTptr,rrem,contextptr);
+	if (!is_undef(rres) && is_zero(rrem)){
+	  remains_to_integrate=zero;
+	  return rres;
+	}
+      }
+    }
     return linear_apply(ee,x,remains_to_integrate,intmode,contextptr,integrate_gen_rem);
   }
 

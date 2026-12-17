@@ -807,7 +807,7 @@ int khicas_addins_menu(GIAC_CONTEXT){
       if (smallmenu.selection==6){
 	int c=chartab();
 	if (c>=0){
-	  char buf[2]={c,0};
+	  char buf[2]={char(c),0};
 	  copy_clipboard(buf,true);
           return KEY_CTRL_PASTE;
 	}

@@ -31111,6 +31111,7 @@ int giac2aspen(int lang){
   return 0;
 }
 
+#ifndef __APPLE__
 const char * gettext(const char * s) {
 #ifdef HPG1 // FIXME HPG1!!!
   return s;
@@ -31127,6 +31128,7 @@ const char * gettext(const char * s) {
   return s;
 #endif
 }
+#endif
 
   void process_freeze(){
     if (nws_freezeturtle){

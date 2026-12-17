@@ -817,6 +817,40 @@ namespace giac {
 
   // e is assumed to be a (generallized) poly wrt the top var of v
   // shift is 0 for a poly or the max Laurent exponent for a generallized poly
+  // prim is an antiderivative computed without restriction on the logarithms.
+  // Accept it in the limited integration context (only ln(allowed_lnarg) may be added)
+  // if every log of prim depending on x is either an element of the tower v
+  // or ln(allowed_lnarg) up to an additive constant with a constant coefficient.
+  // On success the ln(allowed_lnarg) part is removed from prim and its coefficient
+  // returned in lncoeff, like in_risch does with allowed_lnarg.
+  static bool risch_check_logs(gen & prim,const identificateur & x,const vecteur & v,const gen & allowed_lnarg,gen & lncoeff,GIAC_CONTEXT){
+    lncoeff=zero;
+    vecteur L=lop(prim,at_ln);
+    gen du=derive(ln(allowed_lnarg,contextptr),x,contextptr);
+    if (is_undef(du))
+      return false;
+    vecteur vold,vnew;
+    identificateur w(" risch_w");
+    for (unsigned i=0;i<L.size();++i){
+      if (equalposcomp(v,L[i]) || is_constant_wrt(L[i],x,contextptr))
+        continue;
+      gen d=derive(L[i],x,contextptr);
+      if (is_undef(d) || !is_zero(ratnormal(d-du,contextptr)))
+        return false;
+      vold.push_back(L[i]);
+      vnew.push_back(w);
+    }
+    if (vold.empty())
+      return true;
+    gen g=subst(prim,vold,vnew,false,contextptr);
+    gen c=ratnormal(derive(g,w,contextptr),contextptr);
+    if (is_undef(c) || !is_zero(derive(c,w,contextptr)) || !is_constant_wrt(c,x,contextptr))
+      return false;
+    prim=subst(g,w,zero,false,contextptr);
+    lncoeff=c;
+    return true;
+  }
+
   static bool risch_poly_part(const vecteur & e,int shift,const identificateur & x,const vecteur & v,const gen & allowed_lnarg,gen & prim,gen & lncoeff,gen & remains_to_integrate,GIAC_CONTEXT){
     if (v.size()==1){ // the shift must be 1 for integration of a polynomial
       vecteur tmp=e;
@@ -850,6 +884,17 @@ namespace giac {
       }
       gen prim_add;
       bool ok=in_risch(e[s-1]-eprim[s-1]*dX,x,v1,allowed_lnarg,prim_add,lnc,remains,contextptr);
+      if (!ok && !is_zero(allowed_lnarg)){
+        // the antiderivative of the last coefficient may contain c*X=c*ln(argument of X),
+        // X is in the tower but is not allowed_lnarg: retry without restriction and check the logs
+        gen prim2,lnc2,rem2;
+        if (in_risch(e[s-1]-eprim[s-1]*dX,x,v1,zero,prim2,lnc2,rem2,contextptr) && is_zero(rem2) && risch_check_logs(prim2,x,v,allowed_lnarg,lnc2,contextptr)){
+          ok=true;
+          prim_add=prim2;
+          lnc=lnc2;
+          remains=zero;
+        }
+      }
       if (!is_zero(allowed_lnarg))
 	lncoeff=lnc;
       prim=prim+prim_add+symb_horner(eprim,X);
@@ -1558,6 +1603,7 @@ namespace giac {
   static bool risch_exp_reduce(const identificateur & x,gen & g,vecteur & v,bool preserve_tan,GIAC_CONTEXT);
   static bool risch_param_log_deriv(const gen & f,const gen & z_arg,const gen & dz,const identificateur & x,const vecteur & v1,int & n_out,gen & u_out,bool allow_n,GIAC_CONTEXT);
   static bool risch_unify_const_exps(const identificateur & x,gen & g,vecteur * out_ids,vecteur * out_vals,bool freeze_bases,GIAC_CONTEXT);
+  static bool risch_unify_const_lns(gen & g,GIAC_CONTEXT);
   static gen risch_internal(const gen & e_orig,const identificateur & x,gen & remains_to_integrate,int alg_depth,GIAC_CONTEXT);
   static bool risch_pullback(const gen & e,const identificateur & x,gen & res,gen & remains_to_integrate,int alg_depth,GIAC_CONTEXT);
 
@@ -1632,6 +1678,138 @@ namespace giac {
     default:
       return e;
     }
+  }
+
+  static bool risch_expand_const_pos_rat_ln(const gen & arg,gen & repl,GIAC_CONTEXT){
+    gen n,d;
+    if (arg.type==_INT_){
+      if (arg.val<=1)
+        return false;
+      n=arg;
+      d=plus_one;
+    }
+    else if (arg.type==_ZINT){
+      if (!is_strictly_positive(arg,contextptr) || is_one(arg))
+        return false;
+      if (is_strictly_greater(arg,pow(plus_two,50,contextptr),contextptr))
+        return false;
+      n=arg;
+      d=plus_one;
+    }
+    else if (arg.type==_FRAC){
+      n=arg._FRACptr->num;
+      d=arg._FRACptr->den;
+      if (!n.is_integer() || !d.is_integer())
+        return false;
+      if (!is_strictly_positive(n,contextptr) || !is_strictly_positive(d,contextptr))
+        return false;
+      gen lim=pow(plus_two,50,contextptr);
+      if (is_strictly_greater(n,lim,contextptr) || is_strictly_greater(d,lim,contextptr))
+        return false;
+    }
+    else
+      return false;
+    gen res=zero;
+    if (!is_one(n)){
+      vecteur fn=ifactors(n,contextptr);
+      if (is_one(d) && fn.size()==2 && is_one(fn[1]))
+        return false;
+      for (unsigned i=0;i+1<fn.size();i+=2){
+        gen lp=symbolic(at_ln,fn[i]);
+        res=res+(is_one(fn[i+1])?lp:(fn[i+1]*lp));
+      }
+    }
+    if (!is_one(d)){
+      vecteur fd=ifactors(d,contextptr);
+      for (unsigned i=0;i+1<fd.size();i+=2){
+        gen lp=symbolic(at_ln,fd[i]);
+        res=res-(is_one(fd[i+1])?lp:(fd[i+1]*lp));
+      }
+    }
+    repl=res;
+    return true;
+  }
+
+  static gen risch_unify_const_lns_expr(const gen & e,bool & changed,GIAC_CONTEXT){
+    switch (e.type){
+    case _VECT: {
+      const vecteur & v=*e._VECTptr;
+      vecteur out;
+      out.reserve(v.size());
+      bool ch=false;
+      for (unsigned i=0;i<v.size();++i){
+        bool ci=false;
+        out.push_back(risch_unify_const_lns_expr(v[i],ci,contextptr));
+        if (ci) ch=true;
+      }
+      if (!ch) return e;
+      changed=true;
+      return gen(out,e.subtype);
+    }
+    case _FRAC: {
+      bool c1=false,c2=false;
+      gen n=risch_unify_const_lns_expr(e._FRACptr->num,c1,contextptr);
+      gen d=risch_unify_const_lns_expr(e._FRACptr->den,c2,contextptr);
+      if (!c1 && !c2) return e;
+      changed=true;
+      return rdiv(n,d,contextptr);
+    }
+    case _SYMB: {
+      const unary_function_ptr & sm=e._SYMBptr->sommet;
+      if (sm==at_ln){
+        gen repl;
+        if (risch_expand_const_pos_rat_ln(e._SYMBptr->feuille,repl,contextptr)){
+          changed=true;
+          return repl;
+        }
+      }
+      bool ch=false;
+      gen nf=risch_unify_const_lns_expr(e._SYMBptr->feuille,ch,contextptr);
+      if (!ch) return e;
+      changed=true;
+      if (sm==at_ln || sm==at_atan || sm==at_abs || sm==at_sign || sm.quoted())
+        return gen(symbolic(sm,nf));
+      if (sm==at_exp && !is_zero(nf))
+        return gen(symbolic(sm,nf));
+      if (sm==at_neg)
+        return -nf;
+      if (sm==at_inv)
+        return inv(nf,contextptr);
+      if (sm==at_plus){
+        if (nf.type!=_VECT)
+          return nf;
+        const vecteur & v=*nf._VECTptr;
+        if (v.empty()) return zero;
+        gen acc=v[0];
+        for (unsigned i=1;i<v.size();++i)
+          acc=acc+v[i];
+        return acc;
+      }
+      if (sm==at_prod){
+        if (nf.type!=_VECT)
+          return nf;
+        const vecteur & v=*nf._VECTptr;
+        if (v.empty()) return plus_one;
+        gen acc=v[0];
+        for (unsigned i=1;i<v.size();++i)
+          acc=acc*v[i];
+        return acc;
+      }
+      if (sm==at_pow && nf.type==_VECT && nf._VECTptr->size()==2)
+        return pow((*nf._VECTptr)[0],(*nf._VECTptr)[1],contextptr);
+      return sm(nf,contextptr);
+    }
+    default:
+      return e;
+    }
+  }
+
+  static bool risch_unify_const_lns(gen & g,GIAC_CONTEXT){
+    bool changed=false;
+    gen g2=risch_unify_const_lns_expr(g,changed,contextptr);
+    if (changed)
+      g=g2;
+    return changed;
   }
 
   // Solve t = sum_c r[c]*B[c] exactly over Q (B[c] and t are integer vectors,
@@ -2441,8 +2619,20 @@ namespace giac {
 	if (ok_ln && !is_zero(ln_atom)){
 	  c_tot=risch_frozen_normal(c_tot,true,contextptr);
 	  if (c_tot.type==_INT_ && absint(c_tot.val)<=64){
-	    ln_prod=ln_prod*pow(ln_atom._SYMBptr->feuille,c_tot,contextptr);
-	    continue;
+	    const gen & ln_arg=ln_atom._SYMBptr->feuille;
+	    bool skip_large=false;
+	    if (absint(c_tot.val)>=4 && (has_op(ln_arg,*at_ln) || has_op(ln_arg,*at_exp) || ln_arg.is_symb_of_sommet(at_plus))){
+	      for (unsigned j=0;j<terms.size();++j){
+		if (j!=i && contains(terms[j],ln_atom)){
+		  skip_large=true;
+		  break;
+		}
+	      }
+	    }
+	    if (!skip_large){
+	      ln_prod=ln_prod*pow(ln_arg,c_tot,contextptr);
+	      continue;
+	    }
 	  }
 	}
       }
@@ -3262,6 +3452,10 @@ namespace giac {
       if (!ch_ln && !ch_exp)
 	break;
     }
+    if (risch_unify_const_lns(g,contextptr)){
+      g=ratnormal(subst(g,vu,vv,true,contextptr),contextptr);
+      v=rlvarx(g,x);
+    }
     if (risch_unify_const_exps(x,g,0,0,false,contextptr)){
       g=ratnormal(subst(g,vu,vv,true,contextptr),contextptr);
       v=rlvarx(g,x);
@@ -3334,6 +3528,7 @@ namespace giac {
     vecteur v0;
     // find the simplest tower extension
     g=risch_tsimplify_safe_ratpow(g,&x,contextptr);
+    risch_unify_const_lns(g,contextptr);
     bool b0=in_risch_tower(x,g0,v0,contextptr);
     bool b=in_risch_tower(x,g,v,contextptr);
     if (!b0)
@@ -3349,7 +3544,8 @@ namespace giac {
     bool split_rat_ln=risch_has_rat_ln_den(g0_raw,x,contextptr) && !risch_has_rat_ln_den(g,x,contextptr) &&
       !has_i(g0_raw) && !has_i(g) && risch_n_exp_vars(v)<=risch_n_exp_vars(v0) &&
       risch_n_ln_vars(v)<=risch_n_ln_vars(v0);
-    if (added_spurious_i || (v0.size()<v.size() && !split_rat_ln)){
+    bool blown_up_size=v.size()>=v0.size() && taille(g0,1024)<1024 && taille(g,2048)>=2048;
+    if (added_spurious_i || blown_up_size || (v0.size()<v.size() && !split_rat_ln)){
       g=g0;
       v=v0;
     }
@@ -6567,6 +6763,7 @@ namespace giac {
       e=en;
     }
     vecteur ce_ids,ce_vals;
+    risch_unify_const_lns(e,contextptr);
     risch_unify_const_exps(x,e,0,0,false,contextptr);
     vecteur v;
     vecteur vatan_all=lop(e,at_atan);
@@ -6797,9 +6994,20 @@ namespace giac {
 	      continue;
 	    }
 	    if (w_changed && r.type==_INT_){
-	      alg_prod=alg_prod*pow(u,r.val,contextptr);
-	      int_split=true;
-	      continue;
+	      bool skip_split=false;
+	      if (absint(r.val)>=4 && (has_op(u,*at_ln) || has_op(u,*at_exp) || u.is_symb_of_sommet(at_plus))){
+		for (unsigned tj=0;tj<tv.size();++tj){
+		  if (tj!=j && contains(tv[tj],lns[0])){
+		    skip_split=true;
+		    break;
+		  }
+		}
+	      }
+	      if (!skip_split){
+		alg_prod=alg_prod*pow(u,r.val,contextptr);
+		int_split=true;
+		continue;
+	      }
 	    }
 	  }
 	}
@@ -26165,8 +26373,12 @@ namespace giac {
     };
     gen f_in=FracUnpack::apply(f_m);
     gen g_in=FracUnpack::apply(g_m);
-    gen f_w=risch_split_exp_const(tsimplify(f_in,contextptr),x,contextptr);
-    gen g_w=risch_split_exp_const(tsimplify(g_in,contextptr),x,contextptr);
+    gen f_ts=tsimplify(f_in,contextptr);
+    if (taille(f_in,1024)<1024 && taille(f_ts,2048)>=2048) f_ts=f_in;
+    gen g_ts=tsimplify(g_in,contextptr);
+    if (taille(g_in,1024)<1024 && taille(g_ts,2048)>=2048) g_ts=g_in;
+    gen f_w=risch_split_exp_const(f_ts,x,contextptr);
+    gen g_w=risch_split_exp_const(g_ts,x,contextptr);
     vecteur vt;
     for (int round=0;round<2;++round){
       vecteur lv_tr=lvarx(f_w,x);
@@ -35169,6 +35381,7 @@ namespace giac {
       return true;
     }
     gen e_pre=e_orig;
+    risch_unify_const_lns(e_pre,contextptr);
     bool has_x_rofs=false;
     {
       vecteur lro=lop(e_pre,at_rootof);
