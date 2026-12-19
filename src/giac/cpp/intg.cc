@@ -519,6 +519,38 @@ namespace giac {
     return symb_atan(b/a);
   }
 
+  // numeric check that resadd is an antiderivative of N/D with respect to X (other variables
+  // replaced by numbers); false only if a mismatch is detected. Used by integrate_rothstein_trager:
+  // when gcd(N-r*D',D) fails on nested radicals it returns a constant and the log terms were lost
+  // silently, e.g. int((X^2-2)/(X^2*(X^4+2*X^2-1))/sqrt(2*X^2-1),X)
+  static bool rothstein_trager_check(const gen & resadd,const gen & N,const gen & D,const gen & X,GIAC_CONTEXT){
+    gen d=derive(resadd,X,contextptr);
+    if (is_undef(d)) return false;
+    gen f=N/D;
+    vecteur ids=lidnt(makevecteur(d,f));
+    static const double vals[3][6]={{0.6137,1.3711,0.7193,2.2391,1.1573,0.4127},{1.4123,0.8317,1.9179,0.5381,2.7137,1.2917},{0.3719,2.1131,1.1719,1.6213,0.7717,2.4313}};
+    for (int k=0;k<3;++k){
+      vecteur w;
+      int j=1;
+      for (unsigned i=0;i<ids.size();++i){
+        if (ids[i]==X)
+          w.push_back(vals[k][0]);
+        else {
+          w.push_back(vals[k][j]);
+          j=j%5+1;
+        }
+      }
+      gen dv=evalf(subst(d,ids,w,false,contextptr),1,contextptr);
+      gen fv=evalf(subst(f,ids,w,false,contextptr),1,contextptr);
+      if ((dv.type!=_DOUBLE_ && dv.type!=_CPLX) || (fv.type!=_DOUBLE_ && fv.type!=_CPLX)) continue;
+      gen ad=abs(dv-fv,contextptr),af=abs(fv,contextptr);
+      if (ad.type!=_DOUBLE_ || af.type!=_DOUBLE_) continue;
+      if (ad._DOUBLE_val>1e-6*(1+af._DOUBLE_val))
+        return false;
+    }
+    return true;
+  }
+
   static bool integrate_rothstein_trager(const polynome & num,const vecteur & v,const vecteur & l,const gen & X,gen & res,int intmode,GIAC_CONTEXT){
     // Improve: csolve for resultant(num-t*v',v)
     // Example a:=diff(atan((x^2-2x)/(x-1))); b:=int(a);
@@ -556,6 +588,8 @@ namespace giac {
 	    gen coeff=subst(ND,X,racine,false,contextptr);
 	    resadd += coeff*symb_ln(X-racine);
 	  }
+	  if (!rothstein_trager_check(resadd,N,D,X,contextptr))
+	    return false;
 	  res += resadd/Dc;
 	  return true;
 	}
@@ -606,6 +640,8 @@ namespace giac {
 	      resadd += racine*symb_ln(G);
 	    }
 	  }
+	  if (!rothstein_trager_check(resadd,N,D,X,contextptr))
+	    return false;
 	  res += resadd/Dc;
 	  return true;
 	}
@@ -1173,7 +1209,9 @@ namespace giac {
   }
 
   // return 1 if power is a fraction of int, 2 if a sqrt or more general exponent where x->1/x change of var can be tested
-  static int integrate_sqrt(gen & e,const gen & gen_x,const vecteur & rvar,gen & res,gen & remains_to_integrate,int intmode,GIAC_CONTEXT){ // x and a power
+  // if e is modified to (C+PD/D)/sqrt(argument), *alpha_part is set to the algebraic part alpha:
+  // the antiderivative of the original e is then alpha+int(e)
+  static int integrate_sqrt(gen & e,const gen & gen_x,const vecteur & rvar,gen & res,gen & remains_to_integrate,int intmode,GIAC_CONTEXT,gen * alpha_part=0){ // x and a power
     // subcase 1: power is a fraction of int
     // find rational parametrization if possible
     // subcase 2: 1st argument of power is linear, 2nd is constant && no inv
@@ -1440,6 +1478,7 @@ namespace giac {
 	  else
 	    C=Py;
 	  e=(C+PD/D)/sqrt(argument,contextptr);
+	  if (alpha_part) *alpha_part=alpha;
 	  if (is_quadratic_wrt(argument,gen_x,a,b,c,contextptr)){
 	    if (!is_positive(-a,contextptr)){
 	      gen sqrta(sqrt(a,contextptr));
@@ -3777,7 +3816,8 @@ namespace giac {
     // square roots
     if ( (rvarsize==2) && (rvar.back().type==_SYMB) && (rvar.back()._SYMBptr->sommet==at_pow) ){
       // FIXME remove ==2, requires adding intmode parameter everywhere...
-      if (integrate_sqrt(e,gen_x,rvar,res,remains_to_integrate,intmode,contextptr)==2){
+      gen alpha_part(0);
+      if (integrate_sqrt(e,gen_x,rvar,res,remains_to_integrate,intmode,contextptr,&alpha_part)==2){
 	if ( (intmode & 1)==0 && is_zero(res)){
 	  // try again with x->1/x?
 	  gen e2=normal(-complex_subst(e,gen_x,inv(gen_x,contextptr),contextptr)/gen_x/gen_x,contextptr);
@@ -3793,7 +3833,9 @@ namespace giac {
 	  gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
 	  if (!is_undef(rres) && is_zero(rrem)){
 	    remains_to_integrate=zero;
-	    return rres;
+	    // e may have been modified by integrate_sqrt, the algebraic part alpha must be added
+	    // (integrate(x^8/sqrt(x^6+1),x) returned the ln part only)
+	    return alpha_part+rres;
 	  }
 	}
 	return res;

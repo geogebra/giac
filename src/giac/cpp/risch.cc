@@ -27396,7 +27396,20 @@ namespace giac {
     return true;
   }
 
+  // risch_algebraic -> risch_algebraic_transcendental -> risch_internal_impl -> risch_algebraic ...
+  // may cycle with the same alg_depth (e.g. integrate(ln(x+sqrt(1+x))/x,x) ended with a stack
+  // overflow), the nesting level of risch_algebraic_transcendental is therefore bounded
+  static int risch_alg_trans_nesting=0;
+  static const int risch_alg_trans_max_nesting=32;
+  struct risch_alg_trans_guard {
+    risch_alg_trans_guard(){ ++risch_alg_trans_nesting; }
+    ~risch_alg_trans_guard(){ --risch_alg_trans_nesting; }
+  };
+
   static bool risch_algebraic_transcendental(const gen & e_orig,const identificateur & x,gen & res,gen & remains_to_integrate,int alg_depth,int peel_depth,GIAC_CONTEXT){
+    if (risch_alg_trans_nesting>=risch_alg_trans_max_nesting)
+      return false;
+    risch_alg_trans_guard nesting_guard;
     vector<risch_alg_atom> atoms;
     bool has_nested=false;
     if (!risch_collect_alg(e_orig,x,atoms,has_nested,contextptr) || has_nested || atoms.empty())
@@ -36661,6 +36674,64 @@ namespace giac {
     return res;
   }
 
+  // true if e contains u^m (or exp(m*ln(u))) with u depending on x and m a symbolic constant
+  static bool risch_has_symb_pow(const gen & e,const identificateur & x,GIAC_CONTEXT){
+    vecteur vp=lop(e,at_pow);
+    for (unsigned i=0;i<vp.size();++i){
+      gen f=vp[i]._SYMBptr->feuille;
+      if (f.type!=_VECT || f._VECTptr->size()!=2) continue;
+      gen b=f._VECTptr->front(),ex=f._VECTptr->back();
+      if (!is_constant_wrt(b,x,contextptr) && is_constant_wrt(ex,x,contextptr) && !lidnt(ex).empty())
+        return true;
+    }
+    vecteur ve=lop(e,at_exp);
+    for (unsigned i=0;i<ve.size();++i){
+      gen a=ve[i]._SYMBptr->feuille;
+      vecteur vl=lop(a,at_ln);
+      for (unsigned j=0;j<vl.size();++j){
+        if (is_constant_wrt(vl[j],x,contextptr)) continue;
+        gen c=derive(a,vl[j],contextptr);
+        if (!is_undef(c) && is_constant_wrt(c,x,contextptr) && !lidnt(c).empty())
+          return true;
+      }
+    }
+    return false;
+  }
+
+  // numeric check that derive(res,x)==e at a few points, all identifiers replaced by numbers
+  // returns false only if a mismatch is detected
+  static bool risch_num_check(const gen & res,const gen & e,const identificateur & x,GIAC_CONTEXT){
+    // returns false only if derive(res,x) and e differ at all test points: a result valid on
+    // a part of the domain only (branch cuts, e.g. (c*cos(a+b*x)^m)^(1/m)) is kept
+    gen d=derive(res,x,contextptr);
+    if (is_undef(d)) return false;
+    vecteur ids=lidnt(makevecteur(d,e));
+    static const double vals[6][7]={{0.6137,1.3711,0.7193,2.2391,1.1573,0.4127,1.8319},{1.4123,0.8317,1.9179,0.5381,2.7137,1.2917,0.9311},{0.3719,2.1131,1.1719,1.6213,0.7717,2.4313,1.5137},{0.1213,0.5113,0.3217,0.9173,0.2311,0.7129,0.4111},{0.2917,2.9113,0.1517,3.1171,0.6113,0.2713,2.2117},{0.0719,0.3313,1.4119,0.1913,0.8719,1.1311,0.2519}};
+    int ok=0,bad=0;
+    for (int k=0;k<6;++k){
+      vecteur v;
+      int j=1;
+      for (unsigned i=0;i<ids.size();++i){
+        if (ids[i]==x)
+          v.push_back(vals[k][0]);
+        else {
+          v.push_back(vals[k][j]);
+          j=j%6+1;
+        }
+      }
+      gen dv=evalf(subst(d,ids,v,false,contextptr),1,contextptr);
+      gen ev=evalf(subst(e,ids,v,false,contextptr),1,contextptr);
+      if ((dv.type!=_DOUBLE_ && dv.type!=_CPLX) || (ev.type!=_DOUBLE_ && ev.type!=_CPLX)) continue;
+      gen ad=abs(dv-ev,contextptr),ae=abs(ev,contextptr);
+      if (ad.type!=_DOUBLE_ || ae.type!=_DOUBLE_) continue;
+      if (ad._DOUBLE_val>1e-6*(1+ae._DOUBLE_val))
+        ++bad;
+      else
+        return true;
+    }
+    return bad==0;
+  }
+
   gen risch(const gen & e_orig,const identificateur & x,gen & remains_to_integrate,GIAC_CONTEXT){
 #if 0 // def GIAC_HAS_STO_38
     remains_to_integrate=e_orig;
@@ -36684,6 +36755,12 @@ namespace giac {
 #else
     gen res=risch_internal(e_orig,x,remains_to_integrate,0,contextptr);
 #endif
+    // integrate(x^m/sqrt(a+b*x),x) returned 2*x^m*sqrt(a+b*x)/b: u^m with symbolic m is not
+    // always handled correctly by the algebraic part, check the result in this case
+    if (!is_zero(res) && risch_has_symb_pow(e_orig,x,contextptr) && !risch_num_check(res,e_orig-remains_to_integrate,x,contextptr)){
+      remains_to_integrate=e_orig;
+      return zero;
+    }
     // change for integrate((3sin(x)-sin(3x))^(1/3));
     vector<const unary_function_ptr *> vsubstin(1,at_inv);
     vector<gen_op_context> vsubstout(1,invexptoexpneg);
