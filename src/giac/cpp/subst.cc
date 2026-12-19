@@ -1587,9 +1587,9 @@ namespace giac {
 	    point=ratnormal((l+m)/2,contextptr);
 	  if (!is_inf(point) && !is_undef(point)){
 	    *logptr(contextptr) << gettext("Simplification assuming ") << v[i] << " near " << point << '\n';
-	    point=subst(gg,*v[i]._IDNTptr,point,false,contextptr);
-	    if (!is_inf(point) && !is_undef(point)){
-	      return evalf(point,1,contextptr);
+	    gen ptval=subst(gg,*v[i]._IDNTptr,point,false,contextptr);
+	    if (!is_inf(ptval) && !is_undef(ptval)){
+	      return evalf(ptval,1,contextptr);
 	    }
 	  }
 #endif
@@ -1605,6 +1605,33 @@ namespace giac {
       }
       if (!is_inf(point) && !is_undef(point))
 	*logptr(contextptr) << gettext("Simplification assuming ") << v[i] << " near " << point << (direction==1?"+":"-") << '\n';
+      bool skip_limit=false;
+      if (taille(gg,100)>=100)
+	skip_limit=true;
+      if (!skip_limit){
+	vecteur lns_gg=lop(gg,at_ln);
+	for (unsigned li=0;li<lns_gg.size();++li){
+	  const gen & lf=lns_gg[li]._SYMBptr->feuille;
+	  if (!is_constant_wrt(lf,*v[i]._IDNTptr,contextptr) && (has_op(lf,*at_ln) || has_op(lf,*at_exp))){
+	    skip_limit=true;
+	    break;
+	  }
+	}
+      }
+      if (!skip_limit && !is_inf(point) && !is_undef(point)){
+	vecteur exps_gg=lop(gg,at_exp);
+	for (unsigned ei=0;ei<exps_gg.size();++ei){
+	  gen ev=subst(exps_gg[ei]._SYMBptr->feuille,*v[i]._IDNTptr,point,false,contextptr);
+	  if (is_inf(ev) || is_undef(ev)){
+	    skip_limit=true;
+	    break;
+	  }
+	}
+      }
+      if (skip_limit){
+	gg=0;
+      }
+      else {
 #ifdef NO_STDEXCEPT
       gg=limit(gg,*v[i]._IDNTptr,point,direction,contextptr);
 #ifdef TIMEOUT
@@ -1622,6 +1649,7 @@ namespace giac {
 	gg=0;
       }
 #endif
+      }
     }
     return evalf(gg,1,contextptr);
   }

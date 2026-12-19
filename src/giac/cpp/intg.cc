@@ -1226,7 +1226,8 @@ namespace giac {
       if (frdconst){
 	// multiply denominator by conjugate
 	identificateur tmpx(" x");
-	gen e1=complex_subst(e,rvar.back(),tmpx,contextptr); // sqrt(argument,contextptr)
+	// tmpx stands for argument^(1/d) (pmini below), rvar.back() is argument^(exponum/d)
+	gen e1=complex_subst(e,rvar.back(),exponum==1?gen(tmpx):pow(tmpx,exponum,contextptr),contextptr); // sqrt(argument,contextptr)
 	vecteur lv(1,tmpx);
 	lvar(e1,lv);
 	gen e2=e2r(e1,lv,contextptr),num,den;
@@ -1778,7 +1779,7 @@ namespace giac {
 	      else {
 		// if xvar has a singularity at 0 e.g. xvar =x+1/x or x-1/x, 
 		// add the residue at 0
-		if (xvar.type!=_IDNT){
+		if (xvar.type!=_IDNT && lvar(tmpatan.is_symb_of_sommet(at_atan)?tmpatan._SYMBptr->feuille:tmpatan).size()<=1){
 		  // replacing tmpatan by atan(inv(tmpatan)) would avoid residue for int((x^2+1)/(x^4+3x^2+1)); but then it would not be continuous at 1 and -1
 		  residue=ratnormal(limit(tmpatan,*x._IDNTptr,0,-1,contextptr)-limit(tmpatan,*x._IDNTptr,0,1,contextptr),contextptr);
 		  residue=residue*sign(x,contextptr)/2;
@@ -2016,9 +2017,10 @@ namespace giac {
 	  xvar=xvar-inv(xvar,contextptr);
 	num=poly12polynome(N,1);
 	den=poly12polynome(D,1);
-	for (;den.dim!=num.dim;){
+	int target_dim=std::max(s,std::max(num.dim,den.dim));
+	for (;den.dim<target_dim || num.dim<target_dim;){
 	  vector< monomial<gen> >::iterator dt,dtend;
-	  if (den.dim<num.dim){
+	  if (den.dim<target_dim){
 	    dt=den.coord.begin();
 	    dtend=den.coord.end();
 	    ++den.dim;
@@ -2464,6 +2466,228 @@ namespace giac {
     return integrate_id_rem(e_orig,x_orig,remains_to_integrate,contextptr,intmode);
   }
 
+  // Real zeros of u, the argument of an abs or sign, when u is a rational
+  // function of x with numeric coefficients (like (x-1)^2-1).
+  // integrate_step0 integrates with sign(u) frozen to a constant, so the
+  // antiderivative may jump at these points.
+  // Returns false if u is not of this kind or if its real zeros can not be
+  // found exactly (e.g. approx. roots of an irreducible cubic).
+  static bool abs_sign_zeros(const gen & u,const gen & gen_x,vecteur & zeros,GIAC_CONTEXT){
+    if (gen_x.type!=_IDNT)
+      return false;
+    vecteur vx(lvarx(u,gen_x));
+    if (vx.size()!=1 || vx.front()!=gen_x)
+      return false; // not rational in x
+    vecteur ids(lidnt(evalf(u,1,contextptr)));
+    if (ids.size()!=1 || ids.front()!=gen_x)
+      return false; // depends on parameters
+    vecteur sol=protect_solve(_numer(u,contextptr),*gen_x._IDNTptr,0,contextptr);
+    vecteur res;
+    for (unsigned k=0;k<sol.size();++k){
+      gen r=sol[k];
+      if (is_undef(r) || has_num_coeff(r) || has_op(r,*at_rootof))
+	return false;
+      gen rf=evalf_double(r,1,contextptr);
+      if (rf.type==_CPLX && rf._CPLXptr->type==_DOUBLE_ && (rf._CPLXptr+1)->type==_DOUBLE_){
+	double re=rf._CPLXptr->_DOUBLE_val,im=(rf._CPLXptr+1)->_DOUBLE_val;
+	if (complex_mode(contextptr) && std::abs(im)>1e-8*(1+std::abs(re)))
+	  continue; // non real zero
+	return false; // maybe a real zero written with complex radicals
+      }
+      if (rf.type!=_DOUBLE_)
+	return false;
+      res.push_back(r);
+    }
+    zeros=mergevecteur(zeros,res);
+    return true;
+  }
+
+  // true if x is assumed to lie in a bounded interval, like _integrate_ does
+  // for a definite integral (it then handles the steps of the antiderivative
+  // itself, at the singular points of the antiderivative)
+  static bool is_assumed_bounded(const gen & gen_x,GIAC_CONTEXT){
+    vecteur range;
+    if (find_range(gen_x,range,contextptr)!=1 || range.size()!=1)
+      return false;
+    gen r=range.front();
+    return r.type==_VECT && r._VECTptr->size()==2 && !is_inf(r._VECTptr->front()) && !is_inf(r._VECTptr->back());
+  }
+
+  // one sided limit of g at x=r, undef on failure
+  static gen protect_limit(const gen & g,const identificateur & x,const gen & r,int direction,GIAC_CONTEXT){
+#ifdef NO_STDEXCEPT
+    return limit(g,x,r,direction,contextptr);
+#else
+    try {
+      return limit(g,x,r,direction,contextptr);
+    } catch (std::runtime_error & err){
+      last_evaled_argptr(contextptr)=NULL;
+      return undef;
+    }
+#endif
+  }
+
+  // the step of an antiderivative at a zero must be exact and real (not
+  // e.g. at a zero outside the domain of ln, nor an approx. value of erf at
+  // a complex point)
+  static bool is_exact_real_step(const gen & jump){
+    return !is_undef(jump) && !is_inf(jump) && !has_op(jump,*at_bounded_function) && !has_op(jump,*at_limit) && !has_i(jump) && !has_num_coeff(jump);
+  }
+
+  // e is the integrand where l3[j] stands for l4[j]=sign(u_j).
+  // Integrate e separately on each interval where all the u_j have
+  // a constant sign, and glue the antiderivatives into a continuous
+  // piecewise function, e.g. int(sqrt(abs(x^2-1))) ->
+  // piecewise(x<-1,F-pi/4,x<1,x*sqrt(1-x^2)/2+asin(x)/2,F+pi/4)
+  // with F=x*sqrt(x^2-1)/2+ln(abs(sqrt(x^2-1)-x))/2
+  // Returns false if the real zeros of the u_j can not be found exactly.
+  static bool integrate_by_sign_intervals(const gen & e,const gen & gen_x,const vecteur & l3,const vecteur & l4,gen & res,gen & remains_to_integrate,GIAC_CONTEXT,int intmode){
+    const identificateur & id_x=*gen_x._IDNTptr;
+    vecteur zeros;
+    for (unsigned j=0;j<l4.size();++j){
+      if (!l4[j].is_symb_of_sommet(at_sign) || !abs_sign_zeros(l4[j]._SYMBptr->feuille,gen_x,zeros,contextptr))
+	return false;
+    }
+    comprim(zeros);
+    // sort the zeros (insertion sort on approx. values), remove duplicates
+    vecteur z; vector<double> zd;
+    for (unsigned k=0;k<zeros.size();++k){
+      gen d=evalf_double(zeros[k],1,contextptr);
+      if (d.type!=_DOUBLE_)
+	return false;
+      unsigned pos=0;
+      for (;pos<zd.size() && zd[pos]<d._DOUBLE_val;++pos)
+	;
+      if (pos<zd.size() && std::abs(zd[pos]-d._DOUBLE_val)<=1e-12*(1+std::abs(zd[pos]))){
+	if (is_zero(ratnormal(zeros[k]-z[pos],contextptr)))
+	  continue; // same zero
+	return false; // too close to choose a point between them
+      }
+      if (pos && std::abs(zd[pos-1]-d._DOUBLE_val)<=1e-12*(1+std::abs(zd[pos-1]))){
+	if (is_zero(ratnormal(zeros[k]-z[pos-1],contextptr)))
+	  continue;
+	return false;
+      }
+      z.insert(z.begin()+pos,zeros[k]);
+      zd.insert(zd.begin()+pos,d._DOUBLE_val);
+    }
+    // sign of each u_j on each interval, from a rational point inside
+    int m=int(z.size());
+    vector<vecteur> patterns;
+    for (int k=0;k<=m;++k){
+      gen t;
+      if (m==0)
+	t=0;
+      else if (k==0)
+	t=_floor(zd[0],contextptr)-1;
+      else if (k==m)
+	t=_ceil(zd[m-1],contextptr)+1;
+      else {
+	t=exact((zd[k-1]+zd[k])/2,contextptr);
+	if (!is_strictly_greater(t,z[k-1],contextptr) || !is_strictly_greater(z[k],t,contextptr))
+	  return false;
+      }
+      vecteur pattern;
+      for (unsigned j=0;j<l4.size();++j){
+	gen sg=sign(subst(l4[j]._SYMBptr->feuille,gen_x,t,false,contextptr),contextptr);
+	if (sg!=1 && sg!=-1)
+	  return false;
+	pattern.push_back(sg);
+      }
+      patterns.push_back(pattern);
+    }
+    // keep only the zeros where a sign changes
+    vecteur zk; vector<vecteur> pk(1,patterns[0]);
+    for (int k=1;k<=m;++k){
+      if (patterns[k]==patterns[k-1])
+	continue;
+      zk.push_back(z[k-1]);
+      pk.push_back(patterns[k]);
+    }
+    m=int(zk.size());
+    // antiderivative on each interval (one integration per sign pattern)
+    vector<vecteur> done; vecteur donef,doner,F(m+1),R(m+1);
+    bool addremains=false;
+    for (int k=0;k<=m;++k){
+      unsigned d=0;
+      for (;d<done.size() && done[d]!=pk[k];++d)
+	;
+      if (d==done.size()){
+	gen rem;
+	gen f=integrate_id_rem(subst(e,l3,pk[k],false,contextptr),gen_x,rem,contextptr,intmode);
+	if (is_undef(f))
+	  return false;
+	done.push_back(pk[k]);
+	donef.push_back(f);
+	doner.push_back(rem);
+      }
+      F[k]=donef[d];
+      R[k]=doner[d];
+      addremains = addremains || !is_zero(R[k]);
+    }
+    if (m==0){
+      res=F[0];
+      remains_to_integrate=R[0];
+      return true;
+    }
+    // steps at the zeros, then constants making the antiderivative continuous:
+    // C_k = -sum(J_i/2, i<=k) + sum(J_i/2, i>k)
+    vecteur J(m+1);
+    for (int k=1;k<=m;++k){
+      gen jump=protect_limit(F[k],id_x,zk[k-1],1,contextptr)-protect_limit(F[k-1],id_x,zk[k-1],-1,contextptr);
+      if (!is_exact_real_step(jump)){
+	*logptr(contextptr) << gettext("Unable to cancel step at ")+zk[k-1].print(contextptr) << '\n';
+	jump=0;
+      }
+      J[k]=ratnormal(jump/2,contextptr);
+    }
+    vecteur piecev,remainsv;
+    for (int k=0;k<=m;++k){
+      gen C;
+      for (int l=1;l<=m;++l)
+	C += (l<=k)?-J[l]:J[l];
+      C=ratnormal(C,contextptr);
+      if (k<m){
+	piecev.push_back(symb_inferieur_strict(gen_x,zk[k]));
+	remainsv.push_back(piecev.back());
+      }
+      piecev.push_back(F[k]+C);
+      remainsv.push_back(R[k]);
+    }
+    res=symbolic(at_piecewise,gen(piecev,_SEQ__VECT));
+    remains_to_integrate=addremains?symbolic(at_piecewise,gen(remainsv,_SEQ__VECT)):gen(0);
+    return true;
+  }
+
+  // e is the integrand where l3[j] stands for sign(u_j). Integrate the
+  // sign cases of the l3[j], j in J, separately and recombine with
+  // (1+l3[j])/2 for the case l3[j]=1 and (1-l3[j])/2 for l3[j]=-1
+  static bool integrate_by_sign_cases(const gen & e,const gen & gen_x,const vecteur & l3,const vector<int> & J,gen & res,gen & remains_to_integrate,GIAC_CONTEXT,int intmode){
+    int n=int(J.size());
+    if (n>4)
+      return false;
+    gen sum,sumrem;
+    for (int p=0;p<(1<<n);++p){
+      vecteur vars,vals;
+      gen coeff=1;
+      for (int q=0;q<n;++q){
+	gen sigma=((p>>q)&1)?-1:1;
+	vars.push_back(l3[J[q]]);
+	vals.push_back(sigma);
+	coeff=coeff*(1+sigma*l3[J[q]])/2;
+      }
+      gen rem;
+      gen f=integrate_id_rem(subst(e,vars,vals,false,contextptr),gen_x,rem,contextptr,intmode);
+      if (is_undef(f))
+	return false;
+      sum += coeff*f;
+      sumrem += coeff*rem;
+    }
+    res=sum;
+    remains_to_integrate=sumrem;
+    return true;
+  }
+
   static bool integrate_step0(gen & e,const gen & gen_x,vecteur & l1,vecteur & m1,gen & res,gen & remains_to_integrate,GIAC_CONTEXT,int intmode){
     const identificateur & id_x=*gen_x._IDNTptr;
     vecteur l2,m2,l3,l4;
@@ -2490,6 +2714,41 @@ namespace giac {
     res=integrate_id_rem(e,gen_x,remains_to_integrate,contextptr,intmode);
     gen resadd;
     if (is_undef(res)) return true;
+    vecteur zeros; // real zeros of non linear arguments, steps are cancelled below
+    bool chkzeros=!is_assumed_bounded(gen_x,contextptr);
+    // res was computed with the s_j as unknown constants. It may be valid for
+    // one sign only, e.g. int(sqrt(s*(x^2-1))) has sqrt(s)*ln(...) and misses
+    // asin(x)/2 for s=-1, int(1/(1+s*(x^2-1))) is undefined for s=1.
+    // Then the sign cases are integrated separately.
+    vector<int> J;
+    bool resi=has_i(res);
+    for (int j=0;j<i;++j){
+      if (!contains(res,l3[j]))
+	continue;
+      gen rp,rm;
+#ifndef NO_STDEXCEPT
+      try {
+#endif
+	rp=subst(res,l3[j],1,false,contextptr);
+	rm=subst(res,l3[j],-1,false,contextptr);
+#ifndef NO_STDEXCEPT
+      } catch (std::runtime_error & err){
+	last_evaled_argptr(contextptr)=NULL;
+	rp=undef;
+      }
+#endif
+      if (is_undef(rp) || is_undef(rm) || is_inf(rp) || is_inf(rm) || (!resi && (has_i(rp) || has_i(rm))))
+	J.push_back(j);
+    }
+    if (!J.empty()){
+      if (chkzeros && integrate_by_sign_intervals(e,gen_x,l3,l4,res,remains_to_integrate,contextptr,intmode))
+	return true;
+      gen res2,rem2;
+      if (integrate_by_sign_cases(e,gen_x,l3,J,res2,rem2,contextptr,intmode)){
+	res=res2;
+	remains_to_integrate=rem2;
+      }
+    }
     // check what happens when si==0
     for (int j=0;j<i;++j){
       gen val=l4[j],a,b,r;
@@ -2520,12 +2779,40 @@ namespace giac {
 	  else
 	    resadd += tmp;
 	}
+	else if (chkzeros && val2==val._SYMBptr->feuille && abs_sign_zeros(val2,gen_x,zeros,contextptr))
+	  warn=false;
 	if (warn)
 	  *logptr(contextptr) << gettext("Discontinuities at zeroes of ") << val._SYMBptr->feuille << " were not checked" << '\n';
       }
     }
     remains_to_integrate=complex_subst(remains_to_integrate,l3,l4,contextptr);
     res=resadd+complex_subst(res,l3,l4,contextptr);
+    // non linear arguments: at each real zero r, cancel the step of res
+    // by adding -jump/2*sign(x-r), so that the antiderivative is continuous
+    // e.g. int(abs(x^2-2*x)) -> (x^3/3-x^2)*sign(x^2-2*x)+4/3*sign(x-2)
+    comprim(zeros);
+    for (unsigned k=0;k<zeros.size();++k){
+      gen r=zeros[k],jump;
+#ifdef NO_STDEXCEPT
+      jump=limit(res,id_x,r,1,contextptr)-limit(res,id_x,r,-1,contextptr);
+#else
+      try {
+	jump=limit(res,id_x,r,1,contextptr)-limit(res,id_x,r,-1,contextptr);
+      } catch (std::runtime_error & err){
+	last_evaled_argptr(contextptr)=NULL;
+	jump=undef;
+      }
+#endif
+      // the step must be exact and real (not e.g. at a zero outside the
+      // domain of ln, nor an approx. value of erf at a complex point)
+      if (is_undef(jump) || is_inf(jump) || has_op(jump,*at_bounded_function) || has_op(jump,*at_limit) || has_i(jump) || has_num_coeff(jump)){
+	*logptr(contextptr) << gettext("Unable to cancel step at ")+r.print(contextptr) + " of " << res << '\n';
+	continue;
+      }
+      jump=ratnormal(-jump/2,contextptr);
+      if (!is_zero(jump))
+	res += jump*symbolic(at_sign,gen_x-r);
+    }
     return true;
   }
 
@@ -3132,12 +3419,21 @@ namespace giac {
 	  }
 	  return e;
 #else
+	  // risch is not called first here: on hyperbolic integrands rewritten with exp(x) its result is
+	  // much larger than the one of linear_integrate (loghyp A -> B); it is called below if needed
+	  if (false && u.is_symb_of_sommet(at_exp) && rvarsize==2 && taille(fx,20)>=20 && !(intmode & 4) && gen_x.type==_IDNT){
+	    gen rrem,rres=risch(e_orig,*gen_x._IDNTptr,rrem,contextptr);
+	    if (!is_undef(rres) && is_zero(rrem)){
+	      remains_to_integrate=zero;
+	      return rres;
+	    }
+	  }
 	  // ln() in integration should not be ln(abs()) if complex change of variable, example a:=-2/(2*i*exp(2*i*x)+2*i)*exp(2*i*x); b:=int(a); simplify(diff(b)-a);
 	  bool b=do_lnabs(contextptr);
 	  if (has_i(u)) do_lnabs(false,contextptr);
 	  e=linear_integrate_nostep(fx,gen_x,tmprem,intmode,contextptr);
 	  do_lnabs(b,contextptr);
-	  if (!is_zero(tmprem) && !(intmode & 4) && gen_x.type==_IDNT && has_op(e_orig,*at_ln)){
+	  if (!is_zero(tmprem) && !(intmode & 4) && gen_x.type==_IDNT && !has_op(e_orig,*at_abs)){
 	    gen rrem,rres=risch(e_orig,*gen_x._IDNTptr,rrem,contextptr);
 	    if (!is_undef(rres) && is_zero(rrem)){
 	      remains_to_integrate=zero;
@@ -3389,13 +3685,74 @@ namespace giac {
 #endif
     // Step3: rational fraction?
     if (rvarsize==1){
+      auto has_const_abs=[&](const gen & g)->bool{
+	if (!has_op(g,*at_abs)) return false;
+	vecteur vabs=lop(g,at_abs);
+	for (unsigned ai=0;ai<vabs.size();++ai){
+	  if (is_constant_wrt(vabs[ai]._SYMBptr->feuille,gen_x,contextptr))
+	    return true;
+	}
+	return false;
+      };
+      // rvarsize==1: e is a rational fraction of x, an exp in e is a constant like exp(2);
+      // calling risch first is very slow on such fractions and loses ln(abs()):
+      // integrate_rational is called first, risch is tried below if its result is not satisfactory
+      if (false && has_op(e,*at_exp) && !(intmode & 4) && gen_x.type==_IDNT &&
+	  strcmp(gen_x._IDNTptr->id_name,"t_nostep")!=0 &&
+	  !has_op(e,*at_tan) && !has_op(e,*at_sin) && !has_op(e,*at_cos)){
+	gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
+	if (!is_undef(rres) && is_zero(rrem)){
+	  remains_to_integrate=zero;
+	  return rres;
+	}
+      }
       gen xvar(gen_x);
-      return integrate_rational(e,gen_x,remains_to_integrate,xvar,intmode,contextptr);
+      res=integrate_rational(e,gen_x,remains_to_integrate,xvar,intmode,contextptr);
+      if (!(intmode & 4) && gen_x.type==_IDNT){
+	bool e_cabs=has_const_abs(e);
+	// not inside the t_nostep change of variable heuristics: risch would be called on each
+	// unfactorable rational remainder (e.g. 1/(t^3-t^2*exp(2)+...), several seconds each)
+	bool try_r=strcmp(gen_x._IDNTptr->id_name,"t_nostep")!=0 && (!is_zero(remains_to_integrate) || (has_const_abs(res) && !e_cabs && taille(res,200)<200));
+	if (!try_r && strcmp(gen_x._IDNTptr->id_name,"t_nostep")!=0 && !has_op(e,*at_abs) && !has_op(e,*at_rootof) && !has_op(res,*at_rootof) && taille(res,200)<200 &&
+	    (lvar(e).size()>1 || has_op(res,*at_atan) || has_op(res,*at_sqrt))){
+	  // check without abs: d/dx ln(abs(u)) is not recognized as u'/u by ratnormal, which
+	  // would call risch for nothing (very slow e.g. on rational fractions with exp(2) coefficients)
+	  gen resna(res);
+	  vecteur vabs=lop(res,at_abs);
+	  if (!vabs.empty()){
+	    vecteur vfeuille;
+	    for (unsigned ai=0;ai<vabs.size();++ai)
+	      vfeuille.push_back(vabs[ai]._SYMBptr->feuille);
+	    resna=subst(res,vabs,vfeuille,false,contextptr);
+	  }
+	  gen chk=derive(resna,gen_x,contextptr);
+	  if (!is_undef(chk)){
+	    if (has_op(chk,*at_ln) || has_op(chk,*at_atan))
+	      try_r=true;
+	    else if (taille(chk,200)<200 && lvar(chk).size()<=3 &&
+		     !is_zero(ratnormal(chk-e,contextptr)) && !is_zero(recursive_normal(chk-e,contextptr)))
+	      try_r=true;
+	  }
+	}
+	if (try_r){
+	  gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
+	  if (!is_undef(rres) && is_zero(rrem) && (is_zero(remains_to_integrate)?(!has_const_abs(rres) || e_cabs):true)){
+	    remains_to_integrate=zero;
+	    return rres;
+	  }
+	}
+      }
+      return res;
     }
     bool do_risch=true;
     if (intmode & 4) do_risch=false;
+    bool is_nostep_trig_abs=(gen_x.type==_IDNT && strcmp(gen_x._IDNTptr->id_name,"t_nostep")==0 &&
+			     (has_op(e,*at_tan) || has_op(e,*at_sin) || has_op(e,*at_cos) || has_op(e,*at_abs)));
     for (size_t i=0;i<rvar.size();++i){
       if (rvar[i].is_symb_of_sommet(at_pow)){
+	const gen & pf=rvar[i]._SYMBptr->feuille;
+	if (!is_nostep_trig_abs && pf.type==_VECT && pf._VECTptr->size()==2 && is_constant_wrt((*pf._VECTptr)[1],gen_x,contextptr))
+	  continue;
 	do_risch=false;
 	break;
       }
@@ -3432,7 +3789,7 @@ namespace giac {
 	  }
 	  remains_to_integrate=e;
 	}
-	if (!is_zero(remains_to_integrate) && !(intmode & 4) && gen_x.type==_IDNT && has_op(e,*at_ln)){
+	if (!is_zero(remains_to_integrate) && !(intmode & 4) && gen_x.type==_IDNT && !has_op(e,*at_abs)){
 	  gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
 	  if (!is_undef(rres) && is_zero(rrem)){
 	    remains_to_integrate=zero;
@@ -3625,11 +3982,84 @@ namespace giac {
       } // end if (trig_fraction)
     }
     if (trig_fraction){
+      if (!(intmode & 4) && gen_x.type==_IDNT && !var.empty() && rvar.size()<=4){
+	bool use_risch_pre=var.front().is_symb_of_sommet(at_exp) || has_i(coeff_trig);
+	if (!use_risch_pre){
+	  vecteur all_v=rlvar(e,true);
+	  int n_id=0;
+	  for (unsigned vi=0;vi<all_v.size();++vi){
+	    if (all_v[vi].type==_IDNT && all_v[vi]!=gen_x)
+	      ++n_id;
+	  }
+	  if (n_id>=4 || (n_id>=3 && has_op(e,*at_sin) && !has_op(e,*at_cos)))
+	    use_risch_pre=true;
+	}
+	// risch is not called before integrate_trig_fraction: its results in exp(x)^k are much
+	// larger than the hyperbolic forms (loghyp: 125 A -> B); it is tried below if needed
+	if (false && use_risch_pre){
+	  gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
+	  if (!is_undef(rres) && is_zero(rrem)){
+	    remains_to_integrate=zero;
+	    return rres;
+	  }
+	}
+      }
+      auto has_const_abs=[&](const gen & g)->bool{
+	if (!has_op(g,*at_abs)) return false;
+	vecteur vabs=lop(g,at_abs);
+	for (unsigned ai=0;ai<vabs.size();++ai){
+	  if (is_constant_wrt(vabs[ai]._SYMBptr->feuille,gen_x,contextptr))
+	    return true;
+	}
+	return false;
+      };
       bool b=do_lnabs(contextptr);
       if (has_i(e))
 	do_lnabs(false,contextptr);
       res=integrate_trig_fraction(e,gen_x,var,coeff_trig,trig_fraction,remains_to_integrate,intmode,contextptr);
       do_lnabs(b,contextptr);
+      if (!(intmode & 4) && gen_x.type==_IDNT){
+	bool e_cabs=has_const_abs(e);
+	bool try_rt=!is_zero(remains_to_integrate) || (has_const_abs(res) && !e_cabs && taille(res,200)<200);
+	if (!try_rt && !has_op(e,*at_abs) && taille(res,200)<200){
+	  // check without abs: d/dx ln(abs(u)) is not recognized as u'/u by ratnormal, which
+	  // would call risch for nothing (very slow e.g. on rational fractions with exp(2) coefficients)
+	  gen resna(res);
+	  vecteur vabs=lop(res,at_abs);
+	  if (!vabs.empty()){
+	    vecteur vfeuille;
+	    for (unsigned ai=0;ai<vabs.size();++ai)
+	      vfeuille.push_back(vabs[ai]._SYMBptr->feuille);
+	    resna=subst(res,vabs,vfeuille,false,contextptr);
+	  }
+	  gen chk=derive(resna,gen_x,contextptr);
+	  if (!is_undef(chk)){
+	    gen dchk=ratnormal(chk-e,contextptr);
+	    if (!is_zero(dchk) && taille(dchk,250)<250){
+	      gen hchk=ratnormal(halftan_hyp2exp(dchk,contextptr),contextptr);
+	      if (!is_zero(hchk))
+		try_rt=true;
+	    }
+	  }
+	}
+	if (try_rt){
+	  gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
+	  if (!is_undef(rres) && is_zero(rrem)){
+	    if (!is_zero(remains_to_integrate)){
+	      remains_to_integrate=zero;
+	      return rres;
+	    }
+	    gen rchk=derive(rres,gen_x,contextptr);
+	    if (!is_undef(rchk)){
+	      gen rd=ratnormal(rchk-e,contextptr);
+	      if (is_zero(rd) || (taille(rd,250)<250 && is_zero(ratnormal(halftan_hyp2exp(rd,contextptr),contextptr)))){
+		remains_to_integrate=zero;
+		return rres;
+	      }
+	    }
+	  }
+	}
+      }
       return res;
     }
     if (!do_risch){
@@ -3660,6 +4090,11 @@ namespace giac {
 	    }
 	  }
 	}
+      }
+      if (!(intmode & 4) && gen_x.type==_IDNT && !has_op(e,*at_abs)){
+	gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
+	if (!is_undef(rres) && is_zero(rrem))
+	  return rres;
       }
       remains_to_integrate+=e;
       return 0;
@@ -3763,12 +4198,45 @@ namespace giac {
     gen ee=rewrite_hyper(e,contextptr),tmprem;
     ee=rewrite_minmax(ee,true,contextptr);
     gen res=linear_integrate(ee,x,tmprem,0,contextptr);
+    gen ee_orig(ee);
     if (!is_zero(tmprem)){
-      ee = tmprem;
-      gen k=extract_cst(ee,x,contextptr);
-      if (ee.is_symb_of_sommet(at_plus)){
-	res += k*integrate_gen_rem(ee,x,tmprem,0,contextptr);
-	tmprem = k*tmprem;
+      gen rrem_full,rres_full=risch(ee_orig,x,rrem_full,contextptr);
+      if (!is_undef(rres_full) && is_zero(rrem_full)){
+	res = rres_full;
+	tmprem = zero;
+      }
+      else {
+	ee = tmprem;
+	gen k=extract_cst(ee,x,contextptr);
+	if (ee.is_symb_of_sommet(at_plus)){
+	  res += k*integrate_gen_rem(ee,x,tmprem,0,contextptr);
+	  tmprem = k*tmprem;
+	}
+	if (!is_zero(tmprem)){
+	  gen rrem,rres=risch(tmprem,x,rrem,contextptr);
+	  if (!is_undef(rres) && is_zero(rrem)){
+	    res += rres;
+	    tmprem = zero;
+	  }
+	  else if (!is_undef(rres) && !is_zero(rres) && taille(rrem,200)<taille(tmprem,200)){
+	    res += rres;
+	    tmprem = rrem;
+	  }
+	}
+      }
+    }
+    if (is_zero(tmprem)){
+      auto has_nonelem=[&](const gen & g)->bool{
+	return has_op(g,*at_lower_incomplete_gamma) || has_op(g,*at_igamma_exp) ||
+	  has_op(g,*at_Gamma) || has_op(g,*at_Ei) || has_op(g,*at_erf) ||
+	  has_op(g,*at_erfc) || has_op(g,*at_Si) || has_op(g,*at_Ci);
+      };
+      bool bad_i=!has_i(e) && has_i(res);
+      bool bad_sp=!has_nonelem(ee_orig) && has_nonelem(res);
+      if (bad_i || bad_sp){
+	gen rrem,rres=risch(ee_orig,x,rrem,contextptr);
+	if (!is_undef(rres) && is_zero(rrem) && (!bad_i || !has_i(rres)) && (!bad_sp || !has_nonelem(rres)))
+	  res=rres;
       }
     }
     remains_to_integrate=remains_to_integrate+tmprem;
@@ -3834,7 +4302,9 @@ namespace giac {
     if (!tegral(f,x,a,b,1e-6,(1<<10),tmp2,true,contextptr))
       return exactvalue;
     tmp2=evalf_double(tmp2,1,contextptr);
-    if ( (tmp2.type!=_DOUBLE_ && tmp2.type!=_CPLX) || 
+    // a NaN (e.g. f infinite at an integrable singularity, int(abs(x^2-1)^(-1/2),x,-2,2))
+    // can not be compared, like a non numeric approximation
+    if ( (tmp2.type!=_DOUBLE_ && tmp2.type!=_CPLX) || (tmp2.type==_DOUBLE_ && my_isnan(tmp2._DOUBLE_val)) ||
 	 (abs(tmp,contextptr)._DOUBLE_val<1e-8 && abs(tmp2,contextptr)._DOUBLE_val<1e-8) || 
 	 abs(tmp-tmp2,contextptr)._DOUBLE_val<=1e-3*abs(tmp2,contextptr)._DOUBLE_val
 	 )

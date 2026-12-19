@@ -7822,6 +7822,29 @@ static define_unary_function_eval (__os_version,&_os_version,_os_version_s);
   static const char _acoth_s []="acoth";
   static define_unary_function_eval (__acoth,&_acoth,_acoth_s);
   define_unary_function_ptr5( at_acoth ,alias_at_acoth,&__acoth,0,true);
+  static const char _arccoth_s []="arccoth";
+  static define_unary_function_eval (__arccoth,&_acoth,_arccoth_s);
+  define_unary_function_ptr5( at_arccoth ,alias_at_arccoth,&__arccoth,0,true);
+
+  gen _asech(const gen & args,GIAC_CONTEXT){
+    return acosh(inv(args,contextptr),contextptr);
+  }
+  static const char _asech_s []="asech";
+  static define_unary_function_eval (__asech,&_asech,_asech_s);
+  define_unary_function_ptr5( at_asech ,alias_at_asech,&__asech,0,true);
+  static const char _arcsech_s []="arcsech";
+  static define_unary_function_eval (__arcsech,&_asech,_arcsech_s);
+  define_unary_function_ptr5( at_arcsech ,alias_at_arcsech,&__arcsech,0,true);
+
+  gen _acsch(const gen & args,GIAC_CONTEXT){
+    return asinh(inv(args,contextptr),contextptr);
+  }
+  static const char _acsch_s []="acsch";
+  static define_unary_function_eval (__acsch,&_acsch,_acsch_s);
+  define_unary_function_ptr5( at_acsch ,alias_at_acsch,&__acsch,0,true);
+  static const char _arccsch_s []="arccsch";
+  static define_unary_function_eval (__arccsch,&_acsch,_arccsch_s);
+  define_unary_function_ptr5( at_arccsch ,alias_at_arccsch,&__arccsch,0,true);
 
   gen _add_autosimplify(const gen & args,GIAC_CONTEXT){
     return eval(add_autosimplify(args,contextptr),eval_level(contextptr),contextptr);

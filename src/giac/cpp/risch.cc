@@ -3295,9 +3295,9 @@ namespace giac {
       if (freeze_bases){
 	vecteur lns_g=lop(g,at_ln);
 	for (unsigned li=0;li<lns_g.size();++li){
-	  vecteur lexps=lop(lns_g[li]._SYMBptr->feuille,at_exp);
+	  const gen & ln_arg=lns_g[li]._SYMBptr->feuille;
 	  for (unsigned i=0;i<cands.size();++i){
-	    if (equalposcomp(lexps,cands[i]))
+	    if (ln_arg==cands[i])
 	      in_ln_cls[cls[i]]=true;
 	  }
 	}
@@ -4106,6 +4106,15 @@ namespace giac {
       N2=gen2poly(plus_one,s);
       return true;
     }
+    if (s>1 && !S.coord.empty() && !R.coord.empty()){
+      polynome g=gcd(S,R);
+      if (!g.coord.empty() && !(g.coord.size()==1 && g.coord.front().index.is_zero())){
+        g=gcd(g,T);
+        if (!g.coord.empty() && !(g.coord.size()==1 && g.coord.front().index.is_zero())){
+          S=S/g; R=R/g; T=T/g;
+        }
+      }
+    }
     if (T.lexsorted_degree()<S.lexsorted_degree())
       return false;
     polynome quo(s),rem(s),a(s);
@@ -4627,9 +4636,25 @@ namespace giac {
     // reduce p.den to the cofactor
     p.den=p.den/pow(p.fact,p.mult);
     // now we are integrating p.num/(p.den*f^p.mult)
+    gen f_sym=r2sym(p.fact,lv,contextptr), horner_sym(0);
     while (p.mult>1){
       pdensave=p.den;
-      Tegcdtoabcuv(fprime,p.fact,p.num,v,u,d,C); // f*u+f'.num*v=C*p.num
+      if (d.lexsorted_degree()==0 && !d.coord.empty()){
+	polynome vp(v*p.num);
+	if (vp.coord.empty() || vp.lexsorted_degree()<p.fact.lexsorted_degree()){
+	  v=vp;
+	  u=u*p.num;
+	  C=d;
+	} else {
+	  polynome q(s),r(s),cfact(s);
+	  vp.TPseudoDivRem(p.fact,q,r,cfact);
+	  v=r;
+	  u=cfact*u*p.num+fprime*q;
+	  C=cfact*d;
+	}
+      } else {
+	Tegcdtoabcuv(fprime,p.fact,p.num,v,u,d,C); // f*u+f'.num*v=C*p.num
+      }
       v=v*fprimeden; // f*u+f'*v=C*p.num
       // p.num/(p.den*f^p.mult)=(f*u+f'*v)/(C*p.den*f^p.mult)
       p.mult--;
@@ -4644,13 +4669,12 @@ namespace giac {
       dentemp=dentemp*p.mult;
       Tfracadd<gen>(numtemp,dentemp,u,C*p.den,p.num,p.den);
       simplify(p.num,p.den);
-      // update integrated term
-      pdensave=-C*pdensave;
-      TsimplifybyTlgcd(pdensave,v);
-      pdensave=pdensave*pow(p.fact,p.mult)*p.mult;
-      Tfracadd<gen>(resnum,resden,v,pdensave,numtemp,dentemp);
-      resnum=numtemp;
-      resden=dentemp;
+      // update integrated term in Horner form (sum c_k / f^k)
+      pdensave=-C*pdensave*p.mult;
+      polynome vterm(v);
+      if (!vterm.coord.empty())
+	simplify(vterm,pdensave);
+      horner_sym=horner_sym/f_sym+r2sym(vterm,lv,contextptr)/r2sym(pdensave,lv,contextptr);
       // finished?
       if (p.mult==1)
 	break;
@@ -4658,7 +4682,8 @@ namespace giac {
       u=usave;
       v=vsave;
     }
-    prim=prim+r2sym(resnum,lv,contextptr)/r2sym(resden,lv,contextptr)*expax;
+    if (!is_zero(horner_sym))
+      prim=prim+(horner_sym/f_sym)*expax;
     // restore the factor in p.den
     p.den=p.den*p.fact;
     return pf<gen>(p);
@@ -5408,26 +5433,18 @@ namespace giac {
     return true;
   }
 
-  static bool risch_solve_rt_factor(const polynome & Q_poly,const identificateur & x,const vecteur & l1,bool with_sqrt,vecteur & roots,GIAC_CONTEXT,bool allow_nested_trig=false){
+  static bool risch_solve_rt_coeffs(const vecteur & c,const identificateur & x,bool with_sqrt,vecteur & roots,GIAC_CONTEXT,bool allow_nested_trig=false){
     roots.clear();
-    int deg=Q_poly.lexsorted_degree();
-    if (!deg)
+    int deg=int(c.size())-1;
+    if (deg<=0)
       return true;
-    vecteur vtmp=polynome2poly1(Q_poly,1);
-    if (int(vtmp.size())!=deg+1)
-      return false;
     if (deg==1){
-      roots.push_back(-r2sym(vtmp.back()/vtmp.front(),l1,contextptr));
+      if (is_zero(c[1])) return false;
+      roots.push_back(ratnormal(-c[0]/c[1],contextptr));
       return true;
     }
     if (!with_sqrt)
       return false;
-    vecteur c(deg+1);
-    for (int k=0;k<=deg;++k){
-      c[k]=r2sym(vtmp[deg-k],l1,contextptr);
-      if (is_undef(c[k]) || !is_zero(derive(c[k],x,contextptr)))
-	return false;
-    }
     if (deg==2)
       return risch_solve_quad_expr(c[2],c[1],c[0],roots,contextptr,&x);
 
@@ -5523,8 +5540,8 @@ namespace giac {
       roots.clear();
     }
 
-    // 6. General Quartic via Ferrari & Resolvent Cubic
-    if (deg==4 && allow_nested_trig){
+    // 6. General Quartic via Ferrari & Resolvent Cubic (depressed biquadratic / shifted binomial also allowed when !allow_nested_trig)
+    if (deg==4){
       auto cnorm_pre=[&](const gen & g){
 	return risch_frozen_normal(g,true,contextptr,&x);
       };
@@ -5535,8 +5552,11 @@ namespace giac {
       gen a=cnorm_pre((8*c[4]*c[2]-3*c[3]*c[3])/(8*c[4]*c[4]));
       gen b=cnorm_pre((pow(c[3],3,contextptr)-4*c[4]*c[3]*c[2]+8*c[4]*c[4]*c[1])/(8*pow(c[4],3,contextptr)));
       gen cd=cnorm_pre((-3*pow(c[3],4,contextptr)+256*pow(c[4],3,contextptr)*c[0]-64*c[4]*c[4]*c[3]*c[1]+16*c[4]*c[3]*c[3]*c[2])/(256*pow(c[4],4,contextptr)));
-      if (!is_undef(s0) && !is_undef(a) && !is_undef(b) && !is_undef(cd)){
+      if (!is_undef(s0) && !is_undef(a) && !is_undef(b) && !is_undef(cd) && (allow_nested_trig || is_zero(b))){
 	if (is_zero(b)){
+	  if (is_zero(a) && !is_zero(cd) && risch_solve_binomial_roots(-cd,4,s0,roots,contextptr))
+	    return true;
+	  roots.clear();
 	  vecteur ws;
 	  bool fa=risch_has_nonquad_or_trig_cst(a) || risch_has_nonquad_or_trig_cst(cd);
 	  if (risch_solve_quad_expr(plus_one,a,cd,ws,contextptr,&x,fa)){
@@ -5644,7 +5664,172 @@ namespace giac {
 	return true;
       }
     }
+
+    // 8. Reversed shifted binomial (for (1 + s*W)^d - K*W^d = 0, e.g. 1/(a + b*sin(x)^n) resultants)
+    if ((deg==3 || deg==4 || deg==5 || deg==6 || deg==8 || deg==10 || deg==12) && !is_zero(c[0])){
+      vecteur r(deg+1);
+      for (int k=0;k<=deg;++k)
+	r[k]=c[deg-k];
+      gen shift=ratnormal(-r[deg-1]/(gen(deg)*r[deg]),contextptr);
+      if (!is_zero(shift) && !is_undef(shift)){
+	bool rev_ok=true;
+	gen bk=plus_one;
+	gen mshift=-shift;
+	gen pw=plus_one;
+	for (int j=deg-1;j>=1;--j){
+	  int step=deg-j;
+	  bk=(bk*gen(deg-step+1))/gen(step);
+	  pw=ratnormal(pw*mshift,contextptr);
+	  if (j<=deg-2){
+	    gen expected=ratnormal(r[deg]*bk*pw,contextptr);
+	    if (is_undef(expected) || !is_zero(ratnormal(r[j]-expected,contextptr))){
+	      rev_ok=false;
+	      break;
+	    }
+	  }
+	}
+	if (rev_ok){
+	  pw=ratnormal(pw*mshift,contextptr);
+	  gen c0_dep=ratnormal(r[0]-r[deg]*pw,contextptr);
+	  vecteur u_roots;
+	  if (!is_zero(c0_dep) && risch_solve_binomial_roots(-c0_dep/r[deg],deg,shift,u_roots,contextptr)){
+	    bool uok=true;
+	    for (unsigned ui=0;ui<u_roots.size();++ui){
+	      if (is_zero(u_roots[ui])){ uok=false; break; }
+	      roots.push_back(ratnormal(plus_one/u_roots[ui],contextptr));
+	    }
+	    if (uok && int(roots.size())==deg)
+	      return true;
+	    roots.clear();
+	  }
+	}
+      }
+    }
+
+    // 9. Power reduction W = t^m (handles even-power resultants in z^2, z^3, z^4, etc.)
+    if (deg>=5){
+      auto igcd_pos=[](int a,int b){
+	while (b){ int t=a%b; a=b; b=t; }
+	return a;
+      };
+      int m=0;
+      for (int k=1;k<=deg;++k){
+	if (!is_zero(c[k]))
+	  m=m?igcd_pos(m,k):k;
+      }
+      if (m>=2 && deg%m==0 && deg/m>=2){
+	int rd=deg/m;
+	vecteur c_red(rd+1);
+	for (int j=0;j<=rd;++j)
+	  c_red[j]=c[j*m];
+	vecteur w_roots;
+	if (risch_solve_rt_coeffs(c_red,x,with_sqrt,w_roots,contextptr,(rd<=2)?allow_nested_trig:false) && int(w_roots.size())==rd){
+	  bool mok=true;
+	  for (unsigned wi=0;wi<w_roots.size();++wi){
+	    vecteur broots;
+	    bool br_ok=(m==2)
+	      ? risch_solve_quad_expr(plus_one,zero,-w_roots[wi],broots,contextptr,&x)
+	      : risch_solve_binomial_roots(w_roots[wi],m,zero,broots,contextptr);
+	    if (!br_ok || int(broots.size())!=m){
+	      mok=false;
+	      break;
+	    }
+	    for (unsigned bi=0;bi<broots.size();++bi)
+	      roots.push_back(broots[bi]);
+	  }
+	  if (mok && int(roots.size())==deg)
+	    return true;
+	  roots.clear();
+	}
+      }
+    }
+
+    // 10. Palindromic / skew-palindromic reduction U = t + lam/t for even deg = 2*k (deg = 6, 8, 10)
+    if ((deg==6 || deg==8 || deg==10) && !is_zero(c[0])){
+      int hk=deg/2;
+      vecteur lams;
+      lams.push_back(plus_one);
+      lams.push_back(minus_one);
+      if (hk==3 && !is_zero(c[4])){
+	gen lc=ratnormal(c[2]/c[4],contextptr);
+	if (!is_zero(lc) && !is_undef(lc) && !equalposcomp(lams,lc))
+	  lams.push_back(lc);
+      }
+      if (!is_zero(c[deg-2])){
+	gen lc=ratnormal(c[deg-2]/(gen(hk)*c[deg]),contextptr);
+	if (!is_zero(lc) && !is_undef(lc) && !equalposcomp(lams,lc))
+	  lams.push_back(lc);
+      }
+      for (unsigned li=0;li<lams.size();++li){
+	const gen & lam=lams[li];
+	vecteur rem(c),q(hk+1,zero);
+	for (int j=hk;j>=0;--j){
+	  gen qj=ratnormal(rem[hk+j],contextptr);
+	  q[j]=qj;
+	  if (is_zero(qj)) continue;
+	  // Subtract qj * t^(hk-j) * (t^2 + lam)^j from rem
+	  vecteur poly(1,plus_one);
+	  for (int pstep=0;pstep<j;++pstep){
+	    vecteur nxt(poly.size()+2,zero);
+	    for (unsigned pi=0;pi<poly.size();++pi){
+	      nxt[pi+2]=nxt[pi+2]+poly[pi];
+	      nxt[pi]=nxt[pi]+lam*poly[pi];
+	    }
+	    poly.swap(nxt);
+	  }
+	  for (unsigned pi=0;pi<poly.size();++pi){
+	    int idx=hk-j+int(pi);
+	    if (idx<=deg)
+	      rem[idx]=ratnormal(rem[idx]-qj*poly[pi],contextptr);
+	  }
+	}
+	bool match=true;
+	for (int ri=0;ri<=deg;++ri){
+	  if (!is_zero(ratnormal(rem[ri],contextptr))){ match=false; break; }
+	}
+	if (!match) continue;
+	vecteur u_roots;
+	if (risch_solve_rt_coeffs(q,x,with_sqrt,u_roots,contextptr,(hk<=2)?allow_nested_trig:false) && int(u_roots.size())==hk){
+	  bool uok=true;
+	  for (unsigned ui=0;ui<u_roots.size();++ui){
+	    vecteur qroots;
+	    if (!risch_solve_quad_expr(plus_one,-u_roots[ui],lam,qroots,contextptr,&x) || int(qroots.size())!=2){
+	      uok=false;
+	      break;
+	    }
+	    roots.push_back(qroots[0]);
+	    roots.push_back(qroots[1]);
+	  }
+	  if (uok && int(roots.size())==deg)
+	    return true;
+	  roots.clear();
+	}
+      }
+    }
     return false;
+  }
+
+  static bool risch_solve_rt_factor(const polynome & Q_poly,const identificateur & x,const vecteur & l1,bool with_sqrt,vecteur & roots,GIAC_CONTEXT,bool allow_nested_trig=false){
+    roots.clear();
+    int deg=Q_poly.lexsorted_degree();
+    if (!deg)
+      return true;
+    vecteur vtmp=polynome2poly1(Q_poly,1);
+    if (int(vtmp.size())!=deg+1)
+      return false;
+    if (deg==1){
+      roots.push_back(-r2sym(vtmp.back()/vtmp.front(),l1,contextptr));
+      return true;
+    }
+    if (!with_sqrt)
+      return false;
+    vecteur c(deg+1);
+    for (int k=0;k<=deg;++k){
+      c[k]=r2sym(vtmp[deg-k],l1,contextptr);
+      if (is_undef(c[k]) || !is_zero(derive(c[k],x,contextptr)))
+	return false;
+    }
+    return risch_solve_rt_coeffs(c,x,with_sqrt,roots,contextptr,allow_nested_trig);
   }
 
   // Divide out leading coefficient wrt Z = l[0] when it is constant wrt x
@@ -6764,7 +6949,91 @@ namespace giac {
     }
     vecteur ce_ids,ce_vals;
     risch_unify_const_lns(e,contextptr);
-    risch_unify_const_exps(x,e,0,0,false,contextptr);
+    risch_unify_const_exps(x,e,&ce_ids,&ce_vals,true,contextptr);
+    // Unify & freeze constant rational-base fractional powers b^(p/q) when b is not standalone
+    {
+      auto igcd_i=[](int a,int b){ a=(a<0)?-a:a; b=(b<0)?-b:b; while (b){ int t=a%b; a=b; b=t; } return a; };
+      vecteur pbases;
+      vector<int> plcms;
+      vecteur patoms,pbase_of;
+      vector<int> p_num_of,p_den_of;
+      auto reg_ratpow=[&](const gen & atom,const gen & b,int pn,int qd){
+	if (qd<=1 || qd>16 || std::abs(pn)>64) return;
+	if (!(b.type==_INT_ || b.type==_ZINT || b.type==_FRAC) || is_strictly_positive(-b,contextptr) || is_zero(b) || is_one(b)) return;
+	if (equalposcomp(patoms,atom)) return;
+	int bi=equalposcomp(pbases,b)-1;
+	if (bi<0){
+	  bi=int(pbases.size());
+	  pbases.push_back(b);
+	  plcms.push_back(1);
+	}
+	int gq=igcd_i(plcms[bi],qd);
+	long long nl=(long long)(plcms[bi]/gq)*qd;
+	if (nl>16) return;
+	plcms[bi]=int(nl);
+	patoms.push_back(atom);
+	pbase_of.push_back(bi);
+	p_num_of.push_back(pn);
+	p_den_of.push_back(qd);
+      };
+      vecteur ap=lop(e,at_pow),as=lop(e,at_sqrt),ae=lop(e,at_exp);
+      for (unsigned i=0;i<ap.size();++i){
+	const gen & f=ap[i]._SYMBptr->feuille;
+	if (f.type==_VECT && f._VECTptr->size()==2 && (*f._VECTptr)[1].type==_FRAC){
+	  const gen & ex=(*f._VECTptr)[1];
+	  if (ex._FRACptr->num.type==_INT_ && ex._FRACptr->den.type==_INT_)
+	    reg_ratpow(ap[i],(*f._VECTptr)[0],ex._FRACptr->num.val,ex._FRACptr->den.val);
+	}
+      }
+      for (unsigned i=0;i<as.size();++i)
+	reg_ratpow(as[i],as[i]._SYMBptr->feuille,1,2);
+      for (unsigned i=0;i<ae.size();++i){
+	const gen & arg=ae[i]._SYMBptr->feuille;
+	if (!is_constant_wrt(arg,x,contextptr) || has_i(arg) || risch_has_approx(arg))
+	  continue;
+	vecteur lns=lop(arg,at_ln);
+	if (lns.size()!=1) continue;
+	const gen & b=lns[0]._SYMBptr->feuille;
+	if (!(b.type==_INT_ || b.type==_ZINT || b.type==_FRAC) || is_strictly_positive(-b,contextptr) || is_zero(b) || is_one(b))
+	  continue;
+	gen ratio=ratnormal(arg/lns[0],contextptr);
+	if (ratio.type==_FRAC && ratio._FRACptr->num.type==_INT_ && ratio._FRACptr->den.type==_INT_)
+	  reg_ratpow(ae[i],b,ratio._FRACptr->num.val,ratio._FRACptr->den.val);
+      }
+      if (!patoms.empty()){
+	std::function<bool(const gen &,const gen &)> has_standalone=[&](const gen & g,const gen & b)->bool{
+	  if (equalposcomp(patoms,g)) return false;
+	  if (g==b) return true;
+	  if (g.type==_VECT){
+	    for (unsigned i=0;i<g._VECTptr->size();++i)
+	      if (has_standalone((*g._VECTptr)[i],b)) return true;
+	    return false;
+	  }
+	  if (g.type==_SYMB){
+	    if (g._SYMBptr->sommet==at_pow && g._SYMBptr->feuille.type==_VECT && g._SYMBptr->feuille._VECTptr->size()==2)
+	      return has_standalone((*g._SYMBptr->feuille._VECTptr)[0],b);
+	    return has_standalone(g._SYMBptr->feuille,b);
+	  }
+	  return false;
+	};
+	vecteur u_old,u_new;
+	for (unsigned bi=0;bi<pbases.size();++bi){
+	  if (plcms[bi]<=1 || has_standalone(e,pbases[bi])) continue;
+	  identificateur crid(" _cr"+print_INT_(int(ce_ids.size())));
+	  gen rval=pow(pbases[bi],fraction(1,plcms[bi]),contextptr);
+	  ce_ids.push_back(crid);
+	  ce_vals.push_back(rval);
+	  for (unsigned ai=0;ai<patoms.size();++ai){
+	    if (pbase_of[ai].val!=int(bi)) continue;
+	    int k=p_num_of[ai]*(plcms[bi]/p_den_of[ai]);
+	    u_old.push_back(patoms[ai]);
+	    u_new.push_back((k==1)?gen(crid):pow(gen(crid),k,contextptr));
+	  }
+	}
+	if (!u_old.empty())
+	  e=risch_subst_no_ln_eval(e,u_old,u_new,contextptr);
+      }
+    }
     vecteur v;
     vecteur vatan_all=lop(e,at_atan);
     vecteur vatan_orig,vatan_to_ln,vln,vatan,vatan_ids,vatan_id_terms,vatan_args;
@@ -6809,6 +7078,60 @@ namespace giac {
     gen prim;
     vecteur lncoeffs;
     in_risch(e,x,v,false,vecteur(),prim,lncoeffs,remains_to_integrate,contextptr);
+    if (!is_zero(remains_to_integrate) && !v.empty() && v.front()!=x && !lop(e,at_sqrt).empty()){
+      bool has_rat_sqrt=false;
+      vecteur sqs=lop(e,at_sqrt);
+      for (unsigned si=0;si<sqs.size();++si){
+	const gen & sb=sqs[si]._SYMBptr->feuille;
+	if ((sb.type==_INT_ || sb.type==_ZINT || sb.type==_FRAC) && is_constant_wrt(sb,x,contextptr)){
+	  has_rat_sqrt=true;
+	  break;
+	}
+      }
+      if (has_rat_sqrt){
+	identificateur t0id(" _rt0");
+	gen e_t0=risch_subst_no_ln_eval(e,vecteur(1,v.front()),vecteur(1,t0id),contextptr);
+	gen pf_t0=_partfrac(makesequence(e_t0,t0id),contextptr);
+	if (!is_undef(pf_t0) && pf_t0.is_symb_of_sommet(at_plus) && pf_t0._SYMBptr->feuille.type==_VECT){
+	  const vecteur & terms=*pf_t0._SYMBptr->feuille._VECTptr;
+	  gen pf_prim(zero),pf_rem(zero);
+	  bool pf_ok=true;
+	  for (unsigned ti=0;ti<terms.size();++ti){
+	    gen tj=risch_subst_no_ln_eval(terms[ti],vecteur(1,t0id),vecteur(1,v.front()),contextptr);
+	    gen p_j,rem_j;
+	    vecteur lc_j;
+	    if (in_risch(tj,x,v,false,vecteur(),p_j,lc_j,rem_j,contextptr)){
+	      pf_prim=pf_prim+p_j;
+	      if (!is_zero(rem_j))
+		pf_rem=pf_rem+rem_j;
+	    }
+	    else {
+	      pf_ok=false;
+	      break;
+	    }
+	  }
+	  if (pf_ok){
+	    if (!is_zero(pf_rem)){
+	      gen pf_rem_s=ratnormal(tsimplify(pf_rem,contextptr),contextptr);
+	      if (!is_undef(pf_rem_s) && !is_zero(pf_rem_s)){
+		gen p_r,rem_r;
+		vecteur lc_r;
+		if (in_risch(pf_rem_s,x,v,false,vecteur(),p_r,lc_r,rem_r,contextptr)){
+		  pf_prim=pf_prim+p_r;
+		  pf_rem=rem_r;
+		}
+	      }
+	      else if (is_zero(pf_rem_s))
+		pf_rem=zero;
+	    }
+	    if (is_zero(pf_rem) || taille(pf_rem,200)<taille(remains_to_integrate,200)){
+	      prim=pf_prim;
+	      remains_to_integrate=pf_rem;
+	    }
+	  }
+	}
+      }
+    }
     vector<const unary_function_ptr *> SiCi(1,at_Si);
     SiCi.push_back(at_Ci);
     if (!lop(prim,at_Si).empty()){
@@ -35394,37 +35717,42 @@ namespace giac {
     }
     if (!has_x_rofs && alg_depth<3){
       auto split_exp_add_const=[&](gen & expr){
-	if (lop(expr,at_exp).empty())
-	  return;
-	vecteur v1=lop(expr,at_exp),eo,en;
-	for (unsigned ei=0;ei<v1.size();++ei){
-	  const gen & w=v1[ei]._SYMBptr->feuille;
-	  gen w_exp=expand(w,contextptr);
-	  if (is_undef(w_exp) || taille(w_exp,2000)>=2000)
-	    w_exp=w;
-	  if (!w_exp.is_symb_of_sommet(at_plus) || w_exp._SYMBptr->feuille.type!=_VECT)
-	    continue;
-	  const vecteur & tv=*w_exp._SYMBptr->feuille._VECTptr;
-	  gen tcst(zero),tvar(zero);
-	  for (unsigned tj=0;tj<tv.size();++tj){
-	    if (is_constant_wrt(tv[tj],x,contextptr))
-	      tcst=tcst+tv[tj];
-	    else
-	      tvar=tvar+tv[tj];
-	  }
-	  if (!is_zero(tcst) && !is_zero(tvar)){
-	    gen repl=exp(tcst,contextptr)*exp(ratnormal(tvar,contextptr),contextptr);
-	    if (!is_undef(repl) && !is_inf(repl)){
-	      eo.push_back(v1[ei]);
-	      en.push_back(repl);
+	for (int pass=0;pass<3;++pass){
+	  if (lop(expr,at_exp).empty())
+	    break;
+	  vecteur v1=lop(expr,at_exp),eo,en;
+	  for (unsigned ei=0;ei<v1.size();++ei){
+	    const gen & w=v1[ei]._SYMBptr->feuille;
+	    gen w_exp=expand(w,contextptr);
+	    if (is_undef(w_exp) || taille(w_exp,2000)>=2000)
+	      w_exp=w;
+	    if (!w_exp.is_symb_of_sommet(at_plus) || w_exp._SYMBptr->feuille.type!=_VECT)
+	      continue;
+	    const vecteur & tv=*w_exp._SYMBptr->feuille._VECTptr;
+	    gen tcst(zero),tvar(zero);
+	    for (unsigned tj=0;tj<tv.size();++tj){
+	      if (is_constant_wrt(tv[tj],x,contextptr))
+		tcst=tcst+tv[tj];
+	      else
+		tvar=tvar+tv[tj];
+	    }
+	    if (!is_zero(tcst) && !is_zero(tvar)){
+	      gen repl=exp(tcst,contextptr)*exp(ratnormal(tvar,contextptr),contextptr);
+	      if (!is_undef(repl) && !is_inf(repl)){
+		eo.push_back(v1[ei]);
+		en.push_back(repl);
+	      }
 	    }
 	  }
+	  if (eo.empty())
+	    break;
+	  gen nxt=subst(expr,eo,en,false,contextptr);
+	  if (nxt==expr)
+	    break;
+	  expr=nxt;
 	}
-	if (!eo.empty())
-	  expr=subst(expr,eo,en,false,contextptr);
       };
-      vector<const unary_function_ptr *> itfns_pre={at_asin,at_acos,at_asec,at_acsc,at_asinh,at_acosh};
-      if (!lop(e_pre,at_exp).empty() && (!lop(e_pre,at_atan).empty() || !lop(e_pre,itfns_pre).empty()))
+      if (!lop(e_pre,at_exp).empty())
 	split_exp_add_const(e_pre);
       if (!lop(e_pre,at_exp).empty() && !lop(e_pre,at_atan).empty()){
 	vecteur ve=lop(e_pre,at_exp),a_old,a_new;
@@ -35470,24 +35798,30 @@ namespace giac {
 	if (!a_old.empty())
 	  e_pre=subst(e_pre,a_old,a_new,false,contextptr);
       }
-      if (!lop(e_pre,at_exp).empty() && !lop(e_pre,at_ln).empty()){
-	e_pre=risch_split_alg_exp(e_pre,x,contextptr);
-	vecteur ve_alg=lop(e_pre,at_exp),eo,en;
-	for (unsigned ei=0;ei<ve_alg.size();++ei){
-	  const gen & w=ve_alg[ei]._SYMBptr->feuille;
-	  vecteur lns=lop(w,at_ln);
-	  if (lns.size()!=1) continue;
-	  const gen & u=lns[0]._SYMBptr->feuille;
-	  if (is_constant_wrt(u,x,contextptr)) continue;
-	  gen r=ratnormal(w/lns[0],contextptr);
-	  if (r.type==_FRAC && r._FRACptr->num.type==_INT_ && r._FRACptr->den.type==_INT_ && r._FRACptr->den.val>1){
-	    eo.push_back(ve_alg[ei]);
-	    en.push_back(symbolic(at_pow,makesequence(u,r)));
+      auto convert_rat_ln_exp=[&](gen & expr){
+	for (int pass=0;pass<2;++pass){
+	  if (lop(expr,at_exp).empty() || lop(expr,at_ln).empty())
+	    break;
+	  expr=risch_split_alg_exp(expr,x,contextptr);
+	  vecteur ve_alg=lop(expr,at_exp),eo,en;
+	  for (unsigned ei=0;ei<ve_alg.size();++ei){
+	    const gen & w=ve_alg[ei]._SYMBptr->feuille;
+	    vecteur lns=lop(w,at_ln);
+	    if (lns.size()!=1) continue;
+	    const gen & u=lns[0]._SYMBptr->feuille;
+	    if (is_constant_wrt(u,x,contextptr)) continue;
+	    gen r=ratnormal(w/lns[0],contextptr);
+	    if (r.type==_FRAC && r._FRACptr->num.type==_INT_ && r._FRACptr->den.type==_INT_ && r._FRACptr->den.val>1){
+	      eo.push_back(ve_alg[ei]);
+	      en.push_back(symbolic(at_pow,makesequence(u,r)));
+	    }
 	  }
+	  if (eo.empty())
+	    break;
+	  expr=subst(expr,eo,en,false,contextptr);
 	}
-	if (!eo.empty())
-	  e_pre=subst(e_pre,eo,en,false,contextptr);
-      }
+      };
+      convert_rat_ln_exp(e_pre);
       vector<const unary_function_ptr *> itfns={at_asin,at_acos,at_asec,at_acsc,at_asinh,at_acosh};
       if (!lop(e_pre,itfns).empty()){
 	vector<const unary_function_ptr *> mixfns={at_exp,at_ln,at_sin,at_cos,at_tan,at_asec,at_acsc};
@@ -35497,6 +35831,101 @@ namespace giac {
 	  if (inv_ch && !is_undef(e_inv)){
 	    e_pre=e_inv;
 	    split_exp_add_const(e_pre);
+	    convert_rat_ln_exp(e_pre);
+	  }
+	}
+      }
+      if (alg_depth==0 && !has_x_rofs && std::string(x.print(contextptr))!=" _ru" && risch_has_alg_atom(e_pre,x,contextptr)){
+	vector<const unary_function_ptr *> nonalg={at_exp,at_sin,at_cos,at_tan,at_cot,at_sec,at_csc,at_sinh,at_cosh,at_tanh};
+	bool has_x_trans=false;
+	vecteur na=lop(e_pre,nonalg);
+	for (unsigned ni=0;ni<na.size();++ni){
+	  if (!is_constant_wrt(na[ni],x,contextptr)){ has_x_trans=true; break; }
+	}
+	if (!has_x_trans){
+	  gen aff_d(zero),aff_c(zero);
+	  vecteur sqs=lop(e_pre,at_sqrt);
+	  for (unsigned si=0;si<sqs.size() && is_zero(aff_d);++si){
+	    const gen & b=sqs[si]._SYMBptr->feuille;
+	    if (is_constant_wrt(b,x,contextptr)) continue;
+	    // Case 1: linear denominator 1/(d*x+c) inside sqrt (7.3a.2, 7.3b.1, 7.3b.2)
+	    auto chk_lin=[&](const gen & base){
+	      if (is_constant_wrt(base,x,contextptr)) return;
+	      gen d1=derive(base,x,contextptr);
+	      if (!is_zero(d1) && !is_undef(d1) && is_constant_wrt(d1,x,contextptr)){
+		gen c1=ratnormal(base-d1*gen(x),contextptr);
+		if (is_constant_wrt(c1,x,contextptr) && (!is_zero(c1) || !is_one(d1))){
+		  aff_d=ratnormal(d1,contextptr);
+		  aff_c=c1;
+		}
+	      }
+	    };
+	    vecteur invs=lop(b,at_inv);
+	    for (unsigned ii=0;ii<invs.size() && is_zero(aff_d);++ii)
+	      chk_lin(invs[ii]._SYMBptr->feuille);
+	    vecteur pws=lop(b,at_pow);
+	    for (unsigned pi=0;pi<pws.size() && is_zero(aff_d);++pi){
+	      const gen & pf=pws[pi]._SYMBptr->feuille;
+	      if (pf.type==_VECT && pf._VECTptr->size()==2 && (*pf._VECTptr)[1].type==_INT_ && (*pf._VECTptr)[1].val<0)
+		chk_lin((*pf._VECTptr)[0]);
+	    }
+	    if (!is_zero(aff_d)) break;
+	    // Case 2: pure quadratic A2*x^2 + A0 inside sqrt where sqrt(A2) is symbolic (7.1a.2 #4, 7.1a.4a #7, 7.1a.5 #5)
+	    gen b1=derive(b,x,contextptr);
+	    gen b2=derive(b1,x,contextptr);
+	    if (!is_zero(b2) && !is_undef(b2) && is_constant_wrt(b2,x,contextptr)){
+	      gen b0=ratnormal(b-b2*pow(gen(x),2,contextptr)/plus_two,contextptr);
+	      if (is_constant_wrt(b0,x,contextptr)){
+		gen A2=ratnormal(b2/plus_two,contextptr);
+		gen sA2=sqrt(A2,contextptr);
+		if (sA2.is_symb_of_sommet(at_abs))
+		  sA2=sA2._SYMBptr->feuille;
+		if (!is_undef(sA2) && lop(sA2,at_sqrt).empty() && lop(sA2,at_pow).empty() && !lvar(sA2).empty()){
+		  aff_d=ratnormal(sA2,contextptr);
+		  aff_c=zero;
+		}
+	      }
+	    }
+	  }
+	  if (!is_zero(aff_d) && (!is_one(aff_d) || !is_zero(aff_c))){
+	    identificateur u_id(" _ru");
+	    gen e_u=subst(e_pre,x,ratnormal((gen(u_id)-aff_c)/aff_d,contextptr),false,contextptr);
+	    std::function<gen(const gen &)> norm_aff=[&](const gen & g)->gen{
+	      if (g.type==_VECT){
+		vecteur nv(g._VECTptr->size());
+		for (unsigned i=0;i<nv.size();++i) nv[i]=norm_aff((*g._VECTptr)[i]);
+		return gen(nv,g.subtype);
+	      }
+	      if (g.type==_SYMB){
+		if (g._SYMBptr->sommet==at_inv)
+		  return inv(ratnormal(norm_aff(g._SYMBptr->feuille),contextptr),contextptr);
+		if (g._SYMBptr->sommet==at_pow && g._SYMBptr->feuille.type==_VECT && g._SYMBptr->feuille._VECTptr->size()==2){
+		  gen base=norm_aff((*g._SYMBptr->feuille._VECTptr)[0]);
+		  const gen & ex=(*g._SYMBptr->feuille._VECTptr)[1];
+		  if (ex.type==_INT_ && ex.val<0)
+		    base=ratnormal(base,contextptr);
+		  return pow(base,ex,contextptr);
+		}
+		if (g._SYMBptr->sommet==at_sqrt){
+		  gen base=norm_aff(g._SYMBptr->feuille);
+		  if (is_constant_wrt(_denom(base,contextptr),u_id,contextptr))
+		    base=ratnormal(base,contextptr);
+		  return sqrt(base,contextptr);
+		}
+		if (lop(g,at_sqrt).empty() && lop(g,at_inv).empty() && is_constant_wrt(_denom(g,contextptr),u_id,contextptr))
+		  return ratnormal(g,contextptr);
+		return symbolic(g._SYMBptr->sommet,norm_aff(g._SYMBptr->feuille));
+	      }
+	      return g;
+	    };
+	    e_u=norm_aff(e_u);
+	    gen res_u,rem_u;
+	    if (risch_internal_impl(e_u,u_id,res_u,rem_u,alg_depth,allow_split,contextptr) && is_zero(rem_u)){
+	      gen u_sub=aff_d*gen(x)+aff_c;
+	      res=subst(res_u/aff_d,u_id,u_sub,false,contextptr);
+	      remains_to_integrate=zero;
+	      return true;
+	    }
 	  }
 	}
       }
