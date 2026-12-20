@@ -23,6 +23,7 @@ using namespace std;
 #include "vector.h"
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include "sym2poly.h"
 #include "usual.h"
@@ -64,6 +65,62 @@ using namespace std;
 
 #ifndef NO_NAMESPACE_GIAC
 namespace giac {
+
+  // Test switches for integrate, read once from the environment (any value except empty or 0
+  // activates them), always off on calculators:
+  //  GIAC_FU_TEXPAND_ALWAYS        texpand for every u in the f(u)*u' heuristic (previous behavior)
+  //  GIAC_INTEGRATE_EVAL_VAR       evaluate the second argument of integrate before the test
+  //                                "ln inside => complex mode", so that integrate(f,unquote(v))
+  //                                (used by check/chkint.cas, integrate does not evaluate its
+  //                                variable) behaves like integrate(f,x) typed by a user
+  //  GIAC_INTEGRATE_NO_LN_COMPLEX  never switch to complex mode because of ln
+  //  GIAC_INTEGRATE_NO_SIMPLIFY_CHECK  do not check numerically the simplification of the integrand
+  //                                (intg_same_value) before integrate_id_rem uses it
+  // true unless e and e2 take different values at a few points (other identifiers replaced by
+  // numbers). simplify may change the value in complex mode, e.g. exp(ln((1+x)/(1-x))/2) becomes
+  // sqrt(-x^2+1)/(x-1) (sqrt(a)*sqrt(b)=sqrt(a*b) is wrong if a,b<0), and integrate then returned
+  // the opposite of the antiderivative
+  static bool intg_same_value(const gen & e,const gen & e2,const gen & x,GIAC_CONTEXT){
+    vecteur ids=lidnt(makevecteur(e,e2));
+    // points with small parameters too: the sign error of simplify for exp(ln((1+a+b*x)/(1-a-b*x))/2)
+    // is visible only for |a+b*x|<1
+    static const double vals[6][6]={{0.3719,1.3711,0.7193,2.2391,1.1573,0.4127},{0.6137,0.8317,1.9179,0.5381,2.7137,1.2917},{-0.4123,2.1131,1.1719,1.6213,0.7717,2.4313},{0.3119,0.1713,0.2311,0.1371,0.2917,0.1913},{-0.2713,0.2119,0.1317,0.2711,0.1173,0.3113},{0.5317,-0.1931,0.3719,-0.2311,0.1571,0.2173}};
+    for (int k=0;k<6;++k){
+      vecteur w;
+      int j=1;
+      for (size_t i=0;i<ids.size();++i){
+        if (ids[i]==x)
+          w.push_back(vals[k][0]);
+        else {
+          w.push_back(vals[k][j]);
+          j=j%5+1;
+        }
+      }
+      gen a=evalf(subst(e,ids,w,false,contextptr),1,contextptr);
+      gen b=evalf(subst(e2,ids,w,false,contextptr),1,contextptr);
+      if ((a.type!=_DOUBLE_ && a.type!=_CPLX) || (b.type!=_DOUBLE_ && b.type!=_CPLX)) continue;
+      gen ad=abs(a-b,contextptr),aa=abs(a,contextptr);
+      if (ad.type!=_DOUBLE_ || aa.type!=_DOUBLE_) continue;
+      if (ad._DOUBLE_val>1e-6*(1+aa._DOUBLE_val))
+        return false;
+    }
+    return true;
+  }
+
+  enum intg_env_switch { INTG_FU_TEXPAND_ALWAYS=0, INTG_EVAL_VAR=1, INTG_NO_LN_COMPLEX=2, INTG_NO_SIMPLIFY_CHECK=3 };
+  static bool intg_env(intg_env_switch n){
+#if defined FXCG || defined KHICAS || defined SDL_KHICAS || defined NSPIRE || defined NSPIRE_NEWLIB || defined FREERTOS || defined BESTA_OS || defined RTOS_THREADX || defined NUMWORKS
+    return false;
+#else
+    static int cache[4]={-1,-1,-1,-1};
+    static const char * names[4]={"GIAC_FU_TEXPAND_ALWAYS","GIAC_INTEGRATE_EVAL_VAR","GIAC_INTEGRATE_NO_LN_COMPLEX","GIAC_INTEGRATE_NO_SIMPLIFY_CHECK"};
+    if (cache[n]<0){
+      const char * v=getenv(names[n]);
+      cache[n]=(v && *v && strcmp(v,"0")!=0)?1:0;
+    }
+    return cache[n]==1;
+#endif
+  }
 #endif // ndef NO_NAMESPACE_GIAC
 
   // Left redimension p to degree n, i.e. size n+1
@@ -3326,7 +3383,7 @@ namespace giac {
 	v2.clear();
 	v2.push_back(gen_x);
 	rlvarx(e2,gen_x,v2);
-	if (int(v2.size())<rvarsize || (v2.size()==2 && taille(v2[1],100)<taille(v[1],100))){
+	if ((int(v2.size())<rvarsize || (v2.size()==2 && taille(v2[1],100)<taille(v[1],100))) && (intg_env(INTG_NO_SIMPLIFY_CHECK) || intg_same_value(e,e2,gen_x,contextptr))){
 	  e=e2;
 	  v=v2;
 	  rvarsize=int(v2.size());
@@ -3370,8 +3427,22 @@ namespace giac {
 	gen df=derive(u,gen_x,contextptr);
 	gen tmprem;
 	fu=rdiv(e,df,contextptr);
+	// texpand of fu for every candidate u was the main cost of integrate on the Hebisch tests
+	// (40% of the time on a sample), without changing any result when fu has no trigonometric
+	// or hyperbolic function: it is skipped then
+	// environment variable GIAC_FU_TEXPAND_ALWAYS: previous behavior (texpand for every u)
+	bool fu_trig=intg_env(INTG_FU_TEXPAND_ALWAYS) || has_op(fu,*at_sin) || has_op(fu,*at_cos) || has_op(fu,*at_tan) || has_op(fu,*at_sinh) || has_op(fu,*at_cosh) || has_op(fu,*at_tanh);
+	if (!fu_trig){ // exp of a sum: texpand splits it, e.g. integrate(exp(exp(x)+x),x)
+	  vecteur ve=lop(fu,at_exp);
+	  for (size_t k=0;k<ve.size();++k){
+	    if (ve[k]._SYMBptr->feuille.is_symb_of_sommet(at_plus)){
+	      fu_trig=true;
+	      break;
+	    }
+	  }
+	}
 	if (rvarsize<=2 || taille(fu,TRY_FU_UPRIME_MAXLEAFSIZE)<TRY_FU_UPRIME_MAXLEAFSIZE){
-	  gen e2=_texpand(ratnormal(fu,contextptr),contextptr);
+	  gen e2=fu_trig?_texpand(ratnormal(fu,contextptr),contextptr):undef;
 	  if (!is_undef(e2)){
 	    vecteur v2=lvarx(e2,gen_x),vf=lvarx(fu,gen_x); 
 	    if (v2.size()<vf.size())
@@ -5461,7 +5532,12 @@ namespace giac {
       }
     }
     bool setcplx=false;
-    if (!complex_mode(contextptr)){
+    // The switch to complex mode below is tested on the second argument as given: for
+    // integrate(f,unquote(v)) (used by check/chkint.cas, since integrate does not evaluate its
+    // variable) x is the symbolic unquote(v), nothing depends on it and complex mode is never set,
+    // unlike integrate(f,x) typed by a user. Environment variables GIAC_INTEGRATE_EVAL_VAR and
+    // GIAC_INTEGRATE_NO_LN_COMPLEX (see intg_env at the beginning of this file) change this.
+    if (!complex_mode(contextptr) && !intg_env(INTG_NO_LN_COMPLEX)){
       // if there are ln inside, switch to complex mode
       vecteur v;
       gen x=vx_var,f=args_;
@@ -5469,6 +5545,8 @@ namespace giac {
         f=(*args_._VECTptr)[0];
         x=(*args_._VECTptr)[1];
       }
+      if (x.type!=_IDNT && intg_env(INTG_EVAL_VAR))
+        x=eval(x,1,contextptr);
       f=eval(f,1,contextptr);
       rlvarx(f,x,v);
       for (int i=0;i<v.size();++i){
