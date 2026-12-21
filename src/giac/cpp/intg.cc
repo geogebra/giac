@@ -76,16 +76,35 @@ namespace giac {
   //  GIAC_INTEGRATE_NO_LN_COMPLEX  never switch to complex mode because of ln
   //  GIAC_INTEGRATE_NO_SIMPLIFY_CHECK  do not check numerically the simplification of the integrand
   //                                (intg_same_value) before integrate_id_rem uses it
+  //  GIAC_INTEGRATE_NO_COMPLEX_CHECK  do not check numerically an antiderivative computed in complex
+  //                                mode because of ln (and do not retry in real mode if it is wrong)
   // true unless e and e2 take different values at a few points (other identifiers replaced by
   // numbers). simplify may change the value in complex mode, e.g. exp(ln((1+x)/(1-x))/2) becomes
   // sqrt(-x^2+1)/(x-1) (sqrt(a)*sqrt(b)=sqrt(a*b) is wrong if a,b<0), and integrate then returned
   // the opposite of the antiderivative
-  static bool intg_same_value(const gen & e,const gen & e2,const gen & x,GIAC_CONTEXT){
-    vecteur ids=lidnt(makevecteur(e,e2));
+  // If realonly is true, only the points where e2 is real are used (e2 is then the integrand: an
+  // antiderivative valid for x+sqrt(x+1)*sqrt(x-1)>0 only is not rejected because of its value
+  // where the integrand is not real)
+  // nreal (if not 0) is set to the number of points used and nok to the number of points where
+  // e and e2 have the same value (all the points are then tested)
+  static bool intg_same_value(const gen & e,const gen & e2,const gen & x,GIAC_CONTEXT,bool realonly=false,int * nreal=0,int * nok=0){
+    vecteur ids0=lidnt(makevecteur(e,e2)),ids;
+    // pi is an identifier: keep it (and other constants) unchanged
+    for (size_t i=0;i<ids0.size();++i){
+      gen tmp;
+      if (ids0[i]==x || !has_evalf(ids0[i],tmp,1,contextptr))
+        ids.push_back(ids0[i]);
+    }
+    bool res=true;
+    if (nreal){
+      *nreal=0;
+      *nok=0;
+    }
     // points with small parameters too: the sign error of simplify for exp(ln((1+a+b*x)/(1-a-b*x))/2)
     // is visible only for |a+b*x|<1
-    static const double vals[6][6]={{0.3719,1.3711,0.7193,2.2391,1.1573,0.4127},{0.6137,0.8317,1.9179,0.5381,2.7137,1.2917},{-0.4123,2.1131,1.1719,1.6213,0.7717,2.4313},{0.3119,0.1713,0.2311,0.1371,0.2917,0.1913},{-0.2713,0.2119,0.1317,0.2711,0.1173,0.3113},{0.5317,-0.1931,0.3719,-0.2311,0.1571,0.2173}};
-    for (int k=0;k<6;++k){
+    // and |x|>1 (exp(ln((1+1/x)/(1-1/x))/2)/sqrt(1+x)/(1+x): sign error for x>1 only)
+    static const double vals[8][6]={{0.3719,1.3711,0.7193,2.2391,1.1573,0.4127},{0.6137,0.8317,1.9179,0.5381,2.7137,1.2917},{-0.4123,2.1131,1.1719,1.6213,0.7717,2.4313},{0.3119,0.1713,0.2311,0.1371,0.2917,0.1913},{-0.2713,0.2119,0.1317,0.2711,0.1173,0.3113},{0.5317,-0.1931,0.3719,-0.2311,0.1571,0.2173},{1.7131,0.6173,1.3117,0.4319,0.9137,1.1713},{-2.3119,0.7319,0.2713,1.4117,0.3511,0.8131}};
+    for (int k=0;k<8;++k){
       vecteur w;
       int j=1;
       for (size_t i=0;i<ids.size();++i){
@@ -96,24 +115,63 @@ namespace giac {
           j=j%5+1;
         }
       }
-      gen a=evalf(subst(e,ids,w,false,contextptr),1,contextptr);
-      gen b=evalf(subst(e2,ids,w,false,contextptr),1,contextptr);
+      // (an error of an evaluation, e.g. a rootof: the point is not used)
+      gen a,b;
+      try {
+        a=evalf(subst(e,ids,w,false,contextptr),1,contextptr);
+        b=evalf(subst(e2,ids,w,false,contextptr),1,contextptr);
+      } catch (std::runtime_error & err){
+        if (ctrl_c || interrupted)
+          throw;
+        continue;
+      }
       if ((a.type!=_DOUBLE_ && a.type!=_CPLX) || (b.type!=_DOUBLE_ && b.type!=_CPLX)) continue;
+      if (realonly && b.type==_CPLX && !(std::abs(b._CPLXptr[1]._DOUBLE_val)<=1e-10*(1+std::abs(b._CPLXptr->_DOUBLE_val)))) continue;
       gen ad=abs(a-b,contextptr),aa=abs(a,contextptr);
       if (ad.type!=_DOUBLE_ || aa.type!=_DOUBLE_) continue;
-      if (ad._DOUBLE_val>1e-6*(1+aa._DOUBLE_val))
-        return false;
+      bool same=ad._DOUBLE_val<=1e-6*(1+aa._DOUBLE_val);
+      if (!same){
+        // check again with 30 digits at the exact point: cancellations near a pole (1/(ln(x)+1) at
+        // x=0.3719) or overflow (exp(exp(exp(3)^2)^2)) made correct antiderivatives fail
+        vecteur wq(w);
+        for (size_t i=0;i<wq.size();++i)
+          wq[i]=gen(int(std::floor(wq[i]._DOUBLE_val*10000+.5)))/gen(10000);
+        gen ah,bh,dh,ah2;
+        try {
+          ah=_evalf(makesequence(subst(e,ids,wq,false,contextptr),30),contextptr);
+          bh=_evalf(makesequence(subst(e2,ids,wq,false,contextptr),30),contextptr);
+          dh=evalf_double(abs(ah-bh,contextptr),1,contextptr);
+          ah2=evalf_double(abs(ah,contextptr),1,contextptr);
+        } catch (std::runtime_error & err){
+          if (ctrl_c || interrupted)
+            throw;
+          continue;
+        }
+        if (dh.type!=_DOUBLE_ || ah2.type!=_DOUBLE_ || !(dh._DOUBLE_val<1e300) || !(ah2._DOUBLE_val<1e300))
+          continue;
+        same=dh._DOUBLE_val<=1e-6*(1+ah2._DOUBLE_val);
+      }
+      if (!nreal){
+        if (!same)
+          return false;
+        continue;
+      }
+      ++*nreal;
+      if (same)
+        ++*nok;
+      else
+        res=false;
     }
-    return true;
+    return res;
   }
 
-  enum intg_env_switch { INTG_FU_TEXPAND_ALWAYS=0, INTG_EVAL_VAR=1, INTG_NO_LN_COMPLEX=2, INTG_NO_SIMPLIFY_CHECK=3 };
+  enum intg_env_switch { INTG_FU_TEXPAND_ALWAYS=0, INTG_EVAL_VAR=1, INTG_NO_LN_COMPLEX=2, INTG_NO_SIMPLIFY_CHECK=3, INTG_NO_COMPLEX_CHECK=4 };
   static bool intg_env(intg_env_switch n){
 #if defined FXCG || defined KHICAS || defined SDL_KHICAS || defined NSPIRE || defined NSPIRE_NEWLIB || defined FREERTOS || defined BESTA_OS || defined RTOS_THREADX || defined NUMWORKS
     return false;
 #else
-    static int cache[4]={-1,-1,-1,-1};
-    static const char * names[4]={"GIAC_FU_TEXPAND_ALWAYS","GIAC_INTEGRATE_EVAL_VAR","GIAC_INTEGRATE_NO_LN_COMPLEX","GIAC_INTEGRATE_NO_SIMPLIFY_CHECK"};
+    static int cache[5]={-1,-1,-1,-1,-1};
+    static const char * names[5]={"GIAC_FU_TEXPAND_ALWAYS","GIAC_INTEGRATE_EVAL_VAR","GIAC_INTEGRATE_NO_LN_COMPLEX","GIAC_INTEGRATE_NO_SIMPLIFY_CHECK","GIAC_INTEGRATE_NO_COMPLEX_CHECK"};
     if (cache[n]<0){
       const char * v=getenv(names[n]);
       cache[n]=(v && *v && strcmp(v,"0")!=0)?1:0;
@@ -708,7 +766,7 @@ namespace giac {
   }
 
   // integration of cyclotomic-type denominators
-  static bool integrate_deno_length_2(const polynome & num,const vecteur & v,const vecteur & l,const vecteur & lprime,gen & res,bool residue_only,int intmode,GIAC_CONTEXT){
+  static bool integrate_deno_length_2(const polynome & num,const vecteur & v,const vecteur & l,const vecteur & lprime,gen & res,bool residue_only,int intmode,GIAC_CONTEXT,bool nohook=false){
     if (v.size()<2)
       return false;
     const_iterateur it=v.begin()+1,itend=v.end()-1;
@@ -745,6 +803,78 @@ namespace giac {
 	gen c2=(-b+sqrtdelta)/2/a;
 	gen N0=r2e(num,l,contextptr);
 	gen N=N0*X/d/sqrtdelta;
+	gen tmpdelta;
+	if (!nohook && !residue_only && !has_evalf(delta,tmpdelta,1,contextptr)){
+	  // parameters (the sign of delta, of the roots c1, c2 unknown): the real and imaginary parts
+	  // of the residues, chosen for a branch of the roots, were wrong, e.g.
+	  // int(1/((a-b)*x^4+2*a*x^2+a),x). Formula valid for every value of the parameters:
+	  // N0=Ne(X^2)+X*No(X^2), a*X^4+b*X^2+c=a*(X^2-c1)*(X^2-c2),
+	  // int(1/(X^2-s),X)=atan(X/r)/r with r^2=-s, int(X/(X^2-s),X)=ln(X^2-s)/2
+	  // (in a change of variable X is the expression of the new variable, e.g. tan(x): the
+	  // computation is done with an identifier T, replaced by X at the end)
+	  identificateur Tid(" intgT");
+	  gen T(Tid),XX(X);
+	  vecteur lT(l);
+	  if (lT.front().type==_VECT){
+	    vecteur lf(*lT.front()._VECTptr);
+	    lf.front()=T;
+	    lT.front()=gen(lf,lT.front().subtype);
+	  }
+	  else
+	    lT.front()=T;
+	  N0=r2e(num,lT,contextptr);
+	  X=T;
+	  // the former method too (often right, e.g. if the parameters do not change the signs):
+	  // the shorter right result is kept
+	  gen ro=0;
+	  bool rook=false;
+	  if (integrate_deno_length_2(num,v,lT,lprime,ro,false,intmode | 2,contextptr,true)){
+	    gen f=N0/(a*pow(T,4)+b*pow(T,2)+c),dro=derive(ro,T,contextptr);
+	    rook=!is_undef(dro) && intg_same_value(dro,f,T,contextptr);
+	  }
+	  gen mX=subst(N0,X,-X,false,contextptr);
+	  gen Ne=ratnormal((N0+mX)/2,contextptr),No=ratnormal((N0-mX)/2/X,contextptr);
+	  identificateur Yid(" intgY");
+	  gen Y(Yid),sY=sqrt(Y,contextptr);
+	  Ne=ratnormal(subst(Ne,X,sY,false,contextptr),contextptr);
+	  No=ratnormal(subst(No,X,sY,false,contextptr),contextptr);
+	  // (Ne and No polynomials of Y: Y not inside a sqrt or a power)
+	  vecteur lvY=lvar(makevecteur(Ne,No));
+	  bool polyY=true;
+	  for (size_t k=0;k<lvY.size();++k){
+	    if (lvY[k]!=Y && contains(lvY[k],Y))
+	      polyY=false;
+	  }
+	  if (!polyY && rook){
+	    res += subst(ro,T,XX,false,contextptr);
+	    return true;
+	  }
+	  if (!polyY){
+	    X=XX;
+	    N0=r2e(num,l,contextptr);
+	  }
+	  if (polyY){
+	    gen sd=sqrt(ratnormal(delta,contextptr),contextptr);
+	    gen cs[2]={ratnormal((-b-sd)/2/a,contextptr),ratnormal((-b+sd)/2/a,contextptr)};
+	    gen rh=0;
+	    for (int k=0;k<2;++k){
+	      // (a*(c1-c2)=-sqrt(delta))
+	      gen sk=cs[k],den=k?sd:-sd,r=sqrt(ratnormal(-sk,contextptr),contextptr);
+	      gen A=ratnormal(subst(Ne,Y,sk,false,contextptr)/den,contextptr),B=ratnormal(subst(No,Y,sk,false,contextptr)/den,contextptr);
+	      if (!is_zero(A))
+		rh += A/r*symbolic(at_atan,XX/r);
+	      if (!is_zero(B))
+		rh += B/2*symbolic(at_ln,ratnormal(XX*XX-sk,contextptr));
+	    }
+	    if (rook){
+	      ro=subst(ro,T,XX,false,contextptr);
+	      if (taille(ro,RAND_MAX)<=taille(rh,RAND_MAX))
+		rh=ro;
+	    }
+	    res += rh;
+	    return true;
+	  }
+	}
 	if (is_zero(im(N0,contextptr)) && is_zero(im(a,contextptr)) && is_zero(im(b,contextptr)) && is_zero(im(c,contextptr))){
 	  if (!is_positive(-delta,contextptr)){
 	    res += makelnatan(N/c2,X,c2,d,residue_only,contextptr);
@@ -1805,7 +1935,7 @@ namespace giac {
     polynome a(s),b(s),c(s);
     polynome d(s),E(s),lnpartden(s);
     polynome delta(s),atannum(s),alpha(s);
-    bool uselog;
+    bool uselog,param_delta=false;
     remains_to_integrate=0;
     for (;it!=itend;++it){
       int deg=it->fact.lexsorted_degree();
@@ -1819,7 +1949,18 @@ namespace giac {
       case 2: // 2nd order
 	findabcdelta(it->fact,a,b,c,delta);
 	Delta=r2e(delta,lprime,contextptr);
-	uselog=is_positive(Delta,contextptr);
+	// parameters: the sign of Delta unknown (is_positive assumed it positive, the
+	// antiderivative was then wrong for the other values, e.g. 1.2.2.3 #10). The atan formula,
+	// int(1/(a*x^2+b*x+c))=2/r*atan((2*a*x+b)/r) with r^2=4*a*c-b^2, is valid for every value
+	{
+	  // (sign known, e.g. 4*a^2+4*b^2: the former code, a shorter result)
+	  gen tmpD;
+	  if (!has_evalf(Delta,tmpD,1,contextptr)){
+	    gen sD=_sign(Delta,contextptr);
+	    param_delta=sD!=1 && sD!=-1;
+	  }
+	}
+	uselog=!param_delta && is_positive(Delta,contextptr);
 	alpha=(it->den/it->fact).trunc1()*a*gen(2);
 	findde(it->num,d,E);
 	atannum=a*E*gen(2)-b*d;
@@ -1835,7 +1976,9 @@ namespace giac {
 	  lnpart=lnpart+rdiv(r2e(atannum,lprime,contextptr),(r2e(alpha,lprime,contextptr))*sqrtdelta,contextptr)*lnabs2(rdiv(deuxaxplusb-sqrtdelta,deuxaxplusb+sqrtdelta,contextptr),xvar,contextptr);
 	}
 	else {
-	  vecteur v=solve(x*x+Delta,x,0,contextptr);
+	  vecteur v;
+	  if (!param_delta)
+	    v=solve(x*x+Delta,x,0,contextptr);
 	  if (v.size()==2 && !is_undef(v[0]) && !is_undef(v[1])){
 	    if (is_positive(-v[0],contextptr))
 	      sqrtdelta=v[1];
@@ -1848,7 +1991,9 @@ namespace giac {
 	  simplify(atannum,alpha);
 	  gen tmpatan=ratnormal(rdiv(deuxaxplusb,sqrtdelta,contextptr),contextptr);
 	  gen residue;
-	  if (tmpatan.is_symb_of_sommet(at_tan))
+	  if (param_delta)
+	    tmpatan=atan(tmpatan,contextptr);
+	  else if (tmpatan.is_symb_of_sommet(at_tan))
 	    tmpatan=tmpatan._SYMBptr->feuille;
 	  else {
 	    // avoid floor if possible
@@ -3181,6 +3326,63 @@ namespace giac {
 #ifdef LOGINT
     *logptr(contextptr) << gettext("integrate step 0 ") << e << '\n';
 #endif
+    // Step -0.5: e a function of sin, cos, tan of one linear argument c+d*x with parameters
+    // (not numbers): change of variable t=c+d*x. Otherwise sqrt(cos(c+d*x)/sin(c+d*x)) went
+    // through abs(sin(c+d*x)) and the result was wrong (trig 4.2a.2.1), integrate in t was right
+    if (gen_x.type==_IDNT){
+      vecteur vt(lop(e,at_sin)),vc(lop(e,at_cos)),vtan(lop(e,at_tan));
+      vt=mergevecteur(vt,mergevecteur(vc,vtan));
+      gen L,A,B;
+      bool ok=!vt.empty();
+      for (size_t k=0;ok && k<vt.size();++k){
+	gen arg=vt[k]._SYMBptr->feuille;
+	if (k==0){
+	  L=arg;
+	  ok=is_linear_wrt(L,gen_x,A,B,contextptr) && !is_zero(A);
+	  gen tmpA,tmpB;
+	  if (ok && has_evalf(A,tmpA,1,contextptr) && has_evalf(B,tmpB,1,contextptr))
+	    ok=false; // numbers: the usual path
+	}
+	else
+	  ok=is_zero(ratnormal(arg-L,contextptr));
+      }
+      // (not if a power has a symbolic exponent ((a*sin(c+d*x))^m) or a non integer power has a
+      // sum as base (sqrt(a+a/cos(c+d*x)), sqrt(a+i*a*tan(c+d*x))): much slower)
+      if (ok){
+	vecteur vp(lop(e,at_pow));
+	for (size_t k=0;ok && k<vp.size();++k){
+	  gen f=vp[k]._SYMBptr->feuille;
+	  if (f.type!=_VECT || f._VECTptr->size()!=2 || f._VECTptr->back().type==_INT_)
+	    continue;
+	  gen tmpe;
+	  if (!has_evalf(f._VECTptr->back(),tmpe,1,contextptr) || f._VECTptr->front().is_symb_of_sommet(at_plus))
+	    ok=false;
+	}
+      }
+      if (ok){
+	identificateur tid(" intglin");
+	gen t(tid);
+	vecteur vin,vout;
+	for (size_t k=0;k<vt.size();++k){
+	  vin.push_back(vt[k]);
+	  vout.push_back(symbolic(vt[k]._SYMBptr->sommet,t));
+	}
+	gen g=subst(e,vin,vout,false,contextptr);
+	if (is_constant_wrt(g,gen_x,contextptr)){
+	  // (kept only if complete and without error: otherwise the usual path)
+	  gen rem2,res2;
+	  try {
+	    res2=integrate_id_rem(g,t,rem2,contextptr,intmode);
+	  } catch (std::runtime_error & err){
+	    if (ctrl_c || interrupted)
+	      throw;
+	    res2=undef;
+	  }
+	  if (!is_undef(res2) && is_zero(rem2) && !has_op(res2,*at_integrate))
+	    return subst(res2,t,L,false,contextptr)/A;
+	}
+      }
+    }
     // Step 0: replace abs(var_dep_x) with sign*var_dep_x
     // and then sign() with a constant
     gen res;
@@ -3468,8 +3670,34 @@ namespace giac {
 	  fu=_trigcos(tan2sincos(fu,contextptr),contextptr);
 	if (issin)
 	  fu=_trigsin(tan2sincos(fu,contextptr),contextptr);
-	if (u.is_symb_of_sommet(at_tan))
-	  fu=_trigtan(fu,contextptr);
+	// _trigtan rewrote sqrt(cos(x)/sin(x)) as sqrt(tan(x))/tan(x), wrong if tan(x)<0: the result
+	// is sometimes right anyway (int(sqrt(cos(x)/sin(x)),x)), sometimes not
+	// (sqrt(cos(x)/sin(x))*(1+i*tan(x))^2). fu_alt: the bases of the powers rewritten separately
+	// (sqrt(1/tan(x))), used if the result is wrong
+	gen fu_alt;
+	bool has_alt=false;
+	if (u.is_symb_of_sommet(at_tan)){
+	  gen fu0=fu;
+	  fu=_trigtan(fu0,contextptr);
+	  if (fu!=fu0 && has_op(fu0,*at_pow) && !intg_same_value(fu,fu0,gen_x,contextptr)){
+	    vecteur vp=lop(fu0,at_pow),vid,vnew,vpp;
+	    for (size_t k=0;k<vp.size();++k){
+	      gen f=vp[k]._SYMBptr->feuille;
+	      if (f.type!=_VECT || f._VECTptr->size()!=2)
+		continue;
+	      vpp.push_back(vp[k]);
+	      vid.push_back(identificateur(" intgpow"+print_INT_(int(k))));
+	      vnew.push_back(symbolic(at_pow,makesequence(_trigtan(f._VECTptr->front(),contextptr),f._VECTptr->back())));
+	    }
+	    gen fu1=subst(fu0,vpp,vid,false,contextptr);
+	    fu1=_trigtan(fu1,contextptr);
+	    fu1=subst(fu1,vid,vnew,false,contextptr);
+	    if (intg_same_value(fu1,fu0,gen_x,contextptr)){
+	      fu_alt=fu1;
+	      has_alt=true;
+	    }
+	  }
+	}
 	if (u.is_symb_of_sommet(at_atan) 
 	    // ?additional check with contains to avoid recursion in int by part
 	    && !equalposcomp(lvar(e),u) 	  
@@ -3478,7 +3706,18 @@ namespace giac {
 	  gen argatan=u._SYMBptr->feuille,a,b;
 	  if (is_linear_wrt(argatan,gen_x,a,b,contextptr)){
 	    // t=atan(a*gen_x+b), gen_x=(tan(t)-b)/a
-	    gen ck=subst(fu,makevecteur(u,gen_x,sqrt(pow(a*gen_x+b,2)+1,contextptr)),makevecteur(gen_x,(symbolic(at_sin,gen_x)/symbolic(at_cos,gen_x)-b)/a,symb_inv(symb_cos(gen_x))),false,contextptr);
+	    // (every atan of fu with the argument of u, written differently, e.g. atan(a+b*x) for
+	    // u=atan(b*x+a), replaced too: otherwise atan(a+b*(tan(x)-a)/b) remained, and
+	    // integrate(exp(i*atan(a+b*x)),x) was wrong)
+	    vecteur vin(makevecteur(u,gen_x,sqrt(pow(a*gen_x+b,2)+1,contextptr))),vout(makevecteur(gen_x,(symbolic(at_sin,gen_x)/symbolic(at_cos,gen_x)-b)/a,symb_inv(symb_cos(gen_x))));
+	    vecteur vatan=lop(fu,at_atan);
+	    for (size_t k=0;k<vatan.size();++k){
+	      if (vatan[k]!=u && is_zero(ratnormal(vatan[k]._SYMBptr->feuille-argatan,contextptr))){
+		vin.push_back(vatan[k]);
+		vout.push_back(gen_x);
+	      }
+	    }
+	    gen ck=subst(fu,vin,vout,false,contextptr);
 	    // gen xval=assumeeval(gen_x,contextptr);
 	    // giac_assume(symb_and(symb_superieur_egal(gen_x,0),symb_inferieur_egal(gen_x,cst_pi_over_2)),contextptr);
 	    ck=linear_integrate_nostep(ck,gen_x,tmprem,intmode,contextptr);
@@ -3583,6 +3822,19 @@ namespace giac {
 	  if (!lop(lvarx(remains_to_integrate,gen_x),at_rootof).empty()){
 	    remains_to_integrate=e_orig;
 	    return 0;
+	  }
+	  if (has_alt && is_zero(remains_to_integrate)){
+	    gen de=derive(e,gen_x,contextptr),fxa;
+	    if (!is_undef(de) && !intg_same_value(de,e_orig,gen_x,contextptr) && is_rewritable_as_f_of(fu_alt,u,fxa,gen_x,contextptr)){
+	      gen tmprema;
+	      gen ea=linear_integrate_nostep(fxa,gen_x,tmprema,intmode,contextptr);
+	      if (is_zero(tmprema)){
+		ea=complex_subst(ea,gen_x,u,contextptr);
+		gen dea=derive(ea,gen_x,contextptr);
+		if (!is_undef(dea) && intg_same_value(dea,e_orig,gen_x,contextptr))
+		  return ea;
+	      }
+	    }
 	  }
 	  return e;
 #endif
@@ -3823,6 +4075,7 @@ namespace giac {
 	// not inside the t_nostep change of variable heuristics: risch would be called on each
 	// unfactorable rational remainder (e.g. 1/(t^3-t^2*exp(2)+...), several seconds each)
 	bool try_r=strcmp(gen_x._IDNTptr->id_name,"t_nostep")!=0 && (!is_zero(remains_to_integrate) || (has_const_abs(res) && !e_cabs && taille(res,200)<200));
+	bool numok=false;
 	if (!try_r && strcmp(gen_x._IDNTptr->id_name,"t_nostep")!=0 && !has_op(e,*at_abs) && !has_op(e,*at_rootof) && !has_op(res,*at_rootof) && taille(res,200)<200 &&
 	    (lvar(e).size()>1 || has_op(res,*at_atan) || has_op(res,*at_sqrt))){
 	  // check without abs: d/dx ln(abs(u)) is not recognized as u'/u by ratnormal, which
@@ -3837,6 +4090,12 @@ namespace giac {
 	  }
 	  gen chk=derive(resna,gen_x,contextptr);
 	  if (!is_undef(chk)){
+	    // numeric check first: the symbolic one (normal) may be wrong with nested square roots
+	    // of parameters (normal(sqrt(b-sqrt(b^2-4*d^2))) has the wrong sign), risch was then
+	    // called and its result was wrong, e.g. int(1/(c*d^2/e^2+b*x^2+c*x^4),x). The risch
+	    // result is then kept only if it is right and shorter
+	    if (!has_op(chk,*at_ln) && !has_op(chk,*at_atan) && intg_same_value(chk,e,gen_x,contextptr))
+	      numok=true;
 	    if (has_op(chk,*at_ln) || has_op(chk,*at_atan))
 	      try_r=true;
 	    else if (taille(chk,200)<200 && lvar(chk).size()<=3 &&
@@ -3847,6 +4106,11 @@ namespace giac {
 	if (try_r){
 	  gen rrem,rres=risch(e,*gen_x._IDNTptr,rrem,contextptr);
 	  if (!is_undef(rres) && is_zero(rrem) && (is_zero(remains_to_integrate)?(!has_const_abs(rres) || e_cabs):true)){
+	    if (numok){
+	      gen dr=derive(rres,gen_x,contextptr);
+	      if (is_undef(dr) || taille(rres,RAND_MAX)>=taille(res,RAND_MAX) || !intg_same_value(dr,e,gen_x,contextptr))
+		return res;
+	    }
 	    remains_to_integrate=zero;
 	    return rres;
 	  }
@@ -5600,6 +5864,53 @@ namespace giac {
     gen res=_integrate_(args,contextptr);
     if (setcplx)
       complex_mode(false,contextptr);
+    // In complex mode, simplifications of sqrt (sqrt(a)*sqrt(b)=sqrt(a*b)) may change the sign of
+    // the integrand on a part of the domain, e.g. exp(ln((1+1/x)/(1-1/x))/2)/sqrt(1+x)/(1+x) or
+    // x^3*arcsech(a+b*x) gave wrong antiderivatives. The antiderivative is checked numerically,
+    // if it is wrong, the integration is done again in real mode and that result is used if it
+    // passes the check. Partial results (with integrate) are not checked: the real mode
+    // integration may then be very long (timeouts in the invhyp tests).
+    if (setcplx && !intg_env(INTG_NO_COMPLEX_CHECK) && res.type!=_STRNG && !is_undef(res) && !has_op(res,*at_integrate) && (args.type!=_VECT || args._VECTptr->size()==2)){
+      gen f=args,x=vx_var;
+      if (args.type==_VECT){
+        f=args._VECTptr->front();
+        x=args._VECTptr->back();
+        if (x.type!=_IDNT)
+          x=eval(x,1,contextptr);
+      }
+      if (x.type==_IDNT){
+        f=eval(f,1,contextptr);
+        gen d=derive(res,x,contextptr);
+        int nreal=0,nok=0;
+        if (!is_undef(d) && !intg_same_value(d,f,x,contextptr,true,&nreal,&nok)){
+          // keep the real mode result only if it passes the check
+          gen res2;
+          try {
+            res2=_integrate_(args,contextptr);
+          } catch (std::runtime_error & err){
+            if (ctrl_c || interrupted)
+              throw;
+            res2=undef;
+          }
+          bool ok2=false;
+          if (res2.type!=_STRNG && !is_undef(res2) && !has_op(res2,*at_integrate)){
+            gen d2=derive(res2,x,contextptr);
+            ok2=!is_undef(d2) && intg_same_value(d2,f,x,contextptr,true);
+          }
+          if (ok2){
+            *logptr(contextptr) << "Antiderivative computed in complex mode is wrong, using real mode\n";
+            res=res2;
+          }
+          else if (nok==0){
+            // wrong at every point where the integrand is real (e.g. exp(ln((1+x)/(1-x))/2)*x/(1+x)^2
+            // with the small Risch version): an unevaluated integral is better than a wrong result.
+            // Otherwise the complex result is kept, it is valid on a part of the domain.
+            *logptr(contextptr) << "Antiderivative computed in complex mode is wrong, returning unevaluated integral\n";
+            res=symbolic(at_integrate,args);
+          }
+        }
+      }
+    }
     if (0){
       for (int i=0;i<ass.size();++i){
 	purgenoassume(ass[i],contextptr);
